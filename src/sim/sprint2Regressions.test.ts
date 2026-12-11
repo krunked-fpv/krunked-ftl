@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { SIM_CLOCK, SPECIES_SPECS } from '../contracts';
+import { POWER_JUGGLING_INVARIANTS, SIM_CLOCK, SPECIES_SPECS } from '../contracts';
 import {
   canPlayerOpenJumpMap,
   computeWarpChargeRatePerSec,
@@ -368,5 +368,165 @@ describe('Sprint 2 Playtest Swarm Regressions (Locked Failing Seeds)', () => {
         }
       }
     }
+  });
+
+  it('Audit Seal (seed 123857): unpowered or ionized Clone Bay never instantly revives queued crew or lost boarders on victory claim or jump', () => {
+    // 1. Unpowered Clone Bay with a crew member mid-grace-window (1.5s / 3.0s elapsed) on victory claim
+    let queuedOffline = createInitialSimState(123857, 'standard', 'cutter_a', 'combat', false);
+    const livingCrew = queuedOffline.player.crew[0]!;
+    const fallenCrew = queuedOffline.player.crew[1]!;
+    queuedOffline = runCmds(queuedOffline, [{ type: 'adjust_system_power', systemId: 'clone_bay', delta: -1 }]);
+    expect(queuedOffline.player.systems.find((sys) => sys.id === 'clone_bay')!.reactorPower).toBe(0);
+    queuedOffline = {
+      ...queuedOffline,
+      player: { ...queuedOffline.player, crew: [livingCrew] },
+      cloneQueue: {
+        player: [{ crew: { ...fallenCrew, action: 'cloning' }, progressSec: 0, durationSec: 12 }],
+        enemy: [],
+      },
+      clonePowerLossSec: { player: 1.5, enemy: 0 },
+      enemy: { ...queuedOffline.enemy!, hull: 0, weapons: [] },
+    };
+    queuedOffline = runTicks(queuedOffline, 1);
+    expect(queuedOffline.victoryReward).not.toBeNull();
+
+    const claimEvs: SimEvent[] = [];
+    const afterClaim = runCmds(queuedOffline, [{ type: 'claim_victory_reward' }], claimEvs);
+    expect(afterClaim.mode).toBe('combat');
+    expect(afterClaim.paused).toBe(true);
+    expect(afterClaim.enemy).toBeNull();
+    expect(afterClaim.victoryReward).toBeNull();
+    expect(afterClaim.player.crew).toHaveLength(1);
+    expect(afterClaim.cloneQueue.player).toHaveLength(1);
+    expect(afterClaim.clonePowerLossSec.player).toBe(queuedOffline.clonePowerLossSec.player);
+    expect(afterClaim.clonePowerLossSec.player).toBeGreaterThanOrEqual(1.5);
+    expect(claimEvs.some((e) => e.kind === 'clone_revived')).toBe(false);
+
+    // Branch 1A: staying unpowered past remaining 1.5s grace expires DNA honestly
+    const dnaLostEvs: SimEvent[] = [];
+    let dnaExpired = runCmds(afterClaim, [{ type: 'set_paused', paused: false }], dnaLostEvs);
+    dnaExpired = runTicks(
+      dnaExpired,
+      Math.ceil((POWER_JUGGLING_INVARIANTS.cloneBayPowerLossBufferSec - 1.5 + 0.2) * SIM_CLOCK.tickHz),
+      dnaLostEvs,
+    );
+    expect(dnaLostEvs.some((e) => e.kind === 'clone_dna_lost' && e.detail.includes(fallenCrew.id))).toBe(true);
+    expect(dnaExpired.cloneQueue.player).toHaveLength(0);
+    expect(dnaExpired.player.crew).toHaveLength(1);
+    expect(dnaExpired.runStats.crewLost).toBe(1);
+
+    // Branch 1B: re-powering before expiry obeys the full 12s L1 cloning timer
+    const repowerEvs: SimEvent[] = [];
+    let repowered = runCmds(
+      afterClaim,
+      [
+        { type: 'adjust_system_power', systemId: 'clone_bay', delta: 1 },
+        { type: 'set_paused', paused: false },
+      ],
+      repowerEvs,
+    );
+    repowered = runTicks(repowered, 5 * SIM_CLOCK.tickHz, repowerEvs);
+    expect(repowered.player.crew).toHaveLength(1);
+    expect(repowered.cloneQueue.player).toHaveLength(1);
+    repowered = runTicks(repowered, Math.ceil(7.5 * SIM_CLOCK.tickHz), repowerEvs);
+    expect(repowerEvs.some((e) => e.kind === 'clone_revived' && e.detail.includes(fallenCrew.id))).toBe(true);
+    expect(repowered.player.crew.some((c) => c.id === fallenCrew.id)).toBe(true);
+    expect(repowered.cloneQueue.player).toHaveLength(0);
+
+    // Branch 1C: jumping while Clone Bay remains unpowered must NOT revive queued DNA
+    const neighborId = afterClaim.sectorMap.nodes[0]!.neighborIds[0]!;
+    const jumpedOffline = runCmds(afterClaim, [
+      { type: 'open_sector_map' },
+      { type: 'jump_to_beacon', beaconId: neighborId },
+    ]);
+    expect(jumpedOffline.player.crew).toHaveLength(1);
+    expect(jumpedOffline.cloneQueue.player).toHaveLength(0);
+    expect(jumpedOffline.runStats.crewLost).toBe(1);
+
+    // 2. Unpowered Clone Bay + all 4 boarders lost on enemy hull destruction -> queued, NOT revived
+    let boardersOffline = createInitialSimState(123857, 'standard', 'cutter_a', 'combat', false);
+    boardersOffline = runCmds(boardersOffline, [{ type: 'adjust_system_power', systemId: 'clone_bay', delta: -1 }]);
+    const cutterBp = getHullBlueprint(boardersOffline.player.blueprintId);
+    const tlpRoom = cutterBp.rooms.find((r) => r.systemId === 'teleporter')!;
+    boardersOffline = {
+      ...boardersOffline,
+      player: {
+        ...boardersOffline.player,
+        crew: boardersOffline.player.crew.map((c) => ({
+          ...c,
+          roomId: tlpRoom.id,
+          xp: { ...c.xp, combat: 10 },
+        })),
+      },
+      enemy: { ...boardersOffline.enemy!, hull: 1, weapons: [] },
+    };
+    boardersOffline = runCmds(boardersOffline, [
+      { type: 'activate_teleporter', mode: 'send', sourceRoomId: tlpRoom.id, targetRoomId: 2 },
+    ]);
+    boardersOffline = { ...boardersOffline, enemy: { ...boardersOffline.enemy!, hull: 0 } };
+    boardersOffline = runTicks(boardersOffline, 1);
+
+    const boarderClaimEvs: SimEvent[] = [];
+    const boardersAfterClaim = runCmds(boardersOffline, [{ type: 'claim_victory_reward' }], boarderClaimEvs);
+    expect(boardersAfterClaim.mode).toBe('combat');
+    expect(boardersAfterClaim.paused).toBe(true);
+    expect(boardersAfterClaim.player.crew).toHaveLength(0);
+    expect(boardersAfterClaim.cloneQueue.player).toHaveLength(4);
+    expect(boardersAfterClaim.cloneQueue.player[0]!.crew.xp.combat).toBe(8);
+    expect(boarderClaimEvs.filter((e) => e.kind === 'clone_queued')).toHaveLength(4);
+    expect(boarderClaimEvs.filter((e) => e.kind === 'clone_revived')).toHaveLength(0);
+    // Cannot jump an unmanned ship while Clone Bay is offline
+    expect(canPlayerOpenJumpMap(boardersAfterClaim)).toBe(false);
+
+    // Branch 2A: unpause without powering -> all 4 lose DNA and run defeats cleanly ('crew')
+    const allLostEvs: SimEvent[] = [];
+    let allLost = runCmds(boardersAfterClaim, [{ type: 'set_paused', paused: false }], allLostEvs);
+    allLost = runTicks(allLost, Math.ceil(12.5 * SIM_CLOCK.tickHz), allLostEvs);
+    expect(allLostEvs.filter((e) => e.kind === 'clone_dna_lost')).toHaveLength(4);
+    expect(allLost.mode).toBe('defeat');
+    expect(allLost.runStats.defeatReason).toBe('crew');
+    expect(allLost.runStats.crewLost).toBe(4);
+
+    // Branch 2B: power Clone Bay while paused, then unpause -> full 12s per clone before revival
+    const savedEvs: SimEvent[] = [];
+    let saved = runCmds(
+      boardersAfterClaim,
+      [
+        { type: 'adjust_system_power', systemId: 'clone_bay', delta: 1 },
+        { type: 'set_paused', paused: false },
+      ],
+      savedEvs,
+    );
+    saved = runTicks(saved, 11 * SIM_CLOCK.tickHz, savedEvs);
+    expect(saved.player.crew).toHaveLength(0);
+    expect(saved.cloneQueue.player).toHaveLength(4);
+    saved = runTicks(saved, Math.ceil(1.5 * SIM_CLOCK.tickHz), savedEvs);
+    expect(saved.player.crew).toHaveLength(1);
+    expect(saved.cloneQueue.player).toHaveLength(3);
+    saved = runTicks(saved, Math.ceil(37 * SIM_CLOCK.tickHz), savedEvs);
+    expect(saved.player.crew).toHaveLength(4);
+    expect(saved.cloneQueue.player).toHaveLength(0);
+    expect(savedEvs.filter((e) => e.kind === 'clone_revived')).toHaveLength(4);
+
+    // 3. Ion-locked Clone Bay (0 effective power) cannot instantly revive lost boarders on victory claim
+    let ionLocked: SimState = {
+      ...boardersOffline,
+      player: {
+        ...boardersOffline.player,
+        systems: boardersOffline.player.systems.map((sys) =>
+          sys.id === 'clone_bay' ? { ...sys, reactorPower: 0, ionLockSec: 5, ionLockedBars: 1 } : sys,
+        ),
+      },
+    };
+    const ionEvs: SimEvent[] = [];
+    ionLocked = runCmds(ionLocked, [{ type: 'claim_victory_reward' }], ionEvs);
+    expect(ionLocked.mode).toBe('combat');
+    expect(ionLocked.player.crew).toHaveLength(0);
+    expect(ionLocked.cloneQueue.player).toHaveLength(4);
+    expect(ionEvs.filter((e) => e.kind === 'clone_revived')).toHaveLength(0);
+    ionLocked = runCmds(ionLocked, [{ type: 'set_paused', paused: false }], ionEvs);
+    ionLocked = runTicks(ionLocked, Math.ceil(3.2 * SIM_CLOCK.tickHz), ionEvs);
+    expect(ionEvs.some((e) => e.kind === 'clone_dna_lost')).toBe(true);
+    expect(ionLocked.runStats.crewLost).toBeGreaterThanOrEqual(1);
   });
 });

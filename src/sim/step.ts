@@ -196,6 +196,13 @@ function allocateUniqueCrewId(
   return { id: `${prefix}_${candidate}`, nextEntityId: candidate + 1 };
 }
 
+function hasOfflineCloneQueueBlockingJump(state: SimState): boolean {
+  if (state.cloneQueue.player.length === 0) return false;
+  if (isCloneBayPowered(findSystem(state.player, 'clone_bay'))) return false;
+  const livingOnShip = state.player.crew.filter((c) => c.owner === 'player' && c.hp > 0).length;
+  return livingOnShip === 0 && !state.playtest.godMode;
+}
+
 export function canPlayerOpenJumpMap(state: SimState): boolean {
   if (
     isTerminalScreenMode(state.mode) ||
@@ -204,6 +211,9 @@ export function canPlayerOpenJumpMap(state: SimState): boolean {
     state.surrenderOffer !== null ||
     isPlayerDefeatedState(state)
   ) {
+    return false;
+  }
+  if (hasOfflineCloneQueueBlockingJump(state)) {
     return false;
   }
   if (state.mode === 'sector_map' || state.mode === 'store') return true;
@@ -1754,6 +1764,50 @@ function findSystem(ship: ShipRenderSnapshot, id: SystemId): SystemSlotState | u
   return ship.systems.find((s) => s.id === id);
 }
 
+function isCloneBayPowered(sys: SystemSlotState | undefined): boolean {
+  if (!sys || sys.hackedTimerSec > 0) return false;
+  const cap = getOperationalCap(sys);
+  const unlockedCap = sys.ionLockSec > 0 ? Math.max(0, cap - sys.ionLockedBars) : cap;
+  if (unlockedCap <= 0) return false;
+  return getEffectiveSystemPower(sys) > 0;
+}
+
+function decayCrewXpForClone(xp: CrewEntityState['xp']): CrewEntityState['xp'] {
+  const decay = (v: number): number => Math.max(0, Math.round(v * 0.8 * 100) / 100);
+  return {
+    piloting: decay(xp.piloting),
+    engines: decay(xp.engines),
+    shields: decay(xp.shields),
+    weapons: decay(xp.weapons),
+    repair: decay(xp.repair),
+    combat: decay(xp.combat),
+  };
+}
+
+function buildCloneQueueEntry(
+  dead: CrewEntityState,
+  cloneSys: SystemSlotState,
+  cloneEff: number,
+): CloneQueueEntry {
+  const baseMaxHp = SPECIES_SPECS[dead.species].maxHp;
+  const reviveLevel = clamp(cloneEff > 0 ? cloneEff : Math.max(1, getOperationalCap(cloneSys)), 1, 3);
+  const durationSec = ACTIVE_SYSTEM_TIMINGS.cloneBay.reviveSecByLevel[reviveLevel] ?? 12;
+  const crew: CrewEntityState = {
+    ...dead,
+    aboardShip: dead.owner,
+    roomId: cloneSys.roomId,
+    hp: baseMaxHp,
+    maxHp: baseMaxHp,
+    mindControlledSec: 0,
+    stunSec: 0,
+    abilityCooldownSec: 0,
+    pathWaypoints: [],
+    action: 'cloning',
+    xp: decayCrewXpForClone(dead.xp),
+  };
+  return { crew, progressSec: 0, durationSec };
+}
+
 function getWeaponReloadMultiplier(ship: ShipRenderSnapshot): number {
   const wpnSys = findSystem(ship, 'weapons');
   if (!wpnSys || !wpnSys.mannedByCrewId) return 1;
@@ -2864,33 +2918,10 @@ function processFallenCrew(
     // Clone Bay automatic revival queue with 20% skill XP decay; offline bays still queue into the DNA power-loss grace buffer
     const ownerShip = dead.owner === 'player' ? cur.player : cur.enemy;
     const cloneSys = ownerShip ? findSystem(ownerShip, 'clone_bay') : undefined;
-    const cloneEff = cloneSys && cloneSys.hackedTimerSec <= 0 ? getEffectiveSystemPower(cloneSys) : 0;
+    const cloneEff = cloneSys && isCloneBayPowered(cloneSys) ? getEffectiveSystemPower(cloneSys) : 0;
     if (ownerShip && cloneSys && cloneSys.level > 0) {
-      const decay = (v: number): number => Math.max(0, Math.round(v * 0.8 * 100) / 100);
-      const baseMaxHp = spec.maxHp;
-      const reviveLevel = clamp(cloneEff > 0 ? cloneEff : Math.max(1, getOperationalCap(cloneSys)), 1, 3);
-      const reviveSec = ACTIVE_SYSTEM_TIMINGS.cloneBay.reviveSecByLevel[reviveLevel] ?? 12;
-      const cloneBlueprint: CrewEntityState = {
-        ...dead,
-        aboardShip: dead.owner,
-        roomId: cloneSys.roomId,
-        hp: baseMaxHp,
-        maxHp: baseMaxHp,
-        mindControlledSec: 0,
-        stunSec: 0,
-        abilityCooldownSec: 0,
-        pathWaypoints: [],
-        action: 'cloning',
-        xp: {
-          piloting: decay(dead.xp.piloting),
-          engines: decay(dead.xp.engines),
-          shields: decay(dead.xp.shields),
-          weapons: decay(dead.xp.weapons),
-          repair: decay(dead.xp.repair),
-          combat: decay(dead.xp.combat),
-        },
-      };
-      const entry: CloneQueueEntry = { crew: cloneBlueprint, progressSec: 0, durationSec: reviveSec };
+      const entry = buildCloneQueueEntry(dead, cloneSys, cloneEff);
+      const reviveSec = entry.durationSec;
       if (dead.owner === 'player') {
         playerQueue.push(entry);
         cur = setBanner(
@@ -3769,6 +3800,7 @@ function applyGrantAllSystems(state: SimState): SimState {
 
 function resetPlayerForNewBeacon(state: SimState, applyCloneJumpHeal: boolean = false): SimState {
   const bp = getHullBlueprint(state.player.blueprintId);
+  const origClonePowered = isCloneBayPowered(findSystem(state.player, 'clone_bay'));
   const systems = state.player.systems.map((s) => ({
     ...s,
     batteryPower: 0,
@@ -3797,26 +3829,32 @@ function resetPlayerForNewBeacon(state: SimState, applyCloneJumpHeal: boolean = 
     .filter((c) => c.owner === 'player' && c.hp > 0)
     .map((c) => (c.mindControlledSec > 0 ? restoreExpiredMindControl(c, bonusesMut) : c));
 
-  // Finalize any active Clone Bay revivals on safe jump if Clone Bay is operational & unhacked
+  // Finalize active Clone Bay revivals on safe jump ONLY when Clone Bay was powered & unhacked;
+  // unpowered/damaged/ionized/hacked bays cannot revive queued DNA across a jump.
   const cloneSys = systems.find((s) => s.id === 'clone_bay');
   const cloneCap = cloneSys ? clamp(getOperationalCap(cloneSys), 0, 3) : 0;
-  if (cloneSys && cloneCap > 0 && state.cloneQueue.player.length > 0) {
-    const cloneRoom = bp.rooms.find((r) => r.id === cloneSys.roomId) ?? bp.rooms[0]!;
-    const used = crew.filter((c) => c.roomId === cloneRoom.id).map((c) => c.tileIndex);
-    for (const entry of state.cloneQueue.player) {
-      const tileIndex = pickFreeTileInRoom(cloneRoom, used, false);
-      used.push(tileIndex);
-      const pt = getTileFootPointPx(state.player.originX, state.player.originY, cloneRoom, tileIndex);
-      crew.push({
-        ...entry.crew,
-        aboardShip: 'player',
-        roomId: cloneRoom.id,
-        tileIndex,
-        hp: entry.crew.maxHp,
-        pos: { prevX: pt.x, prevY: pt.y, x: pt.x, y: pt.y },
-        pathWaypoints: [],
-        action: 'idle',
-      });
+  let droppedUnpoweredClones = 0;
+  if (state.cloneQueue.player.length > 0) {
+    if (cloneSys && origClonePowered) {
+      const cloneRoom = bp.rooms.find((r) => r.id === cloneSys.roomId) ?? bp.rooms[0]!;
+      const used = crew.filter((c) => c.roomId === cloneRoom.id).map((c) => c.tileIndex);
+      for (const entry of state.cloneQueue.player) {
+        const tileIndex = pickFreeTileInRoom(cloneRoom, used, false);
+        used.push(tileIndex);
+        const pt = getTileFootPointPx(state.player.originX, state.player.originY, cloneRoom, tileIndex);
+        crew.push({
+          ...entry.crew,
+          aboardShip: 'player',
+          roomId: cloneRoom.id,
+          tileIndex,
+          hp: entry.crew.maxHp,
+          pos: { prevX: pt.x, prevY: pt.y, x: pt.x, y: pt.y },
+          pathWaypoints: [],
+          action: 'idle',
+        });
+      }
+    } else {
+      droppedUnpoweredClones = state.cloneQueue.player.length;
     }
   }
 
@@ -3857,6 +3895,10 @@ function resetPlayerForNewBeacon(state: SimState, applyCloneJumpHeal: boolean = 
     hackingState: { player: null, enemy: null },
     cloneQueue: { player: [], enemy: [] },
     clonePowerLossSec: { player: 0, enemy: 0 },
+    runStats:
+      droppedUnpoweredClones > 0
+        ? { ...state.runStats, crewLost: state.runStats.crewLost + droppedUnpoweredClones }
+        : state.runStats,
     mindControlBonusByCrewId: {},
     activeTargetMode: 'none',
     projectiles: [],
@@ -4020,6 +4062,9 @@ function applyEmergencyDistressWait(state: SimState): SimState {
   if (state.fuel > 0 || state.victoryReward || (state.enemy && state.enemy.hull > 0)) {
     return state;
   }
+  if (hasOfflineCloneQueueBlockingJump(state)) {
+    return setBanner(state, 'CLONE BAY OFFLINE - POWER BAY TO REVIVE CREW!', 2.4);
+  }
   const current = state.sectorMap.nodes.find((n) => n.id === state.sectorMap.currentBeaconId);
   if (!current) return state;
   if (hasUsableFuelStore(state)) {
@@ -4129,6 +4174,9 @@ function applyJumpToBeacon(state: SimState, beaconId: string): SimState {
   }
 
   if (!canPlayerOpenJumpMap(state)) {
+    if (hasOfflineCloneQueueBlockingJump(state)) {
+      return setBanner(state, 'CLONE BAY OFFLINE - POWER BAY TO REVIVE CREW!', 2.4);
+    }
     return setBanner(state, 'CHARGE JUMP DRIVE OR DEFEAT HOSTILE FIRST', 2.0);
   }
   if (!current.neighborIds.includes(dest.id)) {
@@ -5126,19 +5174,33 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
               })
           : [];
       const cloneSysClaim = findSystem(state.player, 'clone_bay');
-      const cloneOperational = Boolean(
-        cloneSysClaim && getOperationalCap(cloneSysClaim) > 0 && cloneSysClaim.hackedTimerSec <= 0,
-      );
+      const clonePowered = isCloneBayPowered(cloneSysClaim);
+      const cloneCap = cloneSysClaim ? getOperationalCap(cloneSysClaim) : 0;
       const cloneRoomClaim =
         (cloneSysClaim ? playerBp.rooms.find((r) => r.id === cloneSysClaim.roomId) : undefined) ?? homeRoom;
-      const usedClone = state.player.crew.filter((c) => c.roomId === cloneRoomClaim.id).map((c) => c.tileIndex);
-      const decayXp = (v: number): number => Math.max(0, Math.round(v * 0.8 * 100) / 100);
+      const usedClone = [...state.player.crew, ...returnedBoarders]
+        .filter((c) => c.roomId === cloneRoomClaim.id)
+        .map((c) => c.tileIndex);
       const boardersLostOnHullBreakup: CrewEntityState[] =
         reward.reason === 'hull_destroyed' && state.enemy
           ? state.enemy.crew.filter((c) => c.owner === 'player' && c.hp > 0)
           : [];
+      const livingOnShipAfterReturn = [...state.player.crew, ...returnedBoarders].filter(
+        (c) => c.owner === 'player' && c.hp > 0,
+      ).length;
+      const hasPendingClones = state.cloneQueue.player.length > 0 || boardersLostOnHullBreakup.length > 0;
+      // Offline Clone Bays (unpowered, ionized, hacked, or damaged with living crew aboard) must NEVER
+      // instantly revive crew on victory claim; queue lost boarders and stay on the post-combat ship so
+      // normal cloning timers and the 3s DNA-loss grace window run honestly.
+      const preserveOfflineCloneQueue = Boolean(
+        !clonePowered &&
+          hasPendingClones &&
+          cloneSysClaim &&
+          cloneSysClaim.level > 0 &&
+          (cloneCap > 0 || livingOnShipAfterReturn > 0),
+      );
       const clonedFromHullBreakup: CrewEntityState[] =
-        cloneOperational && boardersLostOnHullBreakup.length > 0
+        clonePowered && boardersLostOnHullBreakup.length > 0
           ? boardersLostOnHullBreakup.map((c) => {
               const tileIndex = pickFreeTileInRoom(cloneRoomClaim, usedClone, false);
               usedClone.push(tileIndex);
@@ -5158,22 +5220,16 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
                 pos: { prevX: pt.x, prevY: pt.y, x: pt.x, y: pt.y },
                 pathWaypoints: [],
                 action: 'idle' as CrewActionState,
-                xp: {
-                  piloting: decayXp(c.xp.piloting),
-                  engines: decayXp(c.xp.engines),
-                  shields: decayXp(c.xp.shields),
-                  weapons: decayXp(c.xp.weapons),
-                  repair: decayXp(c.xp.repair),
-                  combat: decayXp(c.xp.combat),
-                },
+                xp: decayCrewXpForClone(c.xp),
               };
             })
           : [];
-      const revivedOnVictory: CrewEntityState[] = cloneOperational
+      const revivedOnVictory: CrewEntityState[] = clonePowered
         ? state.cloneQueue.player.map((entry) => {
             const tileIndex = pickFreeTileInRoom(cloneRoomClaim, usedClone, false);
             usedClone.push(tileIndex);
             const pt = getTileFootPointPx(state.player.originX, state.player.originY, cloneRoomClaim, tileIndex);
+            events.push({ tick: state.tick, kind: 'clone_revived', detail: `player:${entry.crew.id}` });
             return {
               ...entry.crew,
               aboardShip: 'player' as ShipSide,
@@ -5186,9 +5242,31 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
             };
           })
         : [];
+      const queuedFromHullBreakup: CloneQueueEntry[] =
+        preserveOfflineCloneQueue && cloneSysClaim && boardersLostOnHullBreakup.length > 0
+          ? boardersLostOnHullBreakup.map((c) => {
+              const entry = buildCloneQueueEntry(c, cloneSysClaim, 0);
+              events.push({
+                tick: state.tick,
+                kind: 'clone_queued',
+                detail: `player:${c.id}:${entry.durationSec}s`,
+              });
+              return entry;
+            })
+          : [];
+      const nextPlayerCloneQueue: readonly CloneQueueEntry[] = preserveOfflineCloneQueue
+        ? [...state.cloneQueue.player, ...queuedFromHullBreakup]
+        : [];
+      const nextPlayerClonePowerLossSec = preserveOfflineCloneQueue ? state.clonePowerLossSec.player : 0;
+      if (!clonePowered && !preserveOfflineCloneQueue) {
+        for (const lostEntry of state.cloneQueue.player) {
+          events.push({ tick: state.tick, kind: 'clone_dna_lost', detail: `player:${lostEntry.crew.id}` });
+        }
+      }
       const extraCrewLost =
-        (cloneOperational ? 0 : boardersLostOnHullBreakup.length) +
-        (cloneOperational ? 0 : state.cloneQueue.player.length);
+        clonePowered || preserveOfflineCloneQueue
+          ? 0
+          : boardersLostOnHullBreakup.length + state.cloneQueue.player.length;
       const player =
         returnedBoarders.length > 0 || clonedFromHullBreakup.length > 0 || revivedOnVictory.length > 0
           ? reconcileShipDerived(
@@ -5213,7 +5291,7 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
         crewLost: state.runStats.crewLost + extraCrewLost,
       };
       const survivingPlayerCrew = player.crew.filter((c) => c.owner === 'player' && c.hp > 0);
-      if (survivingPlayerCrew.length === 0 && !state.playtest.godMode) {
+      if (survivingPlayerCrew.length === 0 && nextPlayerCloneQueue.length === 0 && !state.playtest.godMode) {
         events.push({ tick: state.tick, kind: 'defeat', detail: 'crew' });
         return setBanner(
           {
@@ -5255,8 +5333,8 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
         enemy: null,
         activeDrones: [],
         hackingState: { player: null, enemy: null },
-        cloneQueue: { player: [], enemy: [] },
-        clonePowerLossSec: { player: 0, enemy: 0 },
+        cloneQueue: { player: nextPlayerCloneQueue, enemy: [] },
+        clonePowerLossSec: { player: nextPlayerClonePowerLossSec, enemy: 0 },
         activeTargetMode: 'none',
         selectedCrewIds:
           state.selectedCrewIds.filter((id) => survivingPlayerCrew.some((c) => c.id === id)).length > 0
@@ -5264,7 +5342,7 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
             : survivingPlayerCrew[0]
               ? [survivingPlayerCrew[0].id]
               : [],
-        mode: 'sector_map',
+        mode: preserveOfflineCloneQueue ? 'combat' : 'sector_map',
         sectorMap: syncSectorPursuitPreview(
           state.sectorMap,
           isOutOfFuelForPursuit({ ...state, scrap: nextScrap, fuel: nextFuel }),
@@ -5282,13 +5360,12 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
         crewCallsign: reward.grantCrewCallsign,
       });
       const bonusSuffix = withBonus.notes.length > 0 ? ` // ${withBonus.notes.join(' ')}` : '';
-      return setBanner(
-        withBonus.state,
-        reward.scrap === 0 && reward.fuel > 0
+      const bannerText = preserveOfflineCloneQueue
+        ? `CLONE BAY OFFLINE - POWER TO SAVE ${nextPlayerCloneQueue[0]!.crew.callsign.toUpperCase()}!`
+        : reward.scrap === 0 && reward.fuel > 0
           ? `COLLECTED +${reward.fuel} FUEL - SELECT NEXT BEACON`
-          : `COLLECTED +${reward.scrap} SCRAP${bonusSuffix}`,
-        3.2,
-      );
+          : `COLLECTED +${reward.scrap} SCRAP${bonusSuffix}`;
+      return setBanner(withBonus.state, bannerText, 3.2);
     }
     case 'select_event_choice': {
       const ev = state.activeEvent;
@@ -5502,6 +5579,9 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
       ) {
         return state;
       }
+      if (hasOfflineCloneQueueBlockingJump(state)) {
+        return setBanner(state, 'CLONE BAY OFFLINE - POWER BAY TO REVIVE CREW!', 2.4);
+      }
       const curNode = state.sectorTree.nodes.find((n) => n.id === state.sectorTree.currentNodeId);
       const nextNode = state.sectorTree.nodes.find((n) => n.id === cmd.nodeId);
       if (!curNode || !nextNode) return state;
@@ -5528,6 +5608,9 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
         return applySingleCommand(state, { type: 'claim_victory_reward' }, events);
       }
       if (!canPlayerOpenJumpMap(state)) {
+        if (hasOfflineCloneQueueBlockingJump(state)) {
+          return setBanner(state, 'CLONE BAY OFFLINE - POWER BAY TO REVIVE CREW!', 2.4);
+        }
         const pct = Math.round((state.warpChargeSec / Math.max(1, state.warpChargeRequiredSec)) * 100);
         return setBanner(state, `JUMP DRIVE CHARGING (${pct}%) - MAN HELM & ENGINES`, 2.0);
       }
@@ -6865,7 +6948,7 @@ function tickCloneBay(state: SimState, events: SimEvent[]): SimState {
     const ship = side === 'player' ? cur.player : cur.enemy;
     if (!ship) continue;
     const cloneSys = findSystem(ship, 'clone_bay');
-    const cloneEff = cloneSys && cloneSys.hackedTimerSec <= 0 ? getEffectiveSystemPower(cloneSys) : 0;
+    const cloneEff = cloneSys && isCloneBayPowered(cloneSys) ? getEffectiveSystemPower(cloneSys) : 0;
     const head = queue[0]!;
     if (cloneSys && cloneEff > 0) {
       const durationSec = ACTIVE_SYSTEM_TIMINGS.cloneBay.reviveSecByLevel[clamp(cloneEff, 1, 3)] ?? head.durationSec;
