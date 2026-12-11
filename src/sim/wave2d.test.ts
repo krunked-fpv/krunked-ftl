@@ -421,20 +421,72 @@ describe('Wave 2D — 3-Phase Sovereign Dreadnought Flagship & Victory Flow', ()
     expect(lostBase.mode).toBe('defeat');
     expect(lostBase.runStats.defeatReason).toBe('citadel_destroyed');
 
-    // Citadel exit hook choice 0 launches Sovereign Dreadnought Phase 1
+    // Jumping to the Citadel exit while Phase 1 is tracked elsewhere must NOT launch the Phase 1 exit event remotely
     const exitNode = sec8.sectorMap.nodes.find((n) => n.isExit)!;
     const adjExit = exitNode.neighborIds[0]!;
     const atAdj: SimState = {
       ...sec8,
       sectorMap: { ...sec8.sectorMap, currentBeaconId: adjExit },
     };
-    const hookEv = stepSim(atAdj, [{ type: 'jump_to_beacon', beaconId: exitNode.id }], false).state;
+    const atAdjBossRemote: SimState = {
+      ...atAdj,
+      flagship: {
+        ...atAdj.flagship,
+        beaconId: startNode.id,
+        routeBeaconIds: [startNode.id, adjExit, exitNode.id],
+        jumpsToBase: 2,
+        baseAssaultCountdown: null,
+      },
+    };
+    const visitExitBossRemote = stepSim(atAdjBossRemote, [{ type: 'jump_to_beacon', beaconId: exitNode.id }], false).state;
+    expect(visitExitBossRemote.activeEvent).toBeNull();
+    expect(visitExitBossRemote.isBossEncounter).toBe(false);
+    expect(visitExitBossRemote.flagship.beaconId).toBe(adjExit);
+    const retryCurrentExitRemote = stepSim(visitExitBossRemote, [{ type: 'jump_to_beacon', beaconId: exitNode.id }], false).state;
+    expect(retryCurrentExitRemote.activeEvent).toBeNull();
+    const openTreeRemote = stepSim(visitExitBossRemote, [{ type: 'open_sector_tree' }], false).state;
+    expect(openTreeRemote.mode).toBe('sector_map');
+    expect(openTreeRemote.activeEvent).toBeNull();
+
+    // Once Phase 1 occupies (or advances onto) the Citadel exit, the exit hook launches Phase 1 at the exit beacon
+    // and defeating it relocates Phase 2 one hop away from the exit battle location
+    const atAdjBossArriving: SimState = {
+      ...atAdj,
+      flagship: {
+        ...atAdj.flagship,
+        beaconId: adjExit,
+        routeBeaconIds: [adjExit, exitNode.id],
+        jumpsToBase: 1,
+        baseAssaultCountdown: null,
+      },
+    };
+    const hookEv = stepSim(atAdjBossArriving, [{ type: 'jump_to_beacon', beaconId: exitNode.id }], false).state;
     expect(hookEv.activeEvent?.eventId).toBe(SECTOR_8_EXIT_HOOK_EVENT_ID);
+    expect(hookEv.flagship.beaconId).toBe(exitNode.id);
     const chosen = stepSim(hookEv, [{ type: 'select_event_choice', choiceIndex: 0 }], false).state;
     const launched = stepSim(chosen, [{ type: 'continue_event' }], false).state;
     expect(launched.mode).toBe('combat');
     expect(launched.isBossEncounter).toBe(true);
     expect(launched.enemy!.blueprintId).toBe('flagship_phase_1');
+    expect(launched.flagship.beaconId).toBe(exitNode.id);
+    const p1DefeatedAtExit = advanceTicks(
+      { ...launched, enemy: { ...launched.enemy!, hull: 0 } },
+      1,
+    ).state;
+    expect(p1DefeatedAtExit.flagship.phase).toBe(2);
+    expect(p1DefeatedAtExit.flagship.beaconId).not.toBe(exitNode.id);
+    expect(exitNode.neighborIds).toContain(p1DefeatedAtExit.flagship.beaconId);
+    expect(p1DefeatedAtExit.flagship.jumpsToBase).toBe(1);
+
+    // Direct Phase 1 spawn anchors flagship tracking to the actual battle beacon before Phase 2 relocation
+    const directP1 = stepSim(base, [{ type: 'debug', action: { type: 'jump_flagship_phase', phase: 1 } }], false).state;
+    const battleNode = directP1.sectorMap.nodes.find((n) => n.id === directP1.sectorMap.currentBeaconId)!;
+    expect(directP1.flagship.beaconId).toBe(battleNode.id);
+    const directP1Cleared = advanceTicks(
+      { ...directP1, enemy: { ...directP1.enemy!, hull: 0 } },
+      1,
+    ).state;
+    expect(battleNode.neighborIds).toContain(directP1Cleared.flagship.beaconId);
 
     // Once Phase 1 is defeated, revisiting the Citadel exit while Phase 2 is elsewhere must NOT re-open the Phase 1 hook
     const phase2Elsewhere: SimState = {

@@ -542,16 +542,20 @@ function relocateFlagshipAfterPhaseDefeat(
   nextPhase: 2 | 3,
 ): FlagshipCampaignState {
   const baseId = flagship.baseBeaconId ?? map.nodes.find((n) => n.isExit)?.id ?? map.nodes[map.nodes.length - 1]!.id;
-  const curId = flagship.beaconId ?? map.currentBeaconId;
+  const curId = map.currentBeaconId;
   const baseNode = map.nodes.find((n) => n.id === baseId);
-  const curIdx = flagship.routeBeaconIds.indexOf(curId);
+  const routeFromCur = flagship.routeBeaconIds.includes(curId)
+    ? flagship.routeBeaconIds
+    : findBeaconShortestPath(map, curId, baseId);
+  const curIdx = routeFromCur.indexOf(curId);
   let targetId = baseId;
-  if (curId !== baseId && curIdx >= 0 && curIdx + 1 < flagship.routeBeaconIds.length) {
-    targetId = flagship.routeBeaconIds[curIdx + 1]!;
+  if (curId !== baseId && curIdx >= 0 && curIdx + 1 < routeFromCur.length) {
+    targetId = routeFromCur[curIdx + 1]!;
   } else if (curId === baseId && baseNode) {
     // Bounce 1 hop off the Citadel Base so the player gets a clean pursuit jump (or quick repair detour)
     targetId =
       baseNode.neighborIds.find((id) => !map.nodes.find((n) => n.id === id)?.hasRepairStation && id !== map.currentBeaconId) ??
+      baseNode.neighborIds.find((id) => id !== map.currentBeaconId) ??
       baseNode.neighborIds[0] ??
       baseId;
   }
@@ -865,6 +869,29 @@ export function spawnFlagshipPhase(
   const nextP3Surge: 'laser_volley' | 'super_shield' = 'laser_volley';
   const surgeCycle = initFlagshipSurgeCycle(phase, nextP3Surge, base.rng);
   const defeatedPhases = (phase === 1 ? [] : phase === 2 ? [1] : [1, 2]) as (1 | 2 | 3)[];
+  const battleBeaconId = base.sectorMap.currentBeaconId;
+  const baseBeaconId =
+    working.flagship.baseBeaconId ??
+    base.sectorMap.nodes.find((n) => n.isExit)?.id ??
+    base.sectorMap.nodes[base.sectorMap.nodes.length - 1]?.id ??
+    battleBeaconId;
+  const syncedRoute =
+    working.flagship.beaconId === battleBeaconId
+      ? working.flagship.routeBeaconIds
+      : findBeaconShortestPath(base.sectorMap, battleBeaconId, baseBeaconId);
+  const atBaseBeacon = battleBeaconId === baseBeaconId;
+  const syncedJumpsToBase =
+    working.flagship.beaconId === battleBeaconId
+      ? working.flagship.jumpsToBase
+      : atBaseBeacon
+        ? 0
+        : Math.max(1, syncedRoute.length - 1);
+  const syncedBaseCountdown =
+    working.flagship.beaconId === battleBeaconId
+      ? working.flagship.baseAssaultCountdown
+      : atBaseBeacon
+        ? (working.flagship.baseAssaultCountdown ?? FLAGSHIP_BASE_SIEGE_JUMPS)
+        : null;
 
   let next: SimState = {
     ...base,
@@ -880,6 +907,11 @@ export function spawnFlagshipPhase(
     flagship: {
       ...working.flagship,
       phase,
+      beaconId: battleBeaconId,
+      baseBeaconId,
+      routeBeaconIds: syncedRoute,
+      jumpsToBase: syncedJumpsToBase,
+      baseAssaultCountdown: syncedBaseCountdown,
       defeatedPhases: opts?.preserveCrew ? working.flagship.defeatedPhases : defeatedPhases,
       crewInitialized: true,
       survivingCrew: crew.map((c) => ({ id: c.id, callsign: c.callsign, species: c.species, roomId: c.roomId })),
@@ -3936,6 +3968,34 @@ function applyEmergencyDistressWait(state: SimState): SimState {
   );
 }
 
+function resolveSector8ExitInteraction(
+  state: SimState,
+  exitId: string,
+  holdingMode: 'combat' | 'sector_map' | 'keep',
+  applyCloneJumpHeal: boolean,
+): SimState {
+  if (!state.flagship.defeatedPhases.includes(3) && state.flagship.beaconId === exitId) {
+    if (state.flagship.defeatedPhases.length === 0) {
+      const clean = resetPlayerForNewBeacon({ ...state, hazard: 'none', enemy: null, store: null }, applyCloneJumpHeal);
+      return openEventModal(clean, SECTOR_8_EXIT_HOOK_EVENT_ID);
+    }
+    return spawnFlagshipPhase(state, state.flagship.phase, {
+      preserveCrew: state.flagship.crewInitialized,
+      applyCloneJumpHeal,
+    });
+  }
+  const base: SimState =
+    holdingMode === 'keep'
+      ? state
+      : holdingMode === 'sector_map'
+        ? { ...state, mode: 'sector_map', paused: true, speed: 0 }
+        : { ...state, mode: 'combat' };
+  const banner = state.flagship.defeatedPhases.includes(3)
+    ? 'CITADEL ANCHOR SECURED'
+    : `CITADEL ANCHOR HOLDING — PURSUE DREADNOUGHT PHASE ${state.flagship.phase} (${state.flagship.jumpsToBase}J TO BASE)!`;
+  return setBanner(base, banner, 3.5);
+}
+
 function applyJumpToBeacon(state: SimState, beaconId: string): SimState {
   const map = state.sectorMap;
   const current = map.nodes.find((n) => n.id === map.currentBeaconId);
@@ -3947,13 +4007,7 @@ function applyJumpToBeacon(state: SimState, beaconId: string): SimState {
     if (current.isExit && canPlayerOpenJumpMap(state)) {
       if (state.sectorIndex >= SECTOR_ECONOMY_SPEC.totalSectors - 1) {
         const clean = resetPlayerForNewBeacon({ ...state, enemy: null, hazard: 'none' }, false);
-        if (clean.flagship.defeatedPhases.length > 0 && !clean.flagship.defeatedPhases.includes(3)) {
-          if (clean.flagship.beaconId === current.id) {
-            return spawnFlagshipPhase(clean, clean.flagship.phase, { preserveCrew: clean.flagship.crewInitialized });
-          }
-          return setBanner(clean, `CITADEL HOLDING — INTERCEPT DREADNOUGHT PHASE ${clean.flagship.phase}!`, 3.2);
-        }
-        return openEventModal(clean, SECTOR_8_EXIT_HOOK_EVENT_ID);
+        return resolveSector8ExitInteraction(clean, current.id, 'keep', false);
       }
       return {
         ...resetPlayerForNewBeacon({ ...state, enemy: null, hazard: 'none' }, false),
@@ -4015,9 +4069,11 @@ function applyJumpToBeacon(state: SimState, beaconId: string): SimState {
   if (
     isSector8 &&
     !afterFuel.flagship.defeatedPhases.includes(3) &&
-    afterFuel.flagship.beaconId === dest.id &&
-    !(dest.isExit && afterFuel.flagship.defeatedPhases.length === 0)
+    afterFuel.flagship.beaconId === dest.id
   ) {
+    if (dest.isExit && afterFuel.flagship.defeatedPhases.length === 0) {
+      return resolveSector8ExitInteraction(afterFuel, dest.id, 'combat', true);
+    }
     return spawnFlagshipPhase(afterFuel, afterFuel.flagship.phase, {
       preserveCrew: afterFuel.flagship.crewInitialized,
       applyCloneJumpHeal: true,
@@ -4046,13 +4102,7 @@ function applyJumpToBeacon(state: SimState, beaconId: string): SimState {
   if (dest.isExit) {
     const clean = resetPlayerForNewBeacon({ ...afterFuel, hazard: 'none', enemy: null, store: null }, true);
     if (state.sectorIndex >= SECTOR_ECONOMY_SPEC.totalSectors - 1) {
-      if (clean.flagship.defeatedPhases.length > 0 && !clean.flagship.defeatedPhases.includes(3)) {
-        if (clean.flagship.beaconId === dest.id) {
-          return spawnFlagshipPhase(clean, clean.flagship.phase, { preserveCrew: clean.flagship.crewInitialized });
-        }
-        return setBanner({ ...clean, mode: 'combat' }, `CITADEL ANCHOR HOLDING — PURSUE DREADNOUGHT PHASE ${clean.flagship.phase}!`, 3.5);
-      }
-      return openEventModal(clean, SECTOR_8_EXIT_HOOK_EVENT_ID);
+      return resolveSector8ExitInteraction(clean, dest.id, 'combat', false);
     }
     return setBanner(
       {
@@ -5066,14 +5116,15 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
     }
     case 'open_sector_tree': {
       if (state.sectorIndex >= SECTOR_ECONOMY_SPEC.totalSectors - 1) {
-        if (state.flagship.defeatedPhases.length > 0 && !state.flagship.defeatedPhases.includes(3)) {
-          return setBanner(
-            { ...state, mode: 'sector_map', paused: true, speed: 0 },
-            `PURSUE SOVEREIGN DREADNOUGHT PHASE ${state.flagship.phase} ON THE CITADEL MAP!`,
-            3.2,
-          );
+        const curBeacon = state.sectorMap.nodes.find((n) => n.id === state.sectorMap.currentBeaconId);
+        if (curBeacon?.isExit && canPlayerOpenJumpMap(state)) {
+          return resolveSector8ExitInteraction(state, curBeacon.id, 'sector_map', false);
         }
-        return openEventModal(state, SECTOR_8_EXIT_HOOK_EVENT_ID);
+        return setBanner(
+          { ...state, mode: 'sector_map', paused: true, speed: 0 },
+          `PURSUE SOVEREIGN DREADNOUGHT PHASE ${state.flagship.phase} ON THE CITADEL MAP!`,
+          3.2,
+        );
       }
       return { ...state, mode: 'sector_tree', paused: true, speed: 0 };
     }

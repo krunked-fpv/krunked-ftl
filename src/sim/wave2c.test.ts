@@ -322,14 +322,36 @@ describe('Wave 2C — Sector 1-8 Tree, Long-Range Scanner, Store & Event Engine'
       expect(cur.sectorIndex).toBe(c + 1);
     }
 
-    // Reaching Sector 8 exit opens the Wave 2D Sovereign Dreadnought hook event
+    // Reaching Sector 8 exit while the Flagship is still away holds position; once it reaches exit, the Wave 2D hook opens
+    const start8 = cur.sectorMap.nodes[0]!;
     const exit8 = cur.sectorMap.nodes.find((n) => n.isExit)!;
-    const atPrev: SimState = {
+    const prev8Id = exit8.neighborIds[0]!;
+    const atPrevBossAway: SimState = {
       ...cur,
       enemy: null,
-      sectorMap: { ...cur.sectorMap, currentBeaconId: exit8.neighborIds[0]! },
+      sectorMap: { ...cur.sectorMap, currentBeaconId: prev8Id },
+      flagship: {
+        ...cur.flagship,
+        beaconId: start8.id,
+        routeBeaconIds: [start8.id, prev8Id, exit8.id],
+        jumpsToBase: 2,
+        baseAssaultCountdown: null,
+      },
     };
-    const hook = stepSim(atPrev, [{ type: 'jump_to_beacon', beaconId: exit8.id }], false).state;
+    const holding = stepSim(atPrevBossAway, [{ type: 'jump_to_beacon', beaconId: exit8.id }], false).state;
+    expect(holding.activeEvent).toBeNull();
+    expect(holding.isBossEncounter).toBe(false);
+
+    const atPrevBossPresent: SimState = {
+      ...atPrevBossAway,
+      flagship: {
+        ...atPrevBossAway.flagship,
+        beaconId: exit8.id,
+        routeBeaconIds: [exit8.id],
+        jumpsToBase: 0,
+      },
+    };
+    const hook = stepSim(atPrevBossPresent, [{ type: 'jump_to_beacon', beaconId: exit8.id }], false).state;
     expect(hook.mode).toBe('event');
     expect(hook.activeEvent?.eventId).toBe(SECTOR_8_EXIT_HOOK_EVENT_ID);
   });
