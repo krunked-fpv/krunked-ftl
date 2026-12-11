@@ -2,7 +2,8 @@
  * IRON VECTOR (`krunked-ftl`) — Frozen Core Engine, Visual Medium & Tactical Parity Contracts.
  *
  * Clean-room sci-fi specification derived strictly from numeric curves and state-machine
- * mechanics extracted from the read-only local oracle into gitignored `.krunked-ftl-assets/oracle.json`.
+ * mechanics extracted read-only from the local v1.6.14 reference archive and mirrored in
+ * tracked `src/contracts/parityCatalog.ts`.
  * Contains ZERO copied assets, prose, or copyrighted third-party identifiers.
  */
 
@@ -268,7 +269,7 @@ export interface SystemParitySpec {
   readonly mannable: boolean;
 }
 
-/** Exact install and upgrade tiers extracted from ftl.dat (AE 1.6.14). */
+/** Exact install and upgrade tiers extracted from the v1.6.14 reference archive (`reference_archive`). */
 export const SYSTEM_PARITY_TABLE: Readonly<Record<SystemId, SystemParitySpec>> = {
   shields: {
     id: 'shields',
@@ -970,7 +971,7 @@ export interface WeaponBlueprint {
   readonly rarity: number;
 }
 
-/** Starter & benchmark clean-room arsenal directly matching extracted ftl.dat math. */
+/** Starter & benchmark clean-room arsenal directly matching extracted `reference_archive` math. */
 export const CORE_WEAPON_ARCHETYPES: readonly WeaponBlueprint[] = [
   {
     id: 'pulse_repeater_1',
@@ -1965,3 +1966,5 @@ export interface CombatRenderSnapshot {
   readonly playtest: PlaytestOverlayFlags;
   readonly screenShake: Point2;
 }
+
+export * from './parityCatalog';

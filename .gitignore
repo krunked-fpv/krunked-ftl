@@ -4,7 +4,9 @@ dist/
 dist-ssr/
 *.tsbuildinfo
 
-# Docs (keep README.md tracked for fresh worktree cold-boot)
+# Docs: Foundry IP-firewall ignores all *.md except canonical README.md.
+# All portable architecture boundary rules, Wave 0-4 behavioral specs, testable
+# acceptance criteria, and full anonymized parity tables live inside README.md.
 *.md
 !README.md
 

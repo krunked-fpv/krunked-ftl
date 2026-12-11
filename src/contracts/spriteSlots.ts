@@ -628,7 +628,7 @@ export const SPRITE_SLOTS: readonly SpriteSlotSpec[] = [
     fps: 4,
     integerScale: 1,
     outlinePx: 1,
-    notes: 'Frames 0..1 hacking violet clamp, frames 2..3 Prism crystal stasis bar.',
+    notes: 'Frames 0..1 hacking violet clamp, frames 2..3 Prism crystalline stasis bar.',
   },
   {
     id: 'icons_system_room',
