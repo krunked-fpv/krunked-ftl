@@ -696,11 +696,31 @@ describe('Director — sim state to music scene & biome', () => {
     }
   });
 
-  it('muffles only a tactical combat pause', () => {
+  it('muffles only a tactical combat pause or mid-fight Ship Refit overlay', () => {
     const s = combat();
     expect(deriveMusicDirective({ ...s, paused: true }).muffled).toBe(true);
     expect(deriveMusicDirective({ ...s, paused: false }).muffled).toBe(false);
     expect(deriveMusicDirective({ ...s, mode: 'hangar', paused: true }).muffled).toBe(false);
+
+    // Backlog #8: opening SHIP [U] during active combat keeps battle music active and low-pass muffled
+    const refitMidFight = stepSim({ ...s, paused: false }, [{ type: 'open_ship_upgrade' }], false).state;
+    expect(refitMidFight.mode).toBe('ship_upgrade');
+    expect(deriveMusicDirective(refitMidFight)).toMatchObject({ scene: 'battle', muffled: true });
+
+    // Boss combat keeps flagship phase and muffled battle score while inspecting SHIP [U]
+    const boss = stepSim(s, [{ type: 'debug', action: { type: 'jump_flagship_phase', phase: 2 } }], false).state;
+    const bossRefit = stepSim(boss, [{ type: 'open_ship_upgrade' }], false).state;
+    expect(deriveMusicDirective(bossRefit)).toEqual({ scene: 'battle', mood: 'citadel', bossPhase: 2, muffled: true });
+
+    // Peaceful / post-combat SHIP [U] stays in calm unmuffled explore ambience
+    const peacefulRefit = stepSim({ ...s, enemy: null }, [{ type: 'open_ship_upgrade' }], false).state;
+    expect(deriveMusicDirective(peacefulRefit)).toMatchObject({ scene: 'explore', bossPhase: 0, muffled: false });
+
+    // MusicEngine snapshot exposes live muffled flag through GameAudio
+    const { audio } = makeAudio();
+    audio.unlock();
+    audio.onFrame(refitMidFight);
+    expect(audio.getSnapshot().music?.muffled).toBe(true);
   });
 });
 

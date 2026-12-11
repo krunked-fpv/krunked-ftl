@@ -34,6 +34,7 @@ import {
   type DifficultyId,
   type DoorState,
   type DroneSlotState,
+  type GameScreenMode,
   type HazardKind,
   type PixelRect,
   type Point2,
@@ -160,7 +161,24 @@ export function computeWarpChargeRatePerSec(ship: ShipRenderSnapshot): number {
   return baseRate * rankMult;
 }
 
+function isTerminalScreenMode(mode: GameScreenMode): boolean {
+  return mode === 'title' || mode === 'hangar' || mode === 'victory' || mode === 'defeat';
+}
+
+function isPlayerDefeatedState(state: SimState): boolean {
+  return !state.playtest.godMode && state.player.hull <= 0;
+}
+
 export function canPlayerOpenJumpMap(state: SimState): boolean {
+  if (
+    isTerminalScreenMode(state.mode) ||
+    state.mode === 'event' ||
+    state.activeEvent !== null ||
+    state.surrenderOffer !== null ||
+    isPlayerDefeatedState(state)
+  ) {
+    return false;
+  }
   if (state.mode === 'sector_map' || state.mode === 'store') return true;
   if (!state.enemy || state.enemy.hull <= 0) return true;
   return state.warpChargeSec >= state.warpChargeRequiredSec - EPS;
@@ -2718,6 +2736,7 @@ function issueCrewMove(
       tileIndex,
       hostileToShip,
       canBypassHack,
+      !hostileToShip,
     );
     if (waypoints.length === 0) return member;
     return {
@@ -4703,6 +4722,9 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
         mode: 'title',
         paused: true,
         speed: 0,
+        activeEvent: null,
+        surrenderOffer: null,
+        victoryReward: null,
         activeTargetMode: 'none',
         selectedWeaponSlot: null,
         playtest: { ...state.playtest, visible: false },
@@ -4713,12 +4735,23 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
         mode: 'hangar',
         paused: true,
         speed: 0,
+        activeEvent: null,
+        surrenderOffer: null,
+        victoryReward: null,
         activeTargetMode: 'none',
         selectedWeaponSlot: null,
         playtest: { ...state.playtest, visible: false },
       };
     case 'open_ship_upgrade': {
-      if (state.mode === 'title' || state.mode === 'hangar' || state.mode === 'victory' || state.mode === 'defeat') {
+      if (
+        isTerminalScreenMode(state.mode) ||
+        state.mode === 'event' ||
+        state.mode === 'sector_tree' ||
+        state.activeEvent !== null ||
+        state.surrenderOffer !== null ||
+        state.victoryReward !== null ||
+        isPlayerDefeatedState(state)
+      ) {
         return state;
       }
       if (state.mode === 'ship_upgrade') {
@@ -4746,6 +4779,7 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
     case 'equip_cargo_drone':
       return applyEquipCargoDrone(state, cmd.cargoIndex, cmd.slotIndex);
     case 'set_paused':
+      if (isTerminalScreenMode(state.mode)) return state;
       return { ...state, paused: cmd.paused, speed: cmd.paused ? 0 : state.activeSpeed };
     case 'set_target_mode':
       return {
@@ -4754,10 +4788,12 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
         selectedWeaponSlot: cmd.mode === 'none' ? state.selectedWeaponSlot : null,
       };
     case 'toggle_pause': {
+      if (isTerminalScreenMode(state.mode)) return state;
       const paused = !state.paused;
       return { ...state, paused, speed: paused ? 0 : state.activeSpeed };
     }
     case 'set_speed': {
+      if (isTerminalScreenMode(state.mode)) return state;
       return { ...state, activeSpeed: cmd.speed, paused: false, speed: cmd.speed };
     }
     case 'adjust_system_power':
@@ -4921,14 +4957,32 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
         }
       }
       if (!assignedAny && eligibleCrossRoom > 0) {
-        return setBanner({ ...state, player }, 'PATH BLOCKED - OPEN DOORS', 2.0);
+        return setBanner({ ...state, player }, 'PATH BLOCKED - DOORS LOCKED', 2.0);
       }
       return { ...state, player };
     }
     case 'save_battle_stations': {
+      const bp = getHullBlueprint(state.player.blueprintId);
+      const tilePx = DISPLAY_CONTRACT.deckTilePx;
+      const usedByRoom = new Map<number, number[]>();
       const bindings: BattleStationBinding[] = state.player.crew
         .filter((c) => c.hp > 0 && c.owner === 'player')
-        .map((c) => ({ crewId: c.id, roomId: c.roomId, tileIndex: c.tileIndex }));
+        .map((c) => {
+          const lastWp = c.pathWaypoints.length > 0 ? c.pathWaypoints[c.pathWaypoints.length - 1] : undefined;
+          const destRoom = lastWp
+            ? findRoomAtPoint(bp, state.player.originX, state.player.originY, lastWp.x, lastWp.y - 6, tilePx)
+            : null;
+          const stationRoom = destRoom ?? bp.rooms.find((r) => r.id === c.roomId) ?? bp.rooms[0]!;
+          const maxTiles = stationRoom.cols * stationRoom.rows;
+          const taken = usedByRoom.get(stationRoom.id) ?? [];
+          let tileIndex = c.tileIndex;
+          if (!Number.isInteger(tileIndex) || tileIndex < 0 || tileIndex >= maxTiles || taken.includes(tileIndex)) {
+            tileIndex = pickFreeTileInRoom(stationRoom, taken, true);
+          }
+          taken.push(tileIndex);
+          usedByRoom.set(stationRoom.id, taken);
+          return { crewId: c.id, roomId: stationRoom.id, tileIndex };
+        });
       let next: SimState = {
         ...state,
         battleStations: { ...state.battleStations, bindings },
@@ -4945,6 +4999,9 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
         if (member.hp <= 0 || member.owner !== 'player' || member.mindControlledSec > 0) return member;
         const binding = state.battleStations.bindings.find((b) => b.crewId === member.id);
         if (!binding) return member;
+        const targetRoom = bp.rooms.find((r) => r.id === binding.roomId);
+        if (!targetRoom) return member;
+        const safeTileIndex = clamp(binding.tileIndex, 0, targetRoom.cols * targetRoom.rows - 1);
         const waypoints = buildCrewWaypoints(
           bp,
           player.doors,
@@ -4952,8 +5009,10 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
           player.originY,
           member.roomId,
           binding.roomId,
-          binding.tileIndex,
+          safeTileIndex,
           false,
+          false,
+          true,
         );
         if (waypoints.length === 0) {
           if (member.roomId !== binding.roomId) blockedCount += 1;
@@ -4962,7 +5021,7 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
         movedCount += 1;
         return {
           ...member,
-          tileIndex: binding.tileIndex,
+          tileIndex: safeTileIndex,
           pathWaypoints: waypoints,
           action: 'walking' as CrewActionState,
         };
@@ -4970,7 +5029,7 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
       player = { ...player, crew };
       let next: SimState = { ...state, player };
       if (movedCount === 0 && blockedCount > 0) {
-        return setBanner(next, 'RECALL BLOCKED - OPEN DOORS', 2.0);
+        return setBanner(next, 'RECALL BLOCKED - DOORS LOCKED', 2.0);
       }
       next = withEffect(next, 'text', player.originX + 120, player.originY + 12, 'ALL HANDS RECALL', '#49c6f2', 1.3);
       return setBanner(next, 'CREW RECALLED TO BATTLE STATIONS', 2.0);
@@ -5180,7 +5239,13 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
       const cleared: SimState = { ...state, activeEvent: null };
       if (cleared.player.hull <= 0 && !cleared.playtest.godMode) {
         events.push({ tick: cleared.tick, kind: 'defeat', detail: 'hull' });
-        return { ...cleared, mode: 'defeat', paused: true, speed: 0 };
+        return {
+          ...cleared,
+          mode: 'defeat',
+          paused: true,
+          speed: 0,
+          runStats: { ...cleared.runStats, defeatReason: 'hull' },
+        };
       }
       if (ev.pendingVictoryPreview) {
         return finalizeRunVictory(cleared, events, 'citadel_event');
@@ -5260,6 +5325,16 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
       );
     }
     case 'open_sector_tree': {
+      if (
+        isTerminalScreenMode(state.mode) ||
+        state.mode === 'event' ||
+        state.activeEvent !== null ||
+        state.surrenderOffer !== null ||
+        state.victoryReward !== null ||
+        isPlayerDefeatedState(state)
+      ) {
+        return state;
+      }
       if (state.sectorIndex >= SECTOR_ECONOMY_SPEC.totalSectors - 1) {
         const curBeacon = state.sectorMap.nodes.find((n) => n.id === state.sectorMap.currentBeaconId);
         if (curBeacon?.isExit && canPlayerOpenJumpMap(state)) {
@@ -5274,6 +5349,15 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
       return { ...state, mode: 'sector_tree', paused: true, speed: 0 };
     }
     case 'select_next_sector': {
+      if (
+        isTerminalScreenMode(state.mode) ||
+        state.mode === 'event' ||
+        state.activeEvent !== null ||
+        state.surrenderOffer !== null ||
+        isPlayerDefeatedState(state)
+      ) {
+        return state;
+      }
       const curNode = state.sectorTree.nodes.find((n) => n.id === state.sectorTree.currentNodeId);
       const nextNode = state.sectorTree.nodes.find((n) => n.id === cmd.nodeId);
       if (!curNode || !nextNode) return state;
@@ -5284,10 +5368,18 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
     case 'set_store_page':
       return { ...state, storePage: cmd.page };
     case 'open_sector_map': {
+      if (
+        isTerminalScreenMode(state.mode) ||
+        state.mode === 'event' ||
+        state.activeEvent !== null ||
+        state.surrenderOffer !== null ||
+        isPlayerDefeatedState(state)
+      ) {
+        return state;
+      }
       if (state.mode === 'sector_map' || state.mode === 'ship_upgrade') {
         return { ...state, mode: state.store ? 'store' : 'combat' };
       }
-      if (state.mode === 'title' || state.mode === 'hangar' || state.mode === 'event' || state.surrenderOffer) return state;
       if (state.victoryReward) {
         return applySingleCommand(state, { type: 'claim_victory_reward' }, events);
       }
@@ -5305,6 +5397,9 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
     case 'close_overlay_screen': {
       if (state.playtest.visible) {
         return { ...state, playtest: { ...state.playtest, visible: false } };
+      }
+      if (isTerminalScreenMode(state.mode) || state.mode === 'event') {
+        return state;
       }
       if (state.mode === 'sector_map' || state.mode === 'ship_upgrade') {
         return { ...state, mode: state.store ? 'store' : 'combat' };
@@ -5330,10 +5425,31 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
       };
     }
     case 'jump_to_beacon':
+      if (
+        isTerminalScreenMode(state.mode) ||
+        state.mode === 'event' ||
+        state.activeEvent !== null ||
+        state.surrenderOffer !== null ||
+        isPlayerDefeatedState(state)
+      ) {
+        return state;
+      }
       return applyJumpToBeacon(state, cmd.beaconId);
     case 'wait_distress_fuel':
+      if (
+        isTerminalScreenMode(state.mode) ||
+        state.mode === 'event' ||
+        state.activeEvent !== null ||
+        state.surrenderOffer !== null ||
+        isPlayerDefeatedState(state)
+      ) {
+        return state;
+      }
       return applyEmergencyDistressWait(state);
     case 'buy_store_item':
+      if (isTerminalScreenMode(state.mode) || state.mode === 'event' || state.activeEvent !== null) {
+        return state;
+      }
       return applyStorePurchase(state, cmd.item);
     case 'debug_switch_ship':
       return switchPlayerShip(state, cmd.shipId, state.mode !== 'hangar' ? true : false);
@@ -6273,15 +6389,20 @@ function tickCrewForSide(
                   ship.originY,
                   member.roomId,
                   destRoom.id,
-                  member.tileIndex,
+                  clamp(member.tileIndex, 0, destRoom.cols * destRoom.rows - 1),
                   hostileToShip,
                   canBypassHack,
+                  !hostileToShip,
                 )
               : [];
           if (rerouted.length > 0) {
             member.pathWaypoints = [...rerouted];
             member.action = 'walking';
           } else {
+            const curRm = bp.rooms.find((r) => r.id === member.roomId);
+            if (curRm && (member.tileIndex < 0 || member.tileIndex >= curRm.cols * curRm.rows)) {
+              member.tileIndex = clamp(member.tileIndex, 0, curRm.cols * curRm.rows - 1);
+            }
             member.pathWaypoints = [];
             member.action = 'idle';
           }
@@ -6297,21 +6418,23 @@ function tickCrewForSide(
           continue;
         }
         const bypassedHack = Boolean(ds && ds.hackLocked && canBypassHack);
-        if (ds && !bypassedHack && !ds.open && ds.forcedOpenSec <= 0) {
+        if (ds && !bypassedHack && !ds.open) {
           if (hostileToShip) {
-            if (ds.hp > 0) {
-              member.action = 'fighting';
-              ds.hp = Math.max(0, ds.hp - 12 * speciesMeleeMult * mcDmgMult * DT);
-              if (ds.hp <= 0) {
-                ds.open = true;
-                ds.forcedOpenSec = 2.0;
+            if (ds.forcedOpenSec <= 0) {
+              if (ds.hp > 0) {
+                member.action = 'fighting';
+                ds.hp = Math.max(0, ds.hp - 12 * speciesMeleeMult * mcDmgMult * DT);
+                if (ds.hp <= 0) {
+                  ds.open = true;
+                  ds.forcedOpenSec = 2.0;
+                }
+                continue;
               }
-              continue;
+              ds.forcedOpenSec = 0.7;
             }
-            ds.forcedOpenSec = 0.7;
           } else {
-            rerouteOrStop();
-            continue;
+            // Friendly crew automatically open unlocked interior doors as they cross and let them auto-close behind them.
+            ds.forcedOpenSec = Math.max(ds.forcedOpenSec, 0.75);
           }
         }
         member.roomId = nextRoom.id;
@@ -7120,8 +7243,11 @@ function areSyncedPeersReady(weapons: readonly WeaponSlotState[], group: number,
   let neededOrdnance = 0;
   for (const peer of weapons) {
     if (!peer.powered || peer.volleySyncGroup !== group) continue;
+    const cost = getWeaponBlueprint(peer.blueprintId).ordnanceCost;
+    // A dry missile/bomb peer cannot fire at all and must not permanently deadlock ammo-free synced peers.
+    if (cost > availableOrdnance) continue;
     if (peer.chargeSec < peer.effectiveCooldownSec - EPS && peer.storedChargeLevels < 1) return false;
-    neededOrdnance += getWeaponBlueprint(peer.blueprintId).ordnanceCost;
+    neededOrdnance += cost;
   }
   return neededOrdnance <= availableOrdnance;
 }
@@ -7977,12 +8103,12 @@ function tickEnemyAi(state: SimState, events: SimEvent[]): SimState {
       ) {
         return false;
       }
-      const openPath = findRoomPath(enemyBp, enemy.doors, c.roomId, urgentRoom.id, false);
+      const openPath = findRoomPath(enemyBp, enemy.doors, c.roomId, urgentRoom.id, false, false, false);
       if (openPath.length > 0) {
         chosenPath = openPath;
         return true;
       }
-      const planned = findRoomPath(enemyBp, unlockedOpenDoors, c.roomId, urgentRoom.id, false);
+      const planned = findRoomPath(enemyBp, unlockedOpenDoors, c.roomId, urgentRoom.id, false, false, true);
       if (planned.length > 0) {
         chosenPath = planned;
         return true;
@@ -8106,9 +8232,9 @@ function tickEnemyAi(state: SimState, events: SimEvent[]): SimState {
           const doorIdsToOpen = new Set<number>();
           for (const candidate of candidates) {
             if (dispatchIds.length >= desiredSquad) break;
-            const openPath = findRoomPath(enemyBp, curEnemy.doors, candidate.roomId, eTlp.roomId, false);
+            const openPath = findRoomPath(enemyBp, curEnemy.doors, candidate.roomId, eTlp.roomId, false, false, false);
             const path =
-              openPath.length > 0 ? openPath : findRoomPath(enemyBp, unlockedOpenDoors, candidate.roomId, eTlp.roomId, false);
+              openPath.length > 0 ? openPath : findRoomPath(enemyBp, unlockedOpenDoors, candidate.roomId, eTlp.roomId, false, false, true);
             if (path.length === 0) continue;
             dispatchIds.push(candidate.id);
             for (const step of path) {

@@ -31,7 +31,7 @@ export function findRoomPath(
   goalRoomId: number,
   isHostileToShip: boolean,
   canBypassHackLock: boolean = false,
-  canOpenClosedDoors: boolean = false,
+  canOpenClosedDoors: boolean = !isHostileToShip,
 ): readonly DoorStepInfo[] {
   if (startRoomId === goalRoomId) return [];
 
@@ -116,7 +116,7 @@ export function buildCrewWaypoints(
   goalTileIndex: number,
   isHostileToShip: boolean,
   canBypassHackLock: boolean = false,
-  canOpenClosedDoors: boolean = false,
+  canOpenClosedDoors: boolean = !isHostileToShip,
 ): readonly Point2[] {
   const goalRoom: RoomBlueprint | undefined = blueprint.rooms.find((r) => r.id === goalRoomId);
   if (!goalRoom) return [];

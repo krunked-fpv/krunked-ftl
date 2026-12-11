@@ -156,9 +156,38 @@ interface IronVectorDebugHandle {
   pollGamepads(): { readonly dx: number; readonly dy: number; readonly active: boolean };
 }
 
+interface KrunkedQaTelemetry {
+  readonly hp: number;
+  readonly maxHp: number;
+  readonly hull: number;
+  readonly maxHull: number;
+  readonly crewHp: number;
+  readonly crewAlive: number;
+  readonly enemyHull: number | null;
+  readonly enemyMaxHull: number | null;
+  readonly sector: number;
+  readonly sectorIndex: number;
+  readonly beacon: string;
+  readonly encounterIndex: number;
+  readonly screen: SimState['mode'];
+  readonly phase: string;
+  readonly activeModal: string | null;
+  readonly paused: boolean;
+  readonly speed: number;
+  readonly tick: number;
+  readonly renderFps: number;
+  readonly simHz: number;
+  readonly consoleErrorCount: number;
+  readonly tutorialPhase: TutorialControllerState['phase'];
+  readonly tutorialStep: TutorialControllerState['step'];
+  readonly audioScene: string | null;
+  readonly audioMuffled: boolean | null;
+}
+
 declare global {
   interface Window {
     __IRON_VECTOR__?: IronVectorDebugHandle;
+    __KRUNKED_QA__?: Readonly<KrunkedQaTelemetry>;
   }
 }
 
@@ -296,6 +325,18 @@ function bootstrap(): void {
   let hoveredDoorId: number | null = null;
   let renderFps = 60;
   let simHz: number = SIM_CLOCK.tickHz;
+  let consoleErrorCount = 0;
+  const origConsoleError = console.error.bind(console);
+  console.error = (...args: unknown[]): void => {
+    consoleErrorCount += 1;
+    origConsoleError(...args);
+  };
+  window.addEventListener('error', () => {
+    consoleErrorCount += 1;
+  });
+  window.addEventListener('unhandledrejection', () => {
+    consoleErrorCount += 1;
+  });
   let fpsCap: FpsCapOption = loadInitialFpsCap();
   const framePacer = createFramePacer();
   let framesInWindow = 0;
@@ -644,7 +685,6 @@ function bootstrap(): void {
       briefingVisible = true;
       shipUpgradeTab = 'systems';
       tutorial = beginTutorialForNewVoyage(tutorial);
-      emitTutorialStep(prevStep, tutorial);
       if (!instant) {
         transitions.startArrivalGlide(0);
         audio.emitTransition('onJumpSpool', { fromBeaconId: 'hangar', toBeaconId: state.sectorMap.currentBeaconId, sectorIndex: 0 });
@@ -691,6 +731,7 @@ function bootstrap(): void {
       });
     }
 
+    audio.onFrame(state);
     flushDrawerTransition(wasDrawerVisible);
     syncModalTransition();
     refreshHoverTargets();
@@ -1061,7 +1102,18 @@ function bootstrap(): void {
 
     // 2. Top bar Ship Upgrades, Help, Scrap quick-link, speed, FPS cap cycle & jump buttons
     if (!isRight) {
-      if (pointInRect(pt.x, pt.y, getTopBarShipButtonRect()) || pointInRect(pt.x, pt.y, getTopBarScrapClickRect())) {
+      const terminalMode = state.mode === 'defeat' || state.mode === 'victory';
+      const modalBlockingNav =
+        terminalMode ||
+        state.mode === 'event' ||
+        state.activeEvent !== null ||
+        state.surrenderOffer !== null;
+      if (
+        !modalBlockingNav &&
+        !state.victoryReward &&
+        state.mode !== 'sector_tree' &&
+        (pointInRect(pt.x, pt.y, getTopBarShipButtonRect()) || pointInRect(pt.x, pt.y, getTopBarScrapClickRect()))
+      ) {
         dispatchImmediate({ type: 'open_ship_upgrade' });
         return;
       }
@@ -1073,13 +1125,15 @@ function bootstrap(): void {
         setFpsCap(cycleFpsCap(fpsCap));
         return;
       }
-      for (const chip of getSpeedChipRects()) {
-        if (pointInRect(pt.x, pt.y, chip.rect)) {
-          dispatchImmediate(chip.id === 'pause' ? { type: 'toggle_pause' } : { type: 'set_speed', speed: chip.id });
-          return;
+      if (!terminalMode) {
+        for (const chip of getSpeedChipRects()) {
+          if (pointInRect(pt.x, pt.y, chip.rect)) {
+            dispatchImmediate(chip.id === 'pause' ? { type: 'toggle_pause' } : { type: 'set_speed', speed: chip.id });
+            return;
+          }
         }
       }
-      if (pointInRect(pt.x, pt.y, getJumpButtonRect())) {
+      if (!modalBlockingNav && pointInRect(pt.x, pt.y, getJumpButtonRect())) {
         dispatchImmediate({ type: 'open_sector_map' });
         return;
       }
@@ -1649,6 +1703,7 @@ function bootstrap(): void {
     }
     if (ev.code === 'Space') {
       ev.preventDefault();
+      if (state.mode === 'defeat' || state.mode === 'victory') return;
       if (transitions.isHullBreakupActive) {
         if (transitions.skipHullBreakupIfPastMin(0.35)) {
           audio.emitTransition('onModalOpen', { modalId: 'victory_reward' });
@@ -1674,6 +1729,9 @@ function bootstrap(): void {
         refreshHoverTargets();
         applyCursorStyle();
       }
+      return;
+    }
+    if (state.mode === 'defeat' || state.mode === 'victory') {
       return;
     }
     if (ev.key >= '1' && ev.key <= '4') {
@@ -1734,11 +1792,29 @@ function bootstrap(): void {
     } else if (lower === 'v' && state.mode === 'combat') {
       dispatchImmediate({ type: 'toggle_global_autofire' });
     } else if (lower === 'j') {
-      if (state.mode !== 'title' && state.mode !== 'hangar' && !transitions.isJumpActive) {
+      if (
+        state.mode !== 'title' &&
+        state.mode !== 'hangar' &&
+        state.mode !== 'event' &&
+        !state.activeEvent &&
+        !state.surrenderOffer &&
+        !transitions.isJumpActive &&
+        !transitions.isHullBreakupActive
+      ) {
         dispatchImmediate({ type: 'open_sector_map' });
       }
     } else if (lower === 'u') {
-      if (!transitions.isJumpActive && !transitions.isHullBreakupActive) {
+      if (
+        state.mode !== 'title' &&
+        state.mode !== 'hangar' &&
+        state.mode !== 'event' &&
+        state.mode !== 'sector_tree' &&
+        !state.activeEvent &&
+        !state.surrenderOffer &&
+        !state.victoryReward &&
+        !transitions.isJumpActive &&
+        !transitions.isHullBreakupActive
+      ) {
         dispatchImmediate({ type: 'open_ship_upgrade' });
       }
     } else if (lower === 'h') {
@@ -1816,6 +1892,58 @@ function bootstrap(): void {
     },
     pollGamepads: () => filterGamepadMove(guard, readConnectedGamepads()),
   };
+
+  const resolveTelemetryPhase = (): string => {
+    const tr = transitions.getRenderState();
+    if (tr.jumpPhase !== 'none') return `jump_${tr.jumpPhase}`;
+    if (transitions.isEnemyIntroActive) return 'enemy_intro';
+    if (transitions.isHullBreakupActive) return 'hull_breakup';
+    if (state.mode === 'combat') {
+      if (state.enemy && state.enemy.hull > 0) {
+        const bossPhase = getFlagshipPhaseFromBlueprintId(state.enemy.blueprintId);
+        return bossPhase !== null ? `boss_phase_${bossPhase}` : 'combat_active';
+      }
+      return 'beacon_idle';
+    }
+    return state.mode;
+  };
+
+  Object.defineProperty(window, '__KRUNKED_QA__', {
+    configurable: true,
+    enumerable: true,
+    get: (): Readonly<KrunkedQaTelemetry> => {
+      const ownedCrew = getAllOwnedPlayerCrew(state);
+      const crewHp = Math.round(ownedCrew.reduce((sum, c) => sum + c.hp, 0));
+      const audioSnap = audio.getSnapshot();
+      return Object.freeze({
+        hp: state.player.hull,
+        maxHp: state.player.maxHull,
+        hull: state.player.hull,
+        maxHull: state.player.maxHull,
+        crewHp,
+        crewAlive: ownedCrew.length,
+        enemyHull: state.enemy ? state.enemy.hull : null,
+        enemyMaxHull: state.enemy ? state.enemy.maxHull : null,
+        sector: state.sectorIndex + 1,
+        sectorIndex: state.sectorIndex,
+        beacon: state.sectorMap.currentBeaconId,
+        encounterIndex: state.encounterIndex,
+        screen: state.mode,
+        phase: resolveTelemetryPhase(),
+        activeModal: state.playtest.visible ? 'playtest' : resolveActiveModalId(),
+        paused: state.paused,
+        speed: state.speed,
+        tick: state.tick,
+        renderFps,
+        simHz,
+        consoleErrorCount,
+        tutorialPhase: tutorial.phase,
+        tutorialStep: tutorial.step,
+        audioScene: audioSnap.music?.scene ?? null,
+        audioMuffled: audioSnap.music?.muffled ?? null,
+      });
+    },
+  });
 
   void loadAtlases().then((result) => {
     if (result.stale) return;

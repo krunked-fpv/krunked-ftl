@@ -29,7 +29,7 @@ function isInCombatSpace(s: SimState): boolean {
 }
 
 function hasLiveHostile(s: SimState): boolean {
-  return isInCombatSpace(s) && s.enemy !== null && s.enemy.hull > 0;
+  return (s.mode === 'combat' || s.mode === 'ship_upgrade') && !s.victoryReward && s.enemy !== null && s.enemy.hull > 0;
 }
 
 function deriveMood(s: SimState): BiomeMood {
@@ -46,7 +46,7 @@ export function deriveMusicDirective(s: SimState): MusicDirective {
     scene: battle ? 'battle' : 'explore',
     mood: deriveMood(s),
     bossPhase: battle && s.enemy ? (getFlagshipPhaseFromBlueprintId(s.enemy.blueprintId) ?? 0) : 0,
-    muffled: battle && s.paused,
+    muffled: battle && (s.paused || s.mode === 'ship_upgrade'),
   };
 }
 

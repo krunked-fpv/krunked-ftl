@@ -41,6 +41,7 @@ export interface MusicSnapshot {
   readonly scene: MusicScene;
   readonly mood: BiomeMood;
   readonly bossPhase: BossPhase;
+  readonly muffled: boolean;
   readonly bpm: number;
   readonly stepIndex: number;
   readonly transportOriginSec: number;
@@ -231,6 +232,7 @@ export class MusicEngine {
       scene: this.scene,
       mood: this.mood,
       bossPhase: this.bossPhase,
+      muffled: this.muffled,
       bpm: this.score.bpm,
       stepIndex: this.stepIndex,
       transportOriginSec: this.transportOriginSec,

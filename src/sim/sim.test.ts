@@ -339,44 +339,60 @@ describe('Wave 1B Deterministic Tactical Simulation', () => {
     expect(s.store!.fuelStock).toBe(5);
   });
 
-  it('constrains friendly crew routing and movement to open, unlocked interior doors', () => {
+  it('auto-opens and closes unlocked interior doors for friendly crew while blocking locked doors and airlocks', () => {
     let s: SimState = { ...createInitialSimState(1010), enemy: null };
     const bp = getHullBlueprint(s.player.blueprintId);
     const pilotId = s.player.crew[0]!.id;
+    const airlockIds = new Set(bp.doors.filter((d) => d.isAirlock).map((d) => d.id));
 
-    // Door 0 between Piloting (0) and Shields (2) starts closed -> no path and no traversal
-    expect(findRoomPath(bp, s.player.doors, 0, 2, false)).toHaveLength(0);
+    // Door 0 between Piloting (0) and Shields (2) starts closed -> friendly crew routes through unlocked interior doors
+    expect(findRoomPath(bp, s.player.doors, 0, 2, false)).toHaveLength(1);
+    expect(findRoomPath(bp, s.player.doors, 0, 2, false, false, false)).toHaveLength(0);
     s = stepSim(s, [{ type: 'order_crew_move', crewIds: [pilotId], targetRoomId: 2 }], false).state;
-    s = runTicks(s, 3 * SIM_CLOCK.tickHz).state;
-    expect(s.player.crew.find((c) => c.id === pilotId)?.roomId).toBe(0);
+    expect(s.statusBanner).not.toContain('PATH BLOCKED');
+    let sawTempOpen = false;
+    for (let i = 0; i < 3 * SIM_CLOCK.tickHz; i += 1) {
+      s = stepSim(s, [], true).state;
+      const d0 = s.player.doors.find((d) => d.id === 0)!;
+      if (d0.forcedOpenSec > 0) sawTempOpen = true;
+      // Outer vacuum airlocks must NEVER be opened automatically by crew traversal
+      for (const door of s.player.doors) {
+        if (airlockIds.has(door.id)) {
+          expect(door.open).toBe(false);
+          expect(door.forcedOpenSec).toBe(0);
+        }
+      }
+    }
+    expect(sawTempOpen).toBe(true);
+    expect(s.player.crew.find((c) => c.id === pilotId)?.roomId).toBe(2);
+    // Door automatically closes behind friendly crew after forcedOpenSec expires
     expect(s.player.doors.find((d) => d.id === 0)?.open).toBe(false);
+    expect(s.player.doors.find((d) => d.id === 0)?.forcedOpenSec).toBe(0);
 
-    // Open door 0, start walking, then slam it shut before crossing -> crew halts without passing or opening it
-    s = stepSim(
-      s,
-      [{ type: 'toggle_door', doorId: 0 }, { type: 'order_crew_move', crewIds: [pilotId], targetRoomId: 2 }],
-      false,
-    ).state;
-    s = runTicks(s, 5).state;
-    s = stepSim(s, [{ type: 'toggle_door', doorId: 0 }], false).state;
-    s = runTicks(s, 3 * SIM_CLOCK.tickHz).state;
-    expect(s.player.crew.find((c) => c.id === pilotId)?.roomId).toBe(0);
-    expect(s.player.doors.find((d) => d.id === 0)?.open).toBe(false);
-
-    // Detours around a closed direct door (door 3 between Weapons 4 and Shields 2) via open route 4 -> 5 -> 1 -> 2
+    // Explicitly querying open-only routes still detours around a closed direct door (4 -> 5 -> 1 -> 2)
     const detourDoors = s.player.doors.map((d) => ({
       ...d,
       open: d.id === 6 || d.id === 4 || d.id === 1,
     }));
-    const detour = findRoomPath(bp, detourDoors, 4, 2, false);
+    const detour = findRoomPath(bp, detourDoors, 4, 2, false, false, false);
     expect(detour.map((step) => step.doorId)).toEqual([6, 4, 1]);
 
-    // Locked doors block routing for both friendly and hostile crew, and hostile crew cannot zero-tick open 0-HP locks
+    // Hacked and Prism-stasis-locked doors still block routing and mid-stride movement for friendly crew
     const lockedDoors = s.player.doors.map((d) =>
       d.id === 0 ? { ...d, open: false, hp: 0, maxHp: 0, hackLocked: true } : d,
     );
     expect(findRoomPath(bp, lockedDoors, 0, 2, false)).toHaveLength(0);
     expect(findRoomPath(bp, lockedDoors, 0, 2, true)).toHaveLength(0);
+    const stasisDoors = s.player.doors.map((d) =>
+      d.id === 0 ? { ...d, open: false, stasisLocked: true } : d,
+    );
+    expect(findRoomPath(bp, stasisDoors, 0, 2, false)).toHaveLength(0);
+    const blockedMove = stepSim(
+      { ...s, player: { ...s.player, doors: lockedDoors } },
+      [{ type: 'order_crew_move', crewIds: [pilotId], targetRoomId: 0 }],
+      false,
+    ).state;
+    expect(blockedMove.statusBanner).toContain('PATH BLOCKED');
   });
 
   it('recovers fuel via deterministic emergency distress wait at zero fuel when no usable store is present', () => {
