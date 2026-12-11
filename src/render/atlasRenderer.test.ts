@@ -1,4 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  getSprite,
+  registerManifestSprites,
+  resetAtlases,
+  type AtlasImageLike,
+  type AtlasManifest,
+} from '../assets/atlasLoader';
 import { DISPLAY_CONTRACT, HUD_LAYOUT, SPECIES_IDS } from '../contracts';
 import { createInitialSimState, stepSim } from '../sim';
 import {
@@ -6,7 +13,9 @@ import {
   computeClampedCalloutRect,
   getHullMatteProfileKeys,
   interpolateAngleRad,
+  renderGameFrame,
   sampleInterpolatedRenderState,
+  type RenderUiOverlayState,
 } from './atlasRenderer';
 import {
   getActiveSystemColumnRects,
@@ -189,5 +198,294 @@ describe('Wave 2B — Renderer Matting & HUD Layout Bounds', () => {
     expect(late.shadowRelativeAlpha).toBeLessThanOrEqual(0.50);
     expect(end.textAlpha).toBe(0);
     expect(end.outlineAlpha).toBe(0);
+  });
+});
+
+interface RecordedDrawImage {
+  readonly atlasId: string;
+  readonly sx: number;
+  readonly sy: number;
+  readonly sw: number;
+  readonly sh: number;
+  readonly pivotX: number;
+  readonly pivotY: number;
+  readonly leftX: number;
+  readonly topY: number;
+  readonly dw: number;
+  readonly dh: number;
+  readonly smoothing: boolean;
+}
+
+interface RecordedFillRect {
+  readonly x: number;
+  readonly y: number;
+  readonly w: number;
+  readonly h: number;
+  readonly fillStyle: string;
+}
+
+async function loadTestManifest(): Promise<AtlasManifest> {
+  const loadNodeBuiltin = <T>(specifier: string): Promise<T> =>
+    import(/* @vite-ignore */ specifier) as Promise<T>;
+  const fsMod = await loadNodeBuiltin<{ readFileSync(p: string, enc: 'utf8'): string }>('node:fs');
+  const pathMod = await loadNodeBuiltin<{ dirname(p: string): string; resolve(...parts: string[]): string }>('node:path');
+  const urlMod = await loadNodeBuiltin<{ fileURLToPath(u: string): string }>('node:url');
+  const dir = pathMod.dirname(urlMod.fileURLToPath(import.meta.url));
+  return JSON.parse(fsMod.readFileSync(pathMod.resolve(dir, '..', '..', 'public', 'art', 'manifest.json'), 'utf8')) as AtlasManifest;
+}
+
+function createRecordingCtx() {
+  const draws: RecordedDrawImage[] = [];
+  const rects: RecordedFillRect[] = [];
+  const stack: { tx: number; ty: number; sx: number; sy: number; rotated: boolean }[] = [];
+  let tx = 0;
+  let ty = 0;
+  let scaleX = 1;
+  let scaleY = 1;
+  let rotated = false;
+
+  const ctx = {
+    imageSmoothingEnabled: false,
+    fillStyle: '#000000',
+    globalAlpha: 1,
+    save() {
+      stack.push({ tx, ty, sx: scaleX, sy: scaleY, rotated });
+    },
+    restore() {
+      const prev = stack.pop();
+      if (!prev) return;
+      tx = prev.tx;
+      ty = prev.ty;
+      scaleX = prev.sx;
+      scaleY = prev.sy;
+      rotated = prev.rotated;
+    },
+    translate(x: number, y: number) {
+      tx += x * scaleX;
+      ty += y * scaleY;
+    },
+    scale(x: number, y: number) {
+      scaleX *= x;
+      scaleY *= y;
+    },
+    rotate(_rad: number) {
+      rotated = true;
+    },
+    drawImage(
+      img: AtlasImageLike & { readonly atlasId: string },
+      sx: number,
+      sy: number,
+      sw: number,
+      sh: number,
+      dx: number,
+      dy: number,
+      dw: number,
+      dh: number,
+    ) {
+      const p1x = tx + dx * scaleX;
+      const p2x = tx + (dx + dw) * scaleX;
+      const p1y = ty + dy * scaleY;
+      const p2y = ty + (dy + dh) * scaleY;
+      draws.push({
+        atlasId: img.atlasId,
+        sx,
+        sy,
+        sw,
+        sh,
+        pivotX: rotated ? tx : scaleX < 0 ? tx : p1x,
+        pivotY: rotated ? ty : scaleY < 0 ? ty : p1y,
+        leftX: Math.min(p1x, p2x),
+        topY: Math.min(p1y, p2y),
+        dw,
+        dh,
+        smoothing: ctx.imageSmoothingEnabled,
+      });
+    },
+    fillRect(x: number, y: number, w: number, h: number) {
+      rects.push({
+        x: tx + x * scaleX,
+        y: ty + y * scaleY,
+        w,
+        h,
+        fillStyle: String(ctx.fillStyle),
+      });
+    },
+  };
+
+  return { ctx: ctx as unknown as CanvasRenderingContext2D, draws, rects };
+}
+
+function makeBaseUi(): RenderUiOverlayState {
+  return {
+    pointerX: 320,
+    pointerY: 180,
+    pointerInside: false,
+    hoveredEnemyRoomId: null,
+    hoveredPlayerRoomId: null,
+    hoveredDoorId: null,
+    draggingCrewIds: [],
+    beamDragStart: null,
+    renderFps: 120,
+    simHz: 60,
+    fpsCap: 'uncapped',
+    inputMode: 'mouse',
+  };
+}
+
+describe('Wave 3A — Actual Drawn 1x Sub-Tick Coordinates in renderGameFrame', () => {
+  afterEach(() => {
+    resetAtlases();
+  });
+
+  it('matches emitted drawImage and beam-tip rects to quantized samples with zero mixels across 4 sub-tick alphas', async () => {
+    const manifest = await loadTestManifest();
+    const fakeImages = new Map<string, AtlasImageLike & { readonly atlasId: string }>(
+      Object.entries(manifest.atlases).map(([id, meta]) => [
+        id,
+        { atlasId: id, width: meta.width, height: meta.height, naturalWidth: meta.width, naturalHeight: meta.height },
+      ]),
+    );
+    registerManifestSprites(manifest, fakeImages);
+
+    let state = createInitialSimState(424242, 'standard', 'vanguard_a', 'combat');
+    const walkerId = state.player.crew[0]!.id;
+    state = stepSim(
+      state,
+      [
+        { type: 'debug_grant_all_systems' },
+        { type: 'debug_trigger_drone_test' },
+        { type: 'debug_instant_charge' },
+        { type: 'target_weapon', slotIndex: 0, roomId: 0 },
+        { type: 'debug', action: { type: 'step_ticks', count: 4 } },
+      ],
+      false,
+    ).state;
+
+    // Position the tracked crew member with a sub-pixel crossing from 140.2 -> 140.8 plus fractional hull recoil
+    // so double-rounding discrepancies between renderGameFrame and sampleInterpolatedRenderState would immediately fail.
+    state = {
+      ...state,
+      prevScreenShake: { x: -1.6, y: 0.4 },
+      screenShake: { x: 1.6, y: -0.4 },
+      hullRecoil: { player: { prevX: -1.4, x: -0.2 }, enemy: { prevX: 0, x: 1.4 } },
+      player: {
+        ...state.player,
+        crew: state.player.crew.map((c) =>
+          c.id === walkerId ? { ...c, action: 'walking' as const, facing: 'e' as const, pos: { prevX: 140.4, prevY: 160, x: 141.0, y: 160 } } : c,
+        ),
+      },
+      beams: [
+        {
+          id: 9001,
+          sourceSide: 'player',
+          targetSide: 'enemy',
+          startPoint: { x: 430, y: 120 },
+          endPoint: { x: 486, y: 150 },
+          progress: 0.4,
+          hullDamage: 2,
+          shieldPierce: 0,
+          crewDamageHp: 30,
+          fireChancePct: 0,
+          emptyRoomDoubleHull: false,
+          struckRoomIds: [],
+        },
+      ],
+      beamPrevProgressById: { 9001: 0.25 },
+    };
+
+    const projSpec = getSprite(state.projectiles[0]!.spriteSlotId)!;
+    const crewSpec = getSprite('crew_terran_sheet')!;
+    const alphas = [0.125, 0.375, 0.625, 0.875] as const;
+    const drawnProjXs: number[] = [];
+    const drawnBeamTipXs: number[] = [];
+
+    for (const alpha of alphas) {
+      const sample = sampleInterpolatedRenderState(state, alpha);
+      const { ctx, draws, rects } = createRecordingCtx();
+      renderGameFrame(ctx, state, makeBaseUi(), alpha);
+
+      for (const d of draws) {
+        expect(d.smoothing).toBe(false);
+        expect(Number.isInteger(d.leftX), `fractional drawImage x: ${d.leftX}`).toBe(true);
+        expect(Number.isInteger(d.topY), `fractional drawImage y: ${d.topY}`).toBe(true);
+        expect(Number.isInteger(d.dw) && Number.isInteger(d.dh)).toBe(true);
+      }
+
+      const expectedProjLeft = sample.projectiles[0]!.x + sample.screenShake.x - projSpec.anchorX;
+      const expectedProjTop = sample.projectiles[0]!.y + sample.screenShake.y - projSpec.anchorY;
+      const projDraw = draws.find(
+        (d) =>
+          d.atlasId === projSpec.atlas &&
+          d.sw === projSpec.frameWidth &&
+          d.sh === projSpec.frameHeight &&
+          d.leftX === expectedProjLeft &&
+          d.topY === expectedProjTop,
+      );
+      expect(projDraw, `missing projectile draw at (${expectedProjLeft}, ${expectedProjTop}) for alpha=${alpha}`).toBeDefined();
+      drawnProjXs.push(sample.projectiles[0]!.x);
+
+      const expectedTipLeft = sample.beams[0]!.tipX + sample.screenShake.x - 2;
+      const expectedTipTop = sample.beams[0]!.tipY + sample.screenShake.y - 2;
+      const tipRect = rects.find(
+        (r) => r.fillStyle === '#ffffff' && r.w === 5 && r.h === 5 && r.x === expectedTipLeft && r.y === expectedTipTop,
+      );
+      expect(tipRect, `missing beam tip flash at (${expectedTipLeft}, ${expectedTipTop}) for alpha=${alpha}`).toBeDefined();
+      drawnBeamTipXs.push(sample.beams[0]!.tipX);
+
+      const walkerSample = sample.crew.find((c) => c.id === walkerId)!;
+      const expectedCrewLeft = walkerSample.x + sample.screenShake.x - crewSpec.anchorX;
+      const expectedCrewTop = walkerSample.y + sample.screenShake.y - crewSpec.anchorY;
+      const crewDraw = draws.find(
+        (d) =>
+          d.atlasId === crewSpec.atlas &&
+          d.sw === crewSpec.frameWidth &&
+          d.sh === crewSpec.frameHeight &&
+          d.leftX === expectedCrewLeft &&
+          d.topY === expectedCrewTop,
+      );
+      expect(crewDraw, `crew draw mismatched sample at (${expectedCrewLeft}, ${expectedCrewTop}) for alpha=${alpha}`).toBeDefined();
+
+      for (const drone of sample.drones) {
+        const expectedLeft = drone.x + sample.screenShake.x;
+        const expectedTop = drone.y + sample.screenShake.y;
+        const matched = draws.some((d) => expectedLeft >= d.leftX && expectedLeft <= d.leftX + d.dw && expectedTop >= d.topY && expectedTop <= d.topY + d.dh);
+        expect(matched, `missing drone draw around (${expectedLeft}, ${expectedTop}) for alpha=${alpha}`).toBe(true);
+      }
+    }
+
+    // Fast actors (>= 4 native px per 60 Hz tick) advance strictly on every drawn 1x quarter-tick frame.
+    for (let i = 1; i < alphas.length; i += 1) {
+      expect(drawnProjXs[i]!).toBeGreaterThan(drawnProjXs[i - 1]!);
+      expect(drawnBeamTipXs[i]!).toBeGreaterThan(drawnBeamTipXs[i - 1]!);
+    }
+
+    // Slower sub-pixel actors cross native 1x pixel boundaries mid-tick rather than freezing until the next 60 Hz tick.
+    const staticShakeState = {
+      ...state,
+      prevScreenShake: { x: 0, y: 0 },
+      screenShake: { x: 0, y: 0 },
+      hullRecoil: { player: { prevX: 0, x: 0 }, enemy: { prevX: 0, x: 0 } },
+      player: {
+        ...state.player,
+        crew: state.player.crew.map((c) =>
+          c.id === walkerId ? { ...c, action: 'walking' as const, facing: 'e' as const, pos: { prevX: 140.2, prevY: 160, x: 140.8, y: 160 } } : c,
+        ),
+      },
+    };
+    const crewDrawnXs = alphas.map((alpha) => {
+      const { ctx, draws } = createRecordingCtx();
+      renderGameFrame(ctx, staticShakeState, makeBaseUi(), alpha);
+      const match = draws.find(
+        (d) =>
+          d.atlasId === crewSpec.atlas &&
+          d.sw === crewSpec.frameWidth &&
+          d.sh === crewSpec.frameHeight &&
+          d.topY === 160 - crewSpec.anchorY &&
+          Math.abs(d.leftX - (140 - crewSpec.anchorX)) <= 2,
+      );
+      expect(match).toBeDefined();
+      return match!.leftX + crewSpec.anchorX;
+    });
+    expect(crewDrawnXs).toEqual([140, 140, 141, 141]);
   });
 });

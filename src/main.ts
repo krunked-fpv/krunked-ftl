@@ -8,6 +8,11 @@
  */
 
 import {
+  consumeRenderBudget,
+  createFramePacer,
+  resetFramePacer,
+} from './app/framePacer';
+import {
   createInputGuard,
   filterGamepadMove,
   recordMousePointerMove,
@@ -201,6 +206,7 @@ function bootstrap(): void {
   let renderFps = 60;
   let simHz: number = SIM_CLOCK.tickHz;
   let fpsCap: FpsCapOption = loadInitialFpsCap();
+  const framePacer = createFramePacer();
   let framesInWindow = 0;
   let ticksInWindow = 0;
   let renderFrameCount = 0;
@@ -214,6 +220,7 @@ function bootstrap(): void {
   const setFpsCap = (cap: FpsCapOption): void => {
     if (!(SIM_CLOCK.allowedFpsCaps as readonly (number | string)[]).includes(cap)) return;
     fpsCap = cap;
+    resetFramePacer(framePacer);
     canvas.dataset.fpsCap = String(cap);
     saveFpsCap(cap);
     uiDirty = true;
@@ -1173,7 +1180,6 @@ function bootstrap(): void {
   });
 
   let lastMs = performance.now();
-  let lastRenderMs = lastMs;
   let accumulator = 0;
 
   const frame = (nowMs: number): void => {
@@ -1211,10 +1217,8 @@ function bootstrap(): void {
       applyCursorStyle();
     }
 
-    const minFrameMs = fpsCap === 'uncapped' ? 0 : 1000 / fpsCap - 0.35;
-    const dueForRender = fpsCap === 'uncapped' || uiDirty || nowMs - lastRenderMs >= minFrameMs;
+    const dueForRender = consumeRenderBudget(framePacer, rawDelta * 1000, fpsCap, uiDirty);
     if (dueForRender) {
-      lastRenderMs = nowMs;
       framesInWindow += 1;
       render(speed === 0 ? 1 : accumulator / SIM_CLOCK.fixedDtSec);
     }

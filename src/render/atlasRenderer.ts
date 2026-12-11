@@ -168,6 +168,14 @@ export interface InterpolatedRenderFrameSample {
   }[];
 }
 
+/**
+ * Quantizes continuous interpolated world positions strictly onto the locked
+ * native `640x360` (`hiScale = 1`) integer pixel grid so zero mixels or
+ * antialiased sprite edges are produced. Fast actors (`>= 4 px` per `60 Hz` tick)
+ * advance on every quarter-tick render frame in integer FBO pixels, while slower
+ * actors transition across each `k + 0.5` pixel boundary on the exact sub-tick
+ * render frame where interpolation crosses it instead of stalling on `60 Hz` edges.
+ */
 export function quantizeToGrid(value: number): number {
   return Math.round(value) || 0;
 }
@@ -238,6 +246,18 @@ function getInterpolatedDronePose(
     const rawX = Math.max(82, Math.min(624, interpolateCoord(drone.pos.prevX, drone.pos.x, alpha) + recoilDx));
     const rawY = interpolateCoord(drone.pos.prevY, drone.pos.y, alpha);
     return { rawX, rawY, x: quantizeToGrid(rawX), y: quantizeToGrid(rawY), angleRad: drone.angleRad };
+  }
+  if (drone.kind === 'interior') {
+    const recoil = getInterpolatedHullRecoilX(state, drone.aboardShip, alpha);
+    const localRawX = interpolateCoord(drone.pos.prevX, drone.pos.x, alpha);
+    const rawY = interpolateCoord(drone.pos.prevY, drone.pos.y, alpha);
+    return {
+      rawX: localRawX + recoil.rawX,
+      rawY,
+      x: quantizeToGrid(localRawX) + recoil.x,
+      y: quantizeToGrid(rawY),
+      angleRad: drone.angleRad,
+    };
   }
   const rawX = interpolateCoord(drone.pos.prevX, drone.pos.x, alpha);
   const rawY = interpolateCoord(drone.pos.prevY, drone.pos.y, alpha);
@@ -381,12 +401,20 @@ export function sampleInterpolatedRenderState(
   })[] = [];
   for (const ship of [state.player, state.enemy]) {
     if (!ship) continue;
-    const recoilDx = ship.side === 'player' ? playerRecoil.rawX : enemyRecoil.rawX;
+    const recoil = ship.side === 'player' ? playerRecoil : enemyRecoil;
     for (const c of ship.crew) {
       if (c.hp <= 0) continue;
-      const rawX = interpolateCoord(c.pos.prevX, c.pos.x, clamped) + recoilDx;
+      const localRawX = interpolateCoord(c.pos.prevX, c.pos.x, clamped);
       const rawY = interpolateCoord(c.pos.prevY, c.pos.y, clamped);
-      crew.push({ id: c.id, side: ship.side, action: c.action, rawX, rawY, x: quantizeToGrid(rawX), y: quantizeToGrid(rawY) });
+      crew.push({
+        id: c.id,
+        side: ship.side,
+        action: c.action,
+        rawX: localRawX + recoil.rawX,
+        rawY,
+        x: quantizeToGrid(localRawX) + recoil.x,
+        y: quantizeToGrid(rawY),
+      });
     }
   }
   const effects = state.effects.map((fx) => {
@@ -580,6 +608,7 @@ function getMattedHullCanvas(key: string): HTMLCanvasElement | null {
   const sprite = getSprite(key);
   if (!sprite) return null;
 
+  if (typeof document === 'undefined') return null;
   const off = document.createElement('canvas');
   off.width = sprite.frameWidth;
   off.height = sprite.frameHeight;
@@ -1545,8 +1574,8 @@ function drawShip(
     for (const drone of state.activeDrones) {
       if (drone.kind !== 'interior' || drone.aboardShip !== ship.side || drone.hp <= 0) continue;
       const dbp = getDroneBlueprint(drone.blueprintId);
-      const dx = Math.round(interpolateCoord(drone.pos.prevX, drone.pos.x, alpha));
-      const dy = Math.round(interpolateCoord(drone.pos.prevY, drone.pos.y, alpha));
+      const dx = quantizeToGrid(interpolateCoord(drone.pos.prevX, drone.pos.x, alpha));
+      const dy = quantizeToGrid(interpolateCoord(drone.pos.prevY, drone.pos.y, alpha));
       const frame =
         drone.action === 'idle'
           ? dbp.interiorRow * 4
