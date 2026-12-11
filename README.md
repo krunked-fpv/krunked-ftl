@@ -12,7 +12,7 @@ Clean-room `1x` pixel-art tactical starship roguelike built with TypeScript, HTM
 npm install
 npm run dev        # Vite dev server (ephemeral port if overriding)
 npm run typecheck  # tsc --noEmit
-npm test           # vitest run (contracts, purity boundary, IP firewall, parity catalog)
+npm test           # vitest run (13 suites, 207 tests: contracts, purity, IP firewall, sim, atlas, render, audio, app)
 npm run build      # vite build -> dist/
 ```
 
@@ -69,9 +69,13 @@ npm run build      # vite build -> dist/
 | `src/contracts/spriteSlots.ts` | Frozen `1x` native raster slot catalog (hulls, 8 species sheets, tiles, consoles, doors, mounted weapons w/ `readyLightAnchor`, drones, projectiles, VFX, backdrops, HUD chrome) | Yes |
 | `src/contracts/contracts.test.ts` | Vitest contract tests for layout geometry, `VANGUARD_A_BLUEPRINT` connectivity, system parity tables, blue-option matcher rules, and atlas invariants | Yes |
 | `src/contracts/gateAudit.test.ts` | Vitest gate enforcement for `.krunked-gate.json` schema, `.gitignore` / tracked-file audit, `README.md` cold-boot completeness, `src/contracts/` & `src/sim/` purity boundaries, visual medium DOM guards, clean-room IP-firewall scan, and full `parityCatalog.ts` validation | Yes |
-| `src/render/pixelFont.ts` | Zero-antialiasing `3x5` integer bitmap HUD font | Yes |
-| `src/audio/` | Procedural WebAudio soundtrack, hull room tone, transition foley, tactical/hazard SFX, persisted volume settings, and `audio.test.ts` | Yes |
-| `src/main.ts` | Minimal Wave 0 `640x360` skeleton renderer + HUD bevel & `hitPlaneX` grid proof | Yes |
+| `public/art/` | 9 off-repo-packed lossless `RGBA8` (`filter: none`, binary alpha) sprite/vista PNGs + `manifest.json` (`72` base + `8` variant = `80` keys, `< 700 KB`/sheet) | Yes |
+| `src/assets/` | Monotonic generation-tokenized `1x` atlas loader, base-first registry, `hasSprite()` capability gate, integer `drawSprite1x()` blitter & `atlas.test.ts` | Yes |
+| `src/sim/` | Pure headless `60 Hz` deterministic tactical sim: `rng.ts`, `pathfinding.ts`, `blueprints.ts` (7 player hulls, 3 enemy hulls, 3 flagship phases, 14 weapons, 9 drones), `events.ts` (20 events, 43 blue options, 5 augments), `sectorMap.ts`, `state.ts`, `step.ts` & wave unit tests | Yes |
+| `src/render/` | Stateless Canvas 2D `640x360` (`hiScale = 1`) renderer: `atlasRenderer.ts` (incl. `HULL_MATTE_PROFILES`), `honeyVfx.ts` (`2x2` Bayer integer VFX), `overlays.ts`, `tooltips.ts`, `hitTest.ts`, zero-AA `3x5` `pixelFont.ts` & `atlasRenderer.test.ts` | Yes |
+| `src/audio/` | Procedural WebAudio soundtrack (`10%` default music, stem-disjoint Idle ASMR vs. minor-key Battle pulse), SFX-bus `88/142 Hz` hull room tone, `8`-hook transition foley, `46` capped SFX & hazard loops, schema-v2 persisted volume settings, `mockAudioContext.ts` & `audio.test.ts` | Yes |
+| `src/app/` | Pure shell controllers: `framePacer.ts` (`30/60/90/120/uncapped`), `inputGuard.ts` (gamepad drift suppression & post-`F9` mouse restore), `transitions.ts` (`1.80s` jump, `1.00s` intro, `1.20s` breakup), `tutorial.ts` (5-step guided onboarding) & tests | Yes |
+| `src/main.ts` | `640x360` (`hiScale = 1`, `1x..6x` integer CSS scale) browser entrypoint, fixed `60 Hz` accumulator loop, keyboard/pointer/gamepad wiring & `window.__IRON_VECTOR__` debug hook | Yes |
 | `.krunked-gate.json` | Gate-Watch verification config (`npmScripts`: `typecheck`, `test`, `build`; strictly no `version` key) | Yes |
 | `.gitignore` | Foundry IP-firewall ignores (`*.md` except `!README.md`, `.*-assets/`, raw archives/binaries, QA artifacts, secrets) | Yes |
 
@@ -96,13 +100,13 @@ npm run build      # vite build -> dist/
 
 ## Architecture Overview & Module Boundaries
 
-Planned Wave 1+ layering strictly isolates deterministic simulation from rendering and DOM I/O:
+Strict module layering isolates deterministic simulation from rendering, audio, and DOM I/O:
 
 1. `src/contracts/` (frozen) — shared immutable types, integer HUD layout geometry, numeric parity tables (`parityCatalog.ts`), starter hull blueprints, `SPRITE_SLOTS`, and pure query helpers (`computeIntegerScale`, `interpolateCoord`, `matchBlueOption`).
-2. `src/sim/` (pure headless TS, zero DOM imports) — seeded PRNG, fixed `60 Hz` reducer consuming `SimCommand`, instant reactor/battery power graph, atmosphere/venting/door/fire/breach solver, crew A* movement & boarding/teleporter/MC state machine, weapon charge/volley-sync/beam corner-slicer, bow-crossing `hitPlaneX` projectile resolver, hazards, enemy AI, 3-phase Sovereign Dreadnought controller, sector map + pursuit projector, blue-option event engine, store/upgrades.
-3. `src/render/` (stateless Canvas 2D) — consumes immutable `CombatRenderSnapshot` + `alpha`, blits `1x` integer raster sprites from `SPRITE_SLOTS`, renders native pixel sector map (jump-radius ring + multi-jump pursuit preview), beveled chrome, visible enemy ready-lights, and `F9` Playtest Drawer.
-4. `src/audio/` — 100% procedural WebAudio, zero audio files. The pure `director.ts` maps consecutive sim states + events to a music directive, hazard levels, and SFX cues; `musicEngine.ts` is the tempo-locked sequencer over `score.ts`, crossfading two worlds that share no stem (Idle: dark open-fifth pads and silence; Battle: a muted minor-key pulse); `roomTone.ts` is the continuous hull hum on the SFX bus; `foley.ts` maps the 8 `AudioTransitionHooks` onto built-in foley; `sfxEngine.ts` holds the SFX recipes, polyphony caps, and hazard loops; `gameAudio.ts` is the gesture-unlocked facade. Audio never feeds back into the simulation.
-5. `src/app/` — `requestAnimationFrame` loop, FPS cap limiter, keyboard/pointer adapter (`Space`, `1..4`, `Ctrl+Click` per-weapon autofire, Volley-Sync link, Battle-Station Save/Recall, `F9`).
+2. `src/sim/` (pure headless TS, zero DOM imports) — immutable `Mulberry32` PRNG + FNV-1a `hashSimState()`, fixed `60 Hz` reducer consuming commands, instant 4-pool reactor/battery/ion/Aether power allocator, atmosphere/venting/door/fire/breach solver, crew room-graph BFS movement & boarding/teleporter/MC state machine, weapon charge/volley-sync/beam corner-slicer, bow-crossing `hitPlaneX` projectile resolver, hazards, enemy AI, 3-phase Sovereign Dreadnought controller, sector map + pursuit projector, blue-option event engine, store/upgrades.
+3. `src/render/` (stateless Canvas 2D) — consumes immutable `CombatRenderSnapshot` + `alpha`, blits `1x` integer raster sprites via `hasSprite()` / `drawSprite1x()`, applies cached `source-atop` `HULL_MATTE_PROFILES` to legacy hulls while blitting pre-matted hulls directly, renders pixel-stepped `2x2` Bayer `honeyVfx.ts`, native pixel sector map (jump-radius ring + multi-jump pursuit preview), beveled chrome, visible enemy ready-lights, `39`-branch contextual hover tooltips, `SHIP [U]` refit / `[?]` help modals, and `F9` Playtest Drawer.
+4. `src/audio/` — 100% procedural WebAudio, zero audio files. The pure `director.ts` maps consecutive sim states + events to a music directive, hazard levels, and SFX cues; `musicEngine.ts` is the tempo-locked sequencer over `score.ts`, crossfading two worlds that share no stem (Idle: dark open-fifth pads and silence; Battle: a muted minor-key pulse); `roomTone.ts` is the continuous hull hum on the SFX bus; `foley.ts` maps the 8 `AudioTransitionHooks` onto built-in foley; `sfxEngine.ts` holds `46` SFX recipes, polyphony caps, and hazard loops; `gameAudio.ts` is the gesture-unlocked facade. Audio never feeds back into the simulation.
+5. `src/app/` & `src/main.ts` — phase-preserving `framePacer.ts`, gamepad drift & post-drawer `inputGuard.ts`, quantized `transitions.ts`, 5-step guided `tutorial.ts`, `requestAnimationFrame` loop, and keyboard/pointer/gamepad input adapter.
 
 ### 1. Strict Purity Boundary (Gate-Enforced)
 
@@ -158,11 +162,11 @@ Every ship computes effective power for each installed `SystemSlotState` via fou
 
 ### Vertical Slice & Milestone Targets
 
-- **Wave 0 (Frozen Foundation — Complete):** Clean-room oracle extraction, TypeScript/Vite/Vitest/Playwright scaffold, `.krunked-gate.json`, IP-firewall `.gitignore`, frozen `index.ts` + `parityCatalog.ts` + `spriteSlots.ts`, canonical tracked `README.md`, compiling `640x360` skeleton renderer + HUD proof, baseline contract + purity + IP-firewall gate tests.
-- **Wave 1 (Core Combat Sandbox + `F9` Drawer):** Full `src/sim/` loop for `vanguard_a` vs enemy AI hulls; layered power juggling; `hitPlaneX` bow-crossing resolution; Volley-Sync + `Ctrl+Click` per-weapon autofire; corner-slicing beams; O2/venting/doors/fire/breach; crew pathing, manning XP, Battle-Station Save/Recall; visible enemy ready-lights; working `F9` Playtest Drawer.
-- **Wave 2 (Advanced Systems, Boarding & Hazards):** Cloaking, Teleporter (mid-stride teleport/recall), Hacking (clamped doors + disruption modes), Mind Control (plus ally counter-cleanse), Clone Bay (`3s` power-loss buffer), Backup Battery feeding cooldown locks, orbital/interior drones, all 8 alien species passives + Prism stasis ability, and all 5 active hazards (Asteroids, Solar Flare w/ shield mitigation, Pulsar w/ shields-down dodge, Ion Storm, Anti-Ship Battery).
-- **Wave 3 (Campaign Loop & 3-Phase Flagship):** 8-sector branching tree, native pixel canvas Sector Map with hover jump-radius & multi-jump fleet pursuit preview, event engine using `matchBlueOption()` with 100% original sci-fi writing, stores & scrap economy parity, 3 additional starter ships (`bastion_a`, `fang_a`, `wraith_a`), and 3-phase Sovereign Dreadnought including Veteran inner-bay corridor links, Phase 2/3 power surges, and 0-crew AI auto-repair fallback.
-- **Wave 4 (Art Integration, Audio & Verification):** Swap procedural placeholders for exact-fit `1x` PNG sheets matching `SPRITE_SLOTS`, procedural SFX, save/resume serialization, deterministic headless replay tests, and Playwright visual verification across `1x..4x` integer viewports.
+- **Wave 0 (Frozen Foundation — Complete):** Clean-room oracle extraction, TypeScript/Vite/Vitest/Playwright scaffold, `.krunked-gate.json`, IP-firewall `.gitignore`, frozen `index.ts` + `parityCatalog.ts` + `spriteSlots.ts`, canonical tracked `README.md`, compiling `640x360` renderer + HUD proof, baseline contract + purity + IP-firewall gate tests.
+- **Wave 1 (Core Combat Sandbox + `F9` Drawer — Complete):** Full `src/sim/` loop for `vanguard_a` vs enemy AI hulls; layered power juggling; `hitPlaneX` bow-crossing resolution; Volley-Sync + `Ctrl+Click` per-weapon autofire; corner-slicing beams; O2/venting/doors/fire/breach; crew pathing, manning XP, Battle-Station Save/Recall; visible enemy ready-lights; working `F9` Playtest Drawer.
+- **Wave 2 (Advanced Systems, Boarding, Hazards, Campaign & Flagship — Complete):** Cloaking, Teleporter (mid-stride teleport/recall), Hacking (clamped doors + disruption modes), Mind Control (plus ally counter-cleanse), Clone Bay (`3s` power-loss buffer), Backup Battery feeding cooldown locks, orbital/interior drones (`9` runtime drones), `7` playable cruiser hulls (`vanguard_a`, `bastion_a`, `fang_a`, `wraith_a`, `carrier_a`, `cutter_a`, `psion_a`), all `8` alien species passives + Prism stasis ability, `nebula` + all `5` active hazards (Asteroids, Solar Flare w/ shield mitigation, Pulsar w/ shields-down dodge, Ion Storm, Anti-Ship Battery), Sector 1–8 branching map with hover jump-radius & multi-jump fleet pursuit preview, `20` clean-room events (`43` blue-option choices via `matchBlueOption()`), stores & scrap economy parity, and the 3-phase Sovereign Dreadnought including Veteran inner-bay corridor links, Phase 2/3 power surges, and 0-crew AI auto-repair fallback.
+- **Wave 3 (Parity Tuning, High-Refresh Pacing & Visual Honey — Complete):** Retail parity tuning, phase-preserving `framePacer.ts` + `1x` sub-tick interpolation (`30/60/90/120/uncapped`), `inputGuard.ts` gamepad drift suppression + post-`F9` mouse restoration, and zero-blur `2x2` Bayer pixel-stepped `honeyVfx.ts`.
+- **Wave 4 & Pass 5A/5B (Art, Procedural Audio & Calm Onboarding — Complete, v1.0 Playtest-Ready):** `9` off-repo-packed lossless `RGBA8` atlases (`public/art/`, `80` sprite keys) with `hasSprite()` capability gates; procedural WebAudio (`10%` default music splitting Idle open-fifth ASMR pads and minor-key Battle pulse, `9500 -> 400 Hz` pause sweep, SFX-bus `88/142 Hz` hull room tone, `46` capped SFX + `8`-hook transition foley); serene Title -> Hangar -> peaceful Sector 1 Beacon 0 onboarding, 5-step guided tutorial with auto-paused first combat, `39`-branch `1x` hover tooltips, `SHIP [U]` Refit modal, `[?] / F1` Quick Controls, and quantized jump/entry/breakup/modal choreography. *(Deferred post-v1.0: mid-run save/resume serialization; audio, FPS cap, and tutorial toggles already persist in `localStorage`.)*
 
 ### Testable Acceptance Criteria
 
@@ -562,9 +566,9 @@ Artillery bay stats (`reference_archive`, rooms `9 / 10 / 14 / 18`):
 
 | Category | Representative Slot IDs | Native Frame (px) | Scale |
 | --- | --- | --- | :---: |
-| Player hulls | `hull_player_vanguard_a`, `bastion_a`, `fang_a`, `wraith_a` | `288x192`, `240x208`, `264x208`, `288x184` | `1x` |
-| Enemy hulls | `hull_enemy_auto_drone`, `scout`, `fighter`, `cruiser` | `144x120`, `160x136`, `184x156`, `216x192` | `1x` |
-| Flagship hulls | `hull_boss_phase_1`, `phase_2`, `phase_3` | `248x204`, `228x204`, `196x204` | `1x` |
+| Player hulls (×7) | `hull_player_vanguard_a`, `bastion_a`, `fang_a`, `wraith_a`, `carrier_a`, `cutter_a`, `psion_a` | `288x192`, `240x208`, `264x208`, `288x184`, `240x208`, `280x184`, `276x192` | `1x` |
+| Enemy hulls (×4) | `hull_enemy_auto_drone`, `scout`, `fighter`, `cruiser` | `144x120`, `160x136`, `184x156`, `216x192` | `1x` |
+| Flagship hulls (×3) | `hull_boss_phase_1`, `phase_2`, `phase_3` (spine-aligned) | `184x220`, `184x220`, `184x220` | `1x` |
 | Alien crew (×8) | `crew_<species>_sheet` (`8x7` = 49 frames) | `20x24` cell (`160x168` sheet) | `1x` |
 | Crew portraits (×8) | `portrait_<species>` (2 frames) | `16x16` | `1x` |
 | Tiles & consoles | `tile_deck_floor`, `tile_deck_wall_mask`, `console_stations` | `24x24` (2×2 pads `48x48`) | `1x` |
