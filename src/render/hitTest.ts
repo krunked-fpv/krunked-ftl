@@ -184,10 +184,15 @@ export function getDefeatModalRects(): { readonly panel: PixelRect; readonly res
   return { panel, restartButton };
 }
 
-export function getSectorMapModalRects(): { readonly panel: PixelRect; readonly closeButton: PixelRect } {
+export function getSectorMapModalRects(): {
+  readonly panel: PixelRect;
+  readonly closeButton: PixelRect;
+  readonly distressButton: PixelRect;
+} {
   const panel: PixelRect = { x: 40, y: 40, w: 560, h: 276 };
   const closeButton: PixelRect = { x: panel.x + panel.w - 58, y: panel.y + 6, w: 50, h: 14 };
-  return { panel, closeButton };
+  const distressButton: PixelRect = { x: panel.x + panel.w - 154, y: panel.y + 6, w: 90, h: 14 };
+  return { panel, closeButton, distressButton };
 }
 
 export function hitTestSectorBeacon(state: SimState, px: number, py: number): string | null {

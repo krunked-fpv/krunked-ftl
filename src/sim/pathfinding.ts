@@ -20,6 +20,10 @@ export interface DoorStepInfo {
   readonly doorPoint: Point2;
 }
 
+function isDoorOpen(ds: DoorState | undefined): boolean {
+  return !ds || ds.open || ds.forcedOpenSec > 0;
+}
+
 export function findRoomPath(
   blueprint: ShipHullBlueprint,
   doorStates: readonly DoorState[],
@@ -34,35 +38,53 @@ export function findRoomPath(
     doorStateMap.set(ds.id, ds);
   }
 
-  const adjacency = new Map<number, { readonly door: DoorBlueprint; readonly nextRoom: number }[]>();
+  const adjacency = new Map<
+    number,
+    { readonly door: DoorBlueprint; readonly nextRoom: number; readonly cost: number }[]
+  >();
   for (const room of blueprint.rooms) {
     adjacency.set(room.id, []);
   }
   for (const door of blueprint.doors) {
     if (door.isAirlock || door.roomA < 0 || door.roomB < 0) continue;
     const ds = doorStateMap.get(door.id);
-    if (isHostileToShip && ds && (ds.hackLocked || ds.stasisLocked)) continue;
-    adjacency.get(door.roomA)?.push({ door, nextRoom: door.roomB });
-    adjacency.get(door.roomB)?.push({ door, nextRoom: door.roomA });
+    if (ds && (ds.hackLocked || ds.stasisLocked)) continue;
+    const open = isDoorOpen(ds);
+    if (!isHostileToShip && !open) continue;
+    const cost = open ? 1 : 100;
+    adjacency.get(door.roomA)?.push({ door, nextRoom: door.roomB, cost });
+    adjacency.get(door.roomB)?.push({ door, nextRoom: door.roomA, cost });
   }
 
-  const visited = new Set<number>([startRoomId]);
+  const dist = new Map<number, number>([[startRoomId, 0]]);
+  const settled = new Set<number>();
   const parent = new Map<number, { readonly prevRoom: number; readonly door: DoorBlueprint }>();
-  const queue: number[] = [startRoomId];
 
-  while (queue.length > 0) {
-    const cur = queue.shift()!;
-    if (cur === goalRoomId) break;
+  while (settled.size < blueprint.rooms.length) {
+    let cur: number | null = null;
+    let curDist = Infinity;
+    for (const room of blueprint.rooms) {
+      if (settled.has(room.id)) continue;
+      const d = dist.get(room.id);
+      if (d !== undefined && d < curDist) {
+        curDist = d;
+        cur = room.id;
+      }
+    }
+    if (cur === null || cur === goalRoomId) break;
+    settled.add(cur);
     const edges = adjacency.get(cur) ?? [];
     for (const edge of edges) {
-      if (visited.has(edge.nextRoom)) continue;
-      visited.add(edge.nextRoom);
-      parent.set(edge.nextRoom, { prevRoom: cur, door: edge.door });
-      queue.push(edge.nextRoom);
+      if (settled.has(edge.nextRoom)) continue;
+      const alt = curDist + edge.cost;
+      if (alt < (dist.get(edge.nextRoom) ?? Infinity)) {
+        dist.set(edge.nextRoom, alt);
+        parent.set(edge.nextRoom, { prevRoom: cur, door: edge.door });
+      }
     }
   }
 
-  if (!visited.has(goalRoomId)) return [];
+  if (!dist.has(goalRoomId)) return [];
 
   const steps: DoorStepInfo[] = [];
   let cursor = goalRoomId;

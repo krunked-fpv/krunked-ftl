@@ -48,7 +48,7 @@ describe('Wave 1B Deterministic Tactical Simulation', () => {
     for (const bp of ENEMY_HULL_POOL) {
       const doors = bp.doors.map((d) => ({
         id: d.id,
-        open: false,
+        open: true,
         hp: 0,
         maxHp: 0,
         hackLocked: false,
@@ -282,7 +282,11 @@ describe('Wave 1B Deterministic Tactical Simulation', () => {
   it('saves and recalls crew battle stations and repairs damaged systems automatically', () => {
     let s: SimState = { ...createInitialSimState(808), enemy: null };
     const pilotId = s.player.crew[0]!.id;
-    s = stepSim(s, [{ type: 'save_battle_stations' }], false).state;
+    s = stepSim(
+      s,
+      [{ type: 'set_all_doors', open: true, includeAirlocks: false }, { type: 'save_battle_stations' }],
+      false,
+    ).state;
     // Move pilot to Shields (room 2)
     s = stepSim(s, [{ type: 'order_crew_move', crewIds: [pilotId], targetRoomId: 2 }], false).state;
     s = runTicks(s, 3 * SIM_CLOCK.tickHz).state;
@@ -333,5 +337,126 @@ describe('Wave 1B Deterministic Tactical Simulation', () => {
     expect(s.scrap).toBe(preScrap - CONSUMABLE_PRICES.fuel);
     expect(s.fuel).toBe(preFuel + 1);
     expect(s.store!.fuelStock).toBe(5);
+  });
+
+  it('constrains friendly crew routing and movement to open, unlocked interior doors', () => {
+    let s: SimState = { ...createInitialSimState(1010), enemy: null };
+    const bp = getHullBlueprint(s.player.blueprintId);
+    const pilotId = s.player.crew[0]!.id;
+
+    // Door 0 between Piloting (0) and Shields (2) starts closed -> no path and no traversal
+    expect(findRoomPath(bp, s.player.doors, 0, 2, false)).toHaveLength(0);
+    s = stepSim(s, [{ type: 'order_crew_move', crewIds: [pilotId], targetRoomId: 2 }], false).state;
+    s = runTicks(s, 3 * SIM_CLOCK.tickHz).state;
+    expect(s.player.crew.find((c) => c.id === pilotId)?.roomId).toBe(0);
+    expect(s.player.doors.find((d) => d.id === 0)?.open).toBe(false);
+
+    // Open door 0, start walking, then slam it shut before crossing -> crew halts without passing or opening it
+    s = stepSim(
+      s,
+      [{ type: 'toggle_door', doorId: 0 }, { type: 'order_crew_move', crewIds: [pilotId], targetRoomId: 2 }],
+      false,
+    ).state;
+    s = runTicks(s, 5).state;
+    s = stepSim(s, [{ type: 'toggle_door', doorId: 0 }], false).state;
+    s = runTicks(s, 3 * SIM_CLOCK.tickHz).state;
+    expect(s.player.crew.find((c) => c.id === pilotId)?.roomId).toBe(0);
+    expect(s.player.doors.find((d) => d.id === 0)?.open).toBe(false);
+
+    // Detours around a closed direct door (door 3 between Weapons 4 and Shields 2) via open route 4 -> 5 -> 1 -> 2
+    const detourDoors = s.player.doors.map((d) => ({
+      ...d,
+      open: d.id === 6 || d.id === 4 || d.id === 1,
+    }));
+    const detour = findRoomPath(bp, detourDoors, 4, 2, false);
+    expect(detour.map((step) => step.doorId)).toEqual([6, 4, 1]);
+
+    // Locked doors block routing for both friendly and hostile crew, and hostile crew cannot zero-tick open 0-HP locks
+    const lockedDoors = s.player.doors.map((d) =>
+      d.id === 0 ? { ...d, open: false, hp: 0, maxHp: 0, hackLocked: true } : d,
+    );
+    expect(findRoomPath(bp, lockedDoors, 0, 2, false)).toHaveLength(0);
+    expect(findRoomPath(bp, lockedDoors, 0, 2, true)).toHaveLength(0);
+  });
+
+  it('recovers fuel via deterministic emergency distress wait at zero fuel when no usable store is present', () => {
+    const initial = createInitialSimState(1111);
+    const startNode = initial.sectorMap.nodes[0]!;
+    const safeNode = initial.sectorMap.nodes.find((n) => n.x > initial.sectorMap.pursuit.currentFrontX + 120)!;
+    const neighborId = safeNode.neighborIds[0]!;
+    const base: SimState = {
+      ...initial,
+      mode: 'sector_map',
+      enemy: null,
+      store: null,
+      fuel: 0,
+      sectorMap: {
+        ...initial.sectorMap,
+        currentBeaconId: safeNode.id,
+      },
+    };
+    const frontBefore = base.sectorMap.pursuit.currentFrontX;
+
+    // Attempting a jump (or dispatching wait_distress_fuel) at 0 fuel without a store advances pursuit and recovers fuel
+    const waitedViaJump = stepSim(base, [{ type: 'jump_to_beacon', beaconId: neighborId }], false).state;
+    const waitedViaCmd = stepSim(base, [{ type: 'wait_distress_fuel' }], false).state;
+    expect(hashSimState(waitedViaJump)).toBe(hashSimState(waitedViaCmd));
+    expect(waitedViaJump.sectorMap.currentBeaconId).toBe(safeNode.id);
+    expect(waitedViaJump.sectorMap.pursuit.currentFrontX).toBeGreaterThan(frontBefore);
+    expect(waitedViaJump.victoryReward).not.toBeNull();
+    expect(waitedViaJump.victoryReward!.reason).toBe('distress_salvage');
+    expect(waitedViaJump.victoryReward!.fuel).toBeGreaterThanOrEqual(1);
+    expect(waitedViaJump.victoryReward!.scrap).toBe(0);
+
+    // Claiming emergency fuel unlocks jumping to the neighboring beacon
+    const claimed = stepSim(waitedViaJump, [{ type: 'claim_victory_reward' }], false).state;
+    expect(claimed.mode).toBe('sector_map');
+    expect(claimed.fuel).toBeGreaterThanOrEqual(1);
+    const jumped = stepSim(claimed, [{ type: 'jump_to_beacon', beaconId: neighborId }], false).state;
+    expect(jumped.sectorMap.currentBeaconId).toBe(neighborId);
+    expect(jumped.fuel).toBe(claimed.fuel - 1);
+
+    // If fleet pursuit overtakes the beacon during distress wait, a pursuit patrol spawns (defeat yields fuel)
+    const nearFront: SimState = {
+      ...base,
+      sectorMap: {
+        ...initial.sectorMap,
+        currentBeaconId: startNode.id,
+      },
+    };
+    const intercepted = stepSim(nearFront, [{ type: 'wait_distress_fuel' }], false).state;
+    expect(intercepted.mode).toBe('combat');
+    expect(intercepted.enemy).not.toBeNull();
+    const defeatedPatrol = runTicks(
+      stepSim(intercepted, [{ type: 'debug', action: { type: 'set_hull', side: 'enemy', value: 0 } }], false).state,
+      1,
+    ).state;
+    expect(defeatedPatrol.victoryReward?.fuel).toBeGreaterThanOrEqual(1);
+
+    // If the current beacon has a store the player can afford fuel from, redirect back to store without advancing pursuit
+    const fundedAtStore: SimState = {
+      ...base,
+      scrap: CONSUMABLE_PRICES.fuel,
+      store: {
+        beaconId: safeNode.id,
+        fuelStock: 2,
+        ordnanceStock: 5,
+        dronePartStock: 3,
+        hullRepairCost: 2,
+        weapons: [],
+        systems: [],
+      },
+    };
+    const redirected = stepSim(fundedAtStore, [{ type: 'jump_to_beacon', beaconId: neighborId }], false).state;
+    expect(redirected.mode).toBe('store');
+    expect(redirected.sectorMap.pursuit.currentFrontX).toBe(frontBefore);
+
+    // If the current beacon has a store the player cannot afford fuel from, distress recovery still applies
+    const brokeAtStore: SimState = {
+      ...fundedAtStore,
+      scrap: 0,
+    };
+    const rescued = stepSim(brokeAtStore, [{ type: 'wait_distress_fuel' }], false).state;
+    expect(rescued.victoryReward?.fuel).toBeGreaterThanOrEqual(1);
   });
 });

@@ -35,6 +35,7 @@ import {
   type ProjectileEntityState,
   type RoomBlueprint,
   type RoomState,
+  type SectorMapState,
   type ShipHullBlueprint,
   type ShipRenderSnapshot,
   type ShipSide,
@@ -64,6 +65,7 @@ import {
   findRoomAtPoint,
   findRoomPath,
   pickFreeTileInRoom,
+  type DoorStepInfo,
 } from './pathfinding';
 import {
   SECTOR_MAP_BOUNDS,
@@ -914,6 +916,97 @@ function openStoreForBeacon(state: SimState, beaconId: string, hazard: HazardKin
   );
 }
 
+export function hasUsableFuelStore(state: SimState): boolean {
+  return (
+    state.store !== null &&
+    state.store.beaconId === state.sectorMap.currentBeaconId &&
+    state.store.fuelStock > 0 &&
+    state.scrap >= CONSUMABLE_PRICES.fuel
+  );
+}
+
+function advanceSectorPursuit(
+  map: SectorMapState,
+  hazard: HazardKind,
+  destId?: string,
+): SectorMapState {
+  const advance =
+    hazard === 'nebula'
+      ? Math.round(map.pursuit.advancePerJumpPx * map.pursuit.nebulaAdvanceMultiplier)
+      : map.pursuit.advancePerJumpPx;
+  const nextFrontX = map.pursuit.currentFrontX + advance;
+  const updatedNodes = map.nodes.map((n) => ({
+    ...n,
+    visited: n.visited || (destId !== undefined && n.id === destId),
+    overtaken: n.overtaken || n.x <= nextFrontX,
+  }));
+  return {
+    ...map,
+    currentBeaconId: destId ?? map.currentBeaconId,
+    hoveredBeaconId: null,
+    nodes: updatedNodes,
+    pursuit: computeFleetPursuitPreview(updatedNodes, nextFrontX, SECTOR_MAP_BOUNDS.advancePerJumpPx),
+  };
+}
+
+function applyEmergencyDistressWait(state: SimState): SimState {
+  if (state.fuel > 0 || state.victoryReward || (state.enemy && state.enemy.hull > 0)) {
+    return state;
+  }
+  const current = state.sectorMap.nodes.find((n) => n.id === state.sectorMap.currentBeaconId);
+  if (!current) return state;
+  if (hasUsableFuelStore(state)) {
+    return setBanner({ ...state, mode: 'store' }, 'NO FUEL - BUY FUEL AT DOCKED STORE', 2.4);
+  }
+
+  const updatedMap = advanceSectorPursuit(state.sectorMap, current.hazard);
+  const updatedCurrent = updatedMap.nodes.find((n) => n.id === current.id);
+  const progressed: SimState = {
+    ...state,
+    sectorMap: updatedMap,
+  };
+
+  if (updatedCurrent?.overtaken) {
+    const nextEncounter = progressed.encounterIndex + 1;
+    return setBanner(
+      spawnBattle(
+        { ...progressed, encounterIndex: nextEncounter },
+        'corsair_cruiser',
+        progressed.sectorIndex,
+        current.hazard,
+      ),
+      'DISTRESS INTERCEPTED BY PURSUIT PATROL',
+      3.2,
+    );
+  }
+
+  const fuelRoll = nextInt(progressed.rng, 1, 2);
+  const clean = resetPlayerForNewBeacon({
+    ...progressed,
+    hazard: current.hazard,
+    enemy: null,
+    rng: fuelRoll.rng,
+  });
+  return setBanner(
+    {
+      ...clean,
+      mode: 'combat',
+      paused: true,
+      speed: 0,
+      victoryReward: {
+        enemyName: 'EMERGENCY DISTRESS BEACON',
+        reason: 'distress_salvage',
+        scrap: 0,
+        fuel: fuelRoll.value,
+        ordnance: 0,
+        droneParts: 0,
+      },
+    },
+    `DISTRESS ANSWERED: +${fuelRoll.value} EMERGENCY FUEL`,
+    3.0,
+  );
+}
+
 function applyJumpToBeacon(state: SimState, beaconId: string): SimState {
   const map = state.sectorMap;
   const current = map.nodes.find((n) => n.id === map.currentBeaconId);
@@ -923,7 +1016,7 @@ function applyJumpToBeacon(state: SimState, beaconId: string): SimState {
     return setBanner(state, 'OUTSIDE JUMP RADIUS', 2.0);
   }
   if (state.fuel <= 0) {
-    return setBanner(state, 'NO FUEL - EMERGENCY DISTRESS', 2.4);
+    return applyEmergencyDistressWait(state);
   }
 
   // Exit beacon advances to next sector
@@ -947,23 +1040,7 @@ function applyJumpToBeacon(state: SimState, beaconId: string): SimState {
     );
   }
 
-  const advance =
-    dest.hazard === 'nebula'
-      ? Math.round(map.pursuit.advancePerJumpPx * map.pursuit.nebulaAdvanceMultiplier)
-      : map.pursuit.advancePerJumpPx;
-  const nextFrontX = map.pursuit.currentFrontX + advance;
-  const updatedNodes = map.nodes.map((n) => ({
-    ...n,
-    visited: n.visited || n.id === dest.id,
-    overtaken: n.overtaken || n.x <= nextFrontX,
-  }));
-  const updatedMap = {
-    ...map,
-    currentBeaconId: dest.id,
-    hoveredBeaconId: null,
-    nodes: updatedNodes,
-    pursuit: computeFleetPursuitPreview(updatedNodes, nextFrontX, SECTOR_MAP_BOUNDS.advancePerJumpPx),
-  };
+  const updatedMap = advanceSectorPursuit(map, dest.hazard, dest.id);
 
   const afterFuel: SimState = {
     ...state,
@@ -1497,7 +1574,25 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
     case 'order_crew_move': {
       const ids = cmd.crewIds.length > 0 ? cmd.crewIds : state.selectedCrewIds;
       if (ids.length === 0) return state;
+      const idSet = new Set(ids);
+      const prevById = new Map(state.player.crew.map((c) => [c.id, c]));
       const player = issueCrewMove(state.player, ids, cmd.targetRoomId, 'player');
+      let eligibleCrossRoom = 0;
+      let assignedAny = false;
+      for (const member of player.crew) {
+        if (!idSet.has(member.id) || member.hp <= 0 || member.owner !== 'player' || member.mindControlledSec > 0) {
+          continue;
+        }
+        const prev = prevById.get(member.id);
+        if (prev && member !== prev) {
+          assignedAny = true;
+        } else if (member.roomId !== cmd.targetRoomId) {
+          eligibleCrossRoom += 1;
+        }
+      }
+      if (!assignedAny && eligibleCrossRoom > 0) {
+        return setBanner({ ...state, player }, 'PATH BLOCKED - OPEN DOORS', 2.0);
+      }
       return { ...state, player };
     }
     case 'save_battle_stations': {
@@ -1514,6 +1609,8 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
     case 'recall_battle_stations': {
       let player = state.player;
       const bp = getHullBlueprint(player.blueprintId);
+      let movedCount = 0;
+      let blockedCount = 0;
       const crew = player.crew.map((member) => {
         if (member.hp <= 0 || member.owner !== 'player' || member.mindControlledSec > 0) return member;
         const binding = state.battleStations.bindings.find((b) => b.crewId === member.id);
@@ -1528,7 +1625,11 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
           binding.tileIndex,
           false,
         );
-        if (waypoints.length === 0) return member;
+        if (waypoints.length === 0) {
+          if (member.roomId !== binding.roomId) blockedCount += 1;
+          return member;
+        }
+        movedCount += 1;
         return {
           ...member,
           tileIndex: binding.tileIndex,
@@ -1538,6 +1639,9 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
       });
       player = { ...player, crew };
       let next: SimState = { ...state, player };
+      if (movedCount === 0 && blockedCount > 0) {
+        return setBanner(next, 'RECALL BLOCKED - OPEN DOORS', 2.0);
+      }
       next = withEffect(next, 'text', player.originX + 120, player.originY + 12, 'ALL HANDS RECALL', '#49c6f2', 1.3);
       return setBanner(next, 'CREW RECALLED TO BATTLE STATIONS', 2.0);
     }
@@ -1559,7 +1663,9 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
           beams: [],
           pendingVolleyShots: [],
         },
-        `COLLECTED +${reward.scrap} SCRAP - SELECT NEXT BEACON`,
+        reward.scrap === 0 && reward.fuel > 0
+          ? `COLLECTED +${reward.fuel} FUEL - SELECT NEXT BEACON`
+          : `COLLECTED +${reward.scrap} SCRAP - SELECT NEXT BEACON`,
         3.0,
       );
     }
@@ -1596,6 +1702,8 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
     }
     case 'jump_to_beacon':
       return applyJumpToBeacon(state, cmd.beaconId);
+    case 'wait_distress_fuel':
+      return applyEmergencyDistressWait(state);
     case 'buy_store_item':
       return applyStorePurchase(state, cmd.item);
     case 'debug_max_ship':
@@ -1835,7 +1943,7 @@ function tickAtmosphereAndFires(
   for (const doorBp of bp.doors) {
     if (doorBp.isAirlock || doorBp.roomA < 0 || doorBp.roomB < 0) continue;
     const ds = doors.find((d) => d.id === doorBp.id);
-    if (!ds?.open) continue;
+    if (!ds || (!ds.open && ds.forcedOpenSec <= 0)) continue;
     const oa = o2Values.get(doorBp.roomA) ?? 100;
     const ob = o2Values.get(doorBp.roomB) ?? 100;
     const shift = (ob - oa) * eqFactor;
@@ -1981,11 +2089,45 @@ function tickCrew(
 
       const nextRoom = findRoomAtPoint(bp, ship.originX, ship.originY, nx, ny - 6, tilePx);
       if (nextRoom && nextRoom.id !== member.roomId) {
+        const rerouteOrStop = (): void => {
+          const lastWp = member.pathWaypoints[member.pathWaypoints.length - 1];
+          const destRoom = lastWp
+            ? findRoomAtPoint(bp, ship.originX, ship.originY, lastWp.x, lastWp.y - 6, tilePx)
+            : null;
+          const rerouted =
+            destRoom && destRoom.id !== member.roomId
+              ? buildCrewWaypoints(
+                  bp,
+                  doors,
+                  ship.originX,
+                  ship.originY,
+                  member.roomId,
+                  destRoom.id,
+                  member.tileIndex,
+                  hostileToShip,
+                )
+              : [];
+          if (rerouted.length > 0) {
+            member.pathWaypoints = [...rerouted];
+            member.action = 'walking';
+          } else {
+            member.pathWaypoints = [];
+            member.action = 'idle';
+          }
+        };
         const doorBp = findConnectingDoor(bp, member.roomId, nextRoom.id);
-        if (doorBp) {
-          const ds = doors.find((d) => d.id === doorBp.id);
-          if (ds && !ds.open && ds.forcedOpenSec <= 0) {
-            if (hostileToShip && (ds.hackLocked || ds.stasisLocked || ds.hp > 0)) {
+        if (!doorBp) {
+          rerouteOrStop();
+          continue;
+        }
+        const ds = doors.find((d) => d.id === doorBp.id);
+        if (ds && (ds.hackLocked || ds.stasisLocked)) {
+          rerouteOrStop();
+          continue;
+        }
+        if (ds && !ds.open && ds.forcedOpenSec <= 0) {
+          if (hostileToShip) {
+            if (ds.hp > 0) {
               member.action = 'fighting';
               ds.hp = Math.max(0, ds.hp - 12 * spec.combatDamageMult * DT);
               if (ds.hp <= 0) {
@@ -1995,6 +2137,9 @@ function tickCrew(
               continue;
             }
             ds.forcedOpenSec = 0.7;
+          } else {
+            rerouteOrStop();
+            continue;
           }
         }
         member.roomId = nextRoom.id;
@@ -2810,18 +2955,39 @@ function tickEnemyAi(state: SimState): SimState {
     return r.tiles.some((t) => t.fire > 0 || t.breach > 0) || (sys !== undefined && sys.damage > 0);
   });
   if (urgentRoom) {
-    const responder = enemy.crew.find(
-      (c) =>
-        c.hp > 25 &&
-        c.owner === 'enemy' &&
-        c.pathWaypoints.length === 0 &&
-        c.roomId !== urgentRoom.id &&
-        c.action !== 'repairing' &&
-        c.action !== 'extinguishing' &&
-        findRoomPath(enemyBp, enemy.doors, c.roomId, urgentRoom.id, false).length > 0,
+    const unlockedOpenDoors = enemy.doors.map((d) =>
+      d.hackLocked || d.stasisLocked ? d : { ...d, open: true },
     );
+    let chosenPath: readonly DoorStepInfo[] = [];
+    const responder = enemy.crew.find((c) => {
+      if (
+        c.hp <= 25 ||
+        c.owner !== 'enemy' ||
+        c.pathWaypoints.length > 0 ||
+        c.roomId === urgentRoom.id ||
+        c.action === 'repairing' ||
+        c.action === 'extinguishing'
+      ) {
+        return false;
+      }
+      const openPath = findRoomPath(enemyBp, enemy.doors, c.roomId, urgentRoom.id, false);
+      if (openPath.length > 0) {
+        chosenPath = openPath;
+        return true;
+      }
+      const planned = findRoomPath(enemyBp, unlockedOpenDoors, c.roomId, urgentRoom.id, false);
+      if (planned.length > 0) {
+        chosenPath = planned;
+        return true;
+      }
+      return false;
+    });
     if (responder) {
-      updatedEnemy = issueCrewMove(updatedEnemy, [responder.id], urgentRoom.id, 'enemy');
+      const doorIdsToOpen = new Set(chosenPath.map((s) => s.doorId));
+      const openedDoors = enemy.doors.map((d) =>
+        doorIdsToOpen.has(d.id) && !d.hackLocked && !d.stasisLocked ? { ...d, open: true } : d,
+      );
+      updatedEnemy = issueCrewMove({ ...updatedEnemy, doors: openedDoors }, [responder.id], urgentRoom.id, 'enemy');
     }
   }
 

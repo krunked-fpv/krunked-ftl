@@ -46,6 +46,7 @@ import {
   getRoomCenterPx,
   getRoomRectPx,
   getWeaponBlueprint,
+  hasUsableFuelStore,
   type SimState,
   type VisualEffectState,
 } from '../sim';
@@ -1607,7 +1608,7 @@ function drawDefeatModal(ctx: CanvasRenderingContext2D, ui: RenderUiOverlayState
 }
 
 function drawSectorMapModal(ctx: CanvasRenderingContext2D, state: SimState, ui: RenderUiOverlayState): void {
-  const { panel, closeButton } = getSectorMapModalRects();
+  const { panel, closeButton, distressButton } = getSectorMapModalRects();
   if (hasSprite('bg_sector_map_plate')) {
     drawSprite1x(ctx, 'bg_sector_map_plate', 0, 0, { useAnchor: false, scale: 1 });
     ctx.fillStyle = 'rgba(7, 10, 16, 0.34)';
@@ -1628,6 +1629,19 @@ function drawSectorMapModal(ctx: CanvasRenderingContext2D, state: SimState, ui: 
   drawPixelText(ctx, `SECTOR ${map.sectorIndex + 1}: ${map.displayName}`, panel.x + 10, panel.y + 9, PALETTE.textPrimary);
   const pursuitStr = `PURSUIT: EXIT IN ${map.pursuit.exitOvertakenInJumps} JUMPS`;
   drawPixelText(ctx, pursuitStr, panel.x + 266, panel.y + 9, map.pursuit.exitOvertakenInJumps <= 2 ? PALETTE.readyHot : PALETTE.hullWarn);
+
+  const needsDistressWait = state.fuel <= 0 && !hasUsableFuelStore(state);
+  if (needsDistressWait) {
+    drawRetroButton(ctx, distressButton, {
+      fill: '#5c3318',
+      topEdge: PALETTE.fireOrange,
+      bottomEdge: '#291508',
+      hovered: pointInRect(ui.pointerX, ui.pointerY, distressButton),
+      shadowPx: 2,
+      outlinePx: 1,
+    });
+    drawPixelText(ctx, 'DISTRESS WAIT', distressButton.x + 8, distressButton.y + 4, PALETTE.autoFireGold, false);
+  }
 
   drawRetroButton(ctx, closeButton, {
     fill: PALETTE.ironMid,
@@ -1739,10 +1753,26 @@ function drawSectorMapModal(ctx: CanvasRenderingContext2D, state: SimState, ui: 
   const footY = panel.y + panel.h - 17;
   ctx.fillStyle = '#151c27';
   ctx.fillRect(panel.x + 2, footY - 3, panel.w - 4, 18);
-  const info = hovered
-    ? `${hovered.hasStore ? 'OUTPOST STORE' : hovered.isExit ? 'SECTOR EXIT GATE' : hovered.hasDistress ? 'DISTRESS SIGNAL' : hovered.overtaken ? 'OVERTAKEN ZONE' : hovered.visited ? 'CLEARED BEACON' : 'UNEXPLORED CONTACT'}${hovered.hazard === 'nebula' ? ' [NEBULA 0.5X PURSUIT]' : ''} - ${current?.neighborIds.includes(hovered.id) ? 'CLICK TO JUMP (-1 FUEL)' : hovered.id === current?.id ? 'CURRENT LOCATION' : 'OUT OF RANGE'}`
-    : `GREEN RING: JUMP RADIUS (${map.jumpRadiusPx}PX)  |  FUEL: ${state.fuel}  |  CLICK A LINKED BEACON TO JUMP`;
-  drawPixelText(ctx, info, panel.x + 10, footY + 3, hovered && current?.neighborIds.includes(hovered.id) ? PALETTE.reactorGreen : PALETTE.textPrimary, false);
+  const info =
+    state.fuel <= 0
+      ? needsDistressWait
+        ? 'NO FUEL - CLICK DISTRESS WAIT OR A LINKED BEACON FOR EMERGENCY FUEL (+1 PURSUIT)'
+        : 'NO FUEL - CLICK BACK TO BUY FUEL AT THE DOCKED STORE'
+      : hovered
+        ? `${hovered.hasStore ? 'OUTPOST STORE' : hovered.isExit ? 'SECTOR EXIT GATE' : hovered.hasDistress ? 'DISTRESS SIGNAL' : hovered.overtaken ? 'OVERTAKEN ZONE' : hovered.visited ? 'CLEARED BEACON' : 'UNEXPLORED CONTACT'}${hovered.hazard === 'nebula' ? ' [NEBULA 0.5X PURSUIT]' : ''} - ${current?.neighborIds.includes(hovered.id) ? 'CLICK TO JUMP (-1 FUEL)' : hovered.id === current?.id ? 'CURRENT LOCATION' : 'OUT OF RANGE'}`
+        : `GREEN RING: JUMP RADIUS (${map.jumpRadiusPx}PX)  |  FUEL: ${state.fuel}  |  CLICK A LINKED BEACON TO JUMP`;
+  drawPixelText(
+    ctx,
+    info,
+    panel.x + 10,
+    footY + 3,
+    state.fuel <= 0
+      ? PALETTE.autoFireGold
+      : hovered && current?.neighborIds.includes(hovered.id)
+        ? PALETTE.reactorGreen
+        : PALETTE.textPrimary,
+    false,
+  );
 }
 
 function drawStoreModal(ctx: CanvasRenderingContext2D, state: SimState, ui: RenderUiOverlayState): void {

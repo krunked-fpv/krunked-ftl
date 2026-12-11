@@ -45,6 +45,16 @@ export function createInputGuard(): InputGuardState {
   };
 }
 
+function snapshotAxes(axes: readonly number[]): readonly number[] {
+  return axes.map((v) => (Number.isFinite(v) ? v : 0));
+}
+
+function isDeflectingFromBaseline(raw: number, base: number): boolean {
+  if (Math.abs(raw) < GAMEPAD_AXIS_DEADZONE) return false;
+  if (Math.abs(raw - base) < GAMEPAD_AXIS_DELTA_THRESHOLD) return false;
+  return Math.sign(raw) !== Math.sign(base) || Math.abs(raw) > Math.abs(base);
+}
+
 export function recordMousePointerMove(
   guard: InputGuardState,
   logicalX: number,
@@ -58,6 +68,8 @@ export function recordMousePointerMove(
   guard.inputMode = 'mouse';
   guard.drawerCaptured = drawerVisible;
   guard.targetingActive = !drawerVisible;
+  // Re-baseline connected pads on the next poll so a resting/drifted stick cannot immediately reclaim input.
+  guard.restingAxesByPad.clear();
 }
 
 export function syncDrawerCapture(
@@ -69,6 +81,8 @@ export function syncDrawerCapture(
   if (!drawerVisible) {
     guard.inputMode = 'mouse';
     guard.targetingActive = true;
+    // Force a fresh resting baseline on frame 1 after closing the drawer so prior drift cannot hijack aim.
+    guard.restingAxesByPad.clear();
     releasePointerLock?.();
   } else {
     guard.targetingActive = false;
@@ -88,34 +102,35 @@ export function filterGamepadMove(
     if (!pad || pad.connected === false) continue;
     connectedIds.add(pad.index);
 
-    let baseline = guard.restingAxesByPad.get(pad.index);
-    if (!baseline || baseline.length !== pad.axes.length) {
-      baseline = pad.axes.map((v) => (Number.isFinite(v) ? v : 0));
-      guard.restingAxesByPad.set(pad.index, baseline);
-      if (baseline.some((v) => Math.abs(v) > 0.01)) {
+    const currentAxes = snapshotAxes(pad.axes);
+    const baseline = guard.restingAxesByPad.get(pad.index);
+    if (guard.drawerCaptured || !baseline || baseline.length !== currentAxes.length) {
+      guard.restingAxesByPad.set(pad.index, currentAxes);
+      if (currentAxes.some((v) => Math.abs(v) > 0.01)) {
         guard.suppressedDriftSamples += 1;
       }
       continue;
     }
 
-    const rawX = Number.isFinite(pad.axes[0] ?? 0) ? (pad.axes[0] ?? 0) : 0;
-    const rawY = Number.isFinite(pad.axes[1] ?? 0) ? (pad.axes[1] ?? 0) : 0;
+    const rawX = currentAxes[0] ?? 0;
+    const rawY = currentAxes[1] ?? 0;
     const baseX = baseline[0] ?? 0;
     const baseY = baseline[1] ?? 0;
-    const deltaX = rawX - baseX;
-    const deltaY = rawY - baseY;
 
-    const xActive = Math.abs(rawX) >= GAMEPAD_AXIS_DEADZONE && Math.abs(deltaX) >= GAMEPAD_AXIS_DELTA_THRESHOLD;
-    const yActive = Math.abs(rawY) >= GAMEPAD_AXIS_DEADZONE && Math.abs(deltaY) >= GAMEPAD_AXIS_DELTA_THRESHOLD;
+    const xActive = isDeflectingFromBaseline(rawX, baseX);
+    const yActive = isDeflectingFromBaseline(rawY, baseY);
     const buttonActive = pad.buttons.some((b) => b.pressed && b.value >= GAMEPAD_BUTTON_THRESHOLD);
 
     if (xActive || yActive || buttonActive) {
       active = true;
       outDx += xActive ? rawX : 0;
       outDy += yActive ? rawY : 0;
-    } else if (Math.abs(rawX) > 0.01 || Math.abs(rawY) > 0.01) {
-      // Gently track tiny resting thermal drift while strictly staying inside mouse mode
-      guard.suppressedDriftSamples += 1;
+    } else {
+      // Continuously re-center the resting baseline while sub-threshold or relaxing toward zero.
+      guard.restingAxesByPad.set(pad.index, currentAxes);
+      if (Math.abs(rawX) > 0.01 || Math.abs(rawY) > 0.01) {
+        guard.suppressedDriftSamples += 1;
+      }
     }
   }
 

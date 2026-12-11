@@ -66,4 +66,78 @@ describe('Input Guardrail & Gamepad Drift Suppression', () => {
     expect(guard.inputMode).toBe('mouse');
     expect(releaseLock).toHaveBeenCalledTimes(1);
   });
+
+  it('tracks progressive idle stick drift and relaxation without hijacking mouse mode', () => {
+    const guard = createInputGuard();
+    recordMousePointerMove(guard, 420, 150, false);
+
+    // Slowly creep well beyond both deadzone (0.28) and delta threshold (0.16) relative to initial 0.0
+    for (const x of [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.62]) {
+      const sample: GamepadLike = {
+        index: 0,
+        connected: true,
+        axes: [x, 0.0],
+        buttons: [{ pressed: false, value: 0 }],
+      };
+      const res = filterGamepadMove(guard, [sample]);
+      expect(res.active).toBe(false);
+      expect(res.dx).toBe(0);
+      expect(guard.inputMode).toBe('mouse');
+    }
+
+    // Relaxing back toward center from a high resting offset must also stay suppressed
+    const relaxed = filterGamepadMove(guard, [
+      { index: 0, connected: true, axes: [0.32, 0.0], buttons: [{ pressed: false, value: 0 }] },
+    ]);
+    expect(relaxed.active).toBe(false);
+    expect(guard.inputMode).toBe('mouse');
+  });
+
+  it('re-baselines drifted gamepad axes after closing F9 drawer and after mouse movement', () => {
+    const guard = createInputGuard();
+    const initial: GamepadLike = {
+      index: 0,
+      connected: true,
+      axes: [0.0, 0.0],
+      buttons: [{ pressed: false, value: 0 }],
+    };
+    expect(filterGamepadMove(guard, [initial]).active).toBe(false);
+
+    // Stick drifts past thresholds while F9 drawer is open
+    syncDrawerCapture(guard, true);
+    const driftedWhileOpen: GamepadLike = {
+      index: 0,
+      connected: true,
+      axes: [0.68, -0.45],
+      buttons: [{ pressed: false, value: 0 }],
+    };
+    expect(filterGamepadMove(guard, [driftedWhileOpen]).active).toBe(false);
+
+    // Even if drift shifts further right before frame 1 after closing F9, frame 1 re-baselines cleanly
+    syncDrawerCapture(guard, false);
+    const driftedAfterClose: GamepadLike = {
+      index: 0,
+      connected: true,
+      axes: [0.74, -0.52],
+      buttons: [{ pressed: false, value: 0 }],
+    };
+    expect(filterGamepadMove(guard, [driftedAfterClose]).active).toBe(false);
+    expect(guard.inputMode).toBe('mouse');
+    expect(guard.targetingActive).toBe(true);
+
+    // After reclaiming input via mouse move, a still-deflected resting stick does not hijack back
+    const stuckDeflected: GamepadLike = {
+      index: 0,
+      connected: true,
+      axes: [-0.9, 0.0],
+      buttons: [{ pressed: false, value: 0 }],
+    };
+    expect(filterGamepadMove(guard, [stuckDeflected]).active).toBe(true);
+    expect(guard.inputMode).toBe('gamepad');
+
+    recordMousePointerMove(guard, 460, 170, false);
+    expect(guard.inputMode).toBe('mouse');
+    expect(filterGamepadMove(guard, [stuckDeflected]).active).toBe(false);
+    expect(guard.inputMode).toBe('mouse');
+  });
 });

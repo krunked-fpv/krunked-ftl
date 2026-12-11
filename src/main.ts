@@ -49,6 +49,7 @@ import {
   createInitialSimState,
   getWeaponBlueprint,
   hashSimState,
+  hasUsableFuelStore,
   stepSim,
   type SimState,
   type Wave1Command,
@@ -198,7 +199,11 @@ function bootstrap(): void {
       canvas.style.cursor = 'grabbing';
     } else if (
       hoveredDoorId !== null ||
-      (state.mode === 'sector_map' && state.sectorMap.hoveredBeaconId !== null)
+      (state.mode === 'sector_map' &&
+        (state.sectorMap.hoveredBeaconId !== null ||
+          (state.fuel <= 0 &&
+            !hasUsableFuelStore(state) &&
+            pointInRect(guard.pointerX, guard.pointerY, getSectorMapModalRects().distressButton))))
     ) {
       canvas.style.cursor = 'pointer';
     } else {
@@ -348,6 +353,10 @@ function bootstrap(): void {
       const modal = getSectorMapModalRects();
       if (pointInRect(pt.x, pt.y, modal.closeButton)) {
         dispatchImmediate({ type: 'close_overlay_screen' });
+        return;
+      }
+      if (state.fuel <= 0 && !hasUsableFuelStore(state) && pointInRect(pt.x, pt.y, modal.distressButton)) {
+        dispatchImmediate({ type: 'wait_distress_fuel' });
         return;
       }
       const beaconId = hitTestSectorBeacon(state, pt.x, pt.y);

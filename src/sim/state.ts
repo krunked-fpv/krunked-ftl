@@ -103,6 +103,7 @@ export type Wave1Command =
   | { readonly type: 'open_sector_map' }
   | { readonly type: 'close_overlay_screen' }
   | { readonly type: 'hover_beacon'; readonly beaconId: string | null }
+  | { readonly type: 'wait_distress_fuel' }
   | { readonly type: 'buy_store_item'; readonly item: StorePurchaseKind }
   | { readonly type: 'debug_max_ship' }
   | { readonly type: 'debug_instant_charge' }
