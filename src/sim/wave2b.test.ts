@@ -280,15 +280,53 @@ describe('Wave 2B — All 8 Clean-Room Alien Species Traits', () => {
     expect(after.player.crew.find((c) => c.id === 't0')!.hp).toBeLessThan(100);
   });
 
-  it('Aether has 70 HP, grants +1 ion-storm-immune bonus system bar, and bursts hostiles on death', () => {
+  it('Aether has 70 HP, adds +1 bonus bar only to powered system rooms (including in ion storms), and bursts hostiles on death', () => {
     expect(SPECIES_SPECS.aether.maxHp).toBe(70);
     let s: SimState = { ...createInitialSimState(14), enemy: null };
-    const aether = makeCrew('ae0', 'aether', 'player', s.player, 5, 0); // Medbay L1, 0 reactor
-    s = { ...s, player: { ...s.player, crew: [aether, makeCrew('t0', 'terran', 'player', s.player, 0, 0)] } };
+    // Unpowered Medbay L1 (0 reactor) must NOT be activated by an Aether alone
+    const aetherUnpowered = makeCrew('ae0', 'aether', 'player', s.player, 5, 0);
+    s = { ...s, player: { ...s.player, crew: [aetherUnpowered, makeCrew('t0', 'terran', 'player', s.player, 0, 0)] } };
     s = stepSim(s, [{ type: 'debug', action: { type: 'set_hazard', hazard: 'ion_storm' } }], false).state;
     const med = s.player.systems.find((x) => x.id === 'medbay')!;
-    expect(med.crewBonusPower).toBe(1);
-    expect(getEffectiveSystemPower(med)).toBe(1);
+    expect(med.crewBonusPower).toBe(0);
+    expect(getEffectiveSystemPower(med)).toBe(0);
+
+    // Powered Shields L2 (room 2) with 1 committed bar receives +1 bonus bar even during an ion storm
+    const aetherPowered = makeCrew('ae0', 'aether', 'player', s.player, 2, 0);
+    let powered: SimState = {
+      ...s,
+      player: {
+        ...s.player,
+        crew: [aetherPowered, makeCrew('t0', 'terran', 'player', s.player, 0, 0)],
+        systems: s.player.systems.map((x) => (x.id === 'shields' ? { ...x, reactorPower: 1 } : x)),
+      },
+    };
+    powered = runTicks(powered, 2).state;
+    const shdPartial = powered.player.systems.find((x) => x.id === 'shields')!;
+    expect(shdPartial.reactorPower).toBe(1);
+    expect(shdPartial.crewBonusPower).toBe(1);
+    expect(getEffectiveSystemPower(shdPartial)).toBe(2);
+
+    // Fully powered Shields L2 refunds 1 reactor bar while keeping 1 committed bar so power stays idempotent
+    let fullShields: SimState = {
+      ...powered,
+      player: {
+        ...powered.player,
+        systems: powered.player.systems.map((x) => (x.id === 'shields' ? { ...x, reactorPower: 2, crewBonusPower: 0 } : x)),
+      },
+    };
+    fullShields = runTicks(fullShields, 3).state;
+    const shdFull = fullShields.player.systems.find((x) => x.id === 'shields')!;
+    expect(shdFull.reactorPower).toBe(1);
+    expect(shdFull.crewBonusPower).toBe(1);
+    expect(getEffectiveSystemPower(shdFull)).toBe(2);
+
+    // Removing the final committed reactor bar powers the room completely off
+    const depowered = stepSim(fullShields, [{ type: 'adjust_system_power', systemId: 'shields', delta: -1 }], false).state;
+    const shdOff = depowered.player.systems.find((x) => x.id === 'shields')!;
+    expect(shdOff.reactorPower).toBe(0);
+    expect(shdOff.crewBonusPower).toBe(0);
+    expect(getEffectiveSystemPower(shdOff)).toBe(0);
 
     // Lethal melee duel triggers Aether area death burst (15 dmg) against hostile in the room
     const dyingAether: CrewEntityState = { ...makeCrew('ae1', 'aether', 'player', s.player, 8, 0), hp: 0.05 };
@@ -469,6 +507,74 @@ describe('Wave 2B — Full 7-System Tactical Suite', () => {
     expect(recalled.player.crew.filter((c) => c.owner === 'player')).toHaveLength(5);
   });
 
+  it('Enemy tactical AI routes and sends boarders via teleporter and retrieves wounded boarders unless player is cloaked', () => {
+    let s = createInitialSimState(31, 'standard', 'wraith_a', 'combat');
+    s = {
+      ...s,
+      enemyMeta: { ...s.enemyMeta, aiDecisionTimerSec: 0 },
+      enemy: {
+        ...s.enemy!,
+        reactorTotal: s.enemy!.reactorTotal + 1,
+        weapons: [],
+        systems: [...s.enemy!.systems, makeSystem('teleporter', 6, 1, 1)],
+      },
+    };
+    // Allow enemy AI to route boarders to pad room 6 and beam them aboard the player ship
+    const boardRun = runTicks(s, 8 * SIM_CLOCK.tickHz);
+    expect(boardRun.events.some((e) => e.kind === 'teleport_send' && e.detail.startsWith('enemy:'))).toBe(true);
+    const enemyBoarders = boardRun.state.player.crew.filter((c) => c.owner === 'enemy' && c.hp > 0);
+    expect(enemyBoarders.length).toBeGreaterThanOrEqual(1);
+    expect(boardRun.state.enemy!.crew.filter((c) => c.owner === 'enemy' && c.hp > 0).length).toBeGreaterThanOrEqual(1);
+    expect(boardRun.state.enemy!.systems.find((sys) => sys.id === 'teleporter')!.cooldownTimerSec).toBeGreaterThan(0);
+
+    // Ready enemy teleporter, wound a boarder, and verify player cloak blocks AI retrieval
+    const woundedId = enemyBoarders[0]!.id;
+    let recallSetup: SimState = {
+      ...boardRun.state,
+      enemyMeta: { ...boardRun.state.enemyMeta, aiDecisionTimerSec: 0 },
+      player: {
+        ...boardRun.state.player,
+        crew: [
+          ...boardRun.state.player.crew.filter((c) => c.id === woundedId).map((c) => ({ ...c, hp: 20 })),
+        ],
+      },
+      enemy: {
+        ...boardRun.state.enemy!,
+        systems: boardRun.state.enemy!.systems.map((sys) => (sys.id === 'teleporter' ? { ...sys, cooldownTimerSec: 0 } : sys)),
+      },
+    };
+    // Keep player alive while testing boarder recall
+    recallSetup = {
+      ...recallSetup,
+      player: {
+        ...recallSetup.player,
+        crew: [...recallSetup.player.crew, makeCrew('p_keep', 'terran', 'player', recallSetup.player, 0, 0)],
+      },
+    };
+    const cloakedSetup = stepSim(recallSetup, [{ type: 'activate_cloak' }], false).state;
+    const blockedRecall = runTicks(cloakedSetup, 2);
+    expect(blockedRecall.events.some((e) => e.kind === 'teleport_blocked_cloak' && e.detail === 'enemy:recall')).toBe(true);
+    expect(blockedRecall.state.player.crew.some((c) => c.id === woundedId)).toBe(true);
+
+    // Once uncloaked, enemy AI recalls the wounded boarder back to room 6 and does not immediately re-send them while wounded
+    const uncloakedRecall = runTicks(recallSetup, 2);
+    expect(uncloakedRecall.events.some((e) => e.kind === 'teleport_recall' && e.detail.startsWith('enemy:'))).toBe(true);
+    expect(uncloakedRecall.state.player.crew.some((c) => c.id === woundedId)).toBe(false);
+    expect(uncloakedRecall.state.enemy!.crew.some((c) => c.id === woundedId && c.roomId === 6)).toBe(true);
+
+    const onlyWoundedOnPad: SimState = {
+      ...uncloakedRecall.state,
+      enemyMeta: { ...uncloakedRecall.state.enemyMeta, aiDecisionTimerSec: 0 },
+      enemy: {
+        ...uncloakedRecall.state.enemy!,
+        crew: uncloakedRecall.state.enemy!.crew.filter((c) => c.id === woundedId),
+        systems: uncloakedRecall.state.enemy!.systems.map((sys) => (sys.id === 'teleporter' ? { ...sys, cooldownTimerSec: 0 } : sys)),
+      },
+    };
+    const noResend = runTicks(onlyWoundedOnPad, 2);
+    expect(noResend.events.some((e) => e.kind === 'teleport_send')).toBe(false);
+  });
+
   it('Clone Bay revives dead crew with XP decay, heals on jump even when unpowered, and enforces 3s power-loss grace buffer', () => {
     let s = createInitialSimState(24, 'standard', 'cutter_a', 'combat');
     s = { ...s, enemy: null };
@@ -523,6 +629,51 @@ describe('Wave 2B — Full 7-System Tactical Suite', () => {
     const neighborId = hurt.sectorMap.nodes[0]!.neighborIds[0]!;
     const jumped = stepSim(hurt, [{ type: 'jump_to_beacon', beaconId: neighborId }], false).state;
     expect(jumped.player.crew[0]!.hp).toBe(50 + ACTIVE_SYSTEM_TIMINGS.cloneBay.jumpHealHpByLevel[1]);
+  });
+
+  it('Clone Bay queues crew who die while depowered and revives them if power is restored within the grace window', () => {
+    let s = createInitialSimState(32, 'standard', 'cutter_a', 'combat');
+    s = { ...s, enemy: null };
+    s = stepSim(s, [{ type: 'adjust_system_power', systemId: 'clone_bay', delta: -1 }], false).state;
+    expect(s.player.systems.find((sys) => sys.id === 'clone_bay')!.reactorPower).toBe(0);
+    const veteran: CrewEntityState = {
+      ...makeCrew('vet_off', 'terran', 'player', s.player, 9, 0),
+      hp: 0.1,
+      xp: { piloting: 10, engines: 0, shields: 0, weapons: 0, repair: 20, combat: 10 },
+    };
+    s = {
+      ...s,
+      player: {
+        ...s.player,
+        crew: [makeCrew('keep_off', 'vexil', 'player', s.player, 1, 0), veteran],
+        rooms: s.player.rooms.map((r) => (r.id === 9 ? { ...r, oxygenPct: 0 } : r)),
+      },
+    };
+
+    const diedOffline = runTicks(s, 3);
+    expect(diedOffline.events.some((e) => e.kind === 'clone_queued' && e.detail.includes('vet_off'))).toBe(true);
+    expect(diedOffline.state.cloneQueue.player).toHaveLength(1);
+    expect(diedOffline.state.cloneQueue.player[0]!.crew.xp.piloting).toBe(8);
+    expect(diedOffline.state.cloneQueue.player[0]!.crew.xp.repair).toBe(16);
+
+    const withinGrace = runTicks(diedOffline.state, Math.floor(1.5 * SIM_CLOCK.tickHz)).state;
+    expect(withinGrace.cloneQueue.player).toHaveLength(1);
+    expect(withinGrace.clonePowerLossSec.player).toBeGreaterThan(0);
+    expect(withinGrace.clonePowerLossSec.player).toBeLessThan(POWER_JUGGLING_INVARIANTS.cloneBayPowerLossBufferSec);
+
+    // Branch A: leave depowered past the 3.0s grace window -> DNA permanently lost
+    const expired = runTicks(withinGrace, Math.ceil(1.7 * SIM_CLOCK.tickHz));
+    expect(expired.state.cloneQueue.player).toHaveLength(0);
+    expect(expired.events.some((e) => e.kind === 'clone_dna_lost' && e.detail.includes('vet_off'))).toBe(true);
+
+    // Branch B: restore power before the grace window expires -> revives cleanly at full HP with decayed XP
+    const repowered = stepSim(withinGrace, [{ type: 'adjust_system_power', systemId: 'clone_bay', delta: 1 }], false).state;
+    const revived = runTicks(repowered, 12 * SIM_CLOCK.tickHz + 5).state;
+    const back = revived.player.crew.find((c) => c.id === 'vet_off');
+    expect(back).toBeDefined();
+    expect(back!.hp).toBe(back!.maxHp);
+    expect(back!.xp.repair).toBe(16);
+    expect(revived.clonePowerLossSec.player).toBe(0);
   });
 
   it('Drone Control deploys orbital, defensive intercept, repair, boarding, shield overcharger & hull repair drones', () => {

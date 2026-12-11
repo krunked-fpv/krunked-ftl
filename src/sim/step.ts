@@ -162,8 +162,9 @@ export function getEffectiveSystemPower(sys: SystemSlotState): number {
   if (spec.isSubsystem) {
     return sys.ionLockSec > 0 ? Math.max(0, cap - sys.ionLockedBars) : cap;
   }
-  const base = sys.reactorPower + sys.batteryPower + sys.crewBonusPower;
-  return Math.min(cap, Math.max(sys.crewBonusPower, base));
+  const committed = sys.reactorPower + sys.batteryPower;
+  const bonus = committed > 0 ? sys.crewBonusPower : 0;
+  return Math.min(cap, committed + bonus);
 }
 
 function getEffectiveReactor(ship: ShipRenderSnapshot, hazard: HazardKind): number {
@@ -274,20 +275,15 @@ function reconcileShipDerived(
         c.roomId === sys.roomId &&
         SPECIES_SPECS[c.species].bonusSystemPower > 0,
     ).length;
-    const crewBonusPower = spec.isSubsystem ? 0 : Math.min(cap, aetherCount);
     const locked = isSystemCooldownLocked(sys);
 
     let batteryPower = 0;
     if (!spec.isSubsystem) {
       if (batteryActive) {
-        batteryPower = clamp(sys.batteryPower, 0, Math.max(0, cap - crewBonusPower));
-        if (usedBattery + batteryPower > batteryTotal) {
-          batteryPower = Math.max(0, batteryTotal - usedBattery);
-        }
-        usedBattery += batteryPower;
+        batteryPower = clamp(sys.batteryPower, 0, Math.min(cap, Math.max(0, batteryTotal - usedBattery)));
       } else if (locked) {
         // Cooldown/ion-locked systems retain battery-fed bars cleanly until lock completes without crediting reactorFree.
-        batteryPower = clamp(sys.batteryPower, 0, Math.max(0, cap - crewBonusPower));
+        batteryPower = clamp(sys.batteryPower, 0, cap);
       } else {
         batteryPower = 0;
       }
@@ -295,9 +291,24 @@ function reconcileShipDerived(
 
     let reactorPower = spec.isSubsystem
       ? 0
-      : clamp(sys.reactorPower, 0, Math.max(0, cap - crewBonusPower - batteryPower));
-    if (usedReactor + reactorPower > effectiveReactor) {
-      reactorPower = Math.max(0, effectiveReactor - usedReactor);
+      : clamp(sys.reactorPower, 0, Math.min(Math.max(0, cap - batteryPower), Math.max(0, effectiveReactor - usedReactor)));
+
+    const committedPower = batteryPower + reactorPower;
+    let crewBonusPower = 0;
+    if (!spec.isSubsystem && committedPower > 0 && aetherCount > 0) {
+      // Aether only supplements already-powered rooms; retain at least 1 committed bar so power remains explicit across ticks.
+      const maxBonus = locked ? Math.max(0, cap - committedPower) : Math.max(0, cap - 1);
+      crewBonusPower = Math.min(maxBonus, aetherCount);
+      const overflow = Math.max(0, committedPower + crewBonusPower - cap);
+      if (overflow > 0) {
+        const reactorDrop = Math.min(reactorPower, overflow);
+        reactorPower -= reactorDrop;
+        batteryPower -= Math.min(batteryPower, overflow - reactorDrop);
+      }
+    }
+
+    if (!spec.isSubsystem && batteryActive) {
+      usedBattery += batteryPower;
     }
     usedReactor += reactorPower;
 
@@ -1155,14 +1166,15 @@ function processFallenCrew(
       cur = withEffect(cur, 'text', dead.pos.x, dead.pos.y - 18, `BURST -${burst}`, '#b8f25c', 1.0);
     }
 
-    // Clone Bay automatic revival queue with 20% skill XP decay when powered & unhacked
+    // Clone Bay automatic revival queue with 20% skill XP decay; offline bays still queue into the DNA power-loss grace buffer
     const ownerShip = dead.owner === 'player' ? cur.player : cur.enemy;
     const cloneSys = ownerShip ? findSystem(ownerShip, 'clone_bay') : undefined;
     const cloneEff = cloneSys && cloneSys.hackedTimerSec <= 0 ? getEffectiveSystemPower(cloneSys) : 0;
-    if (ownerShip && cloneSys && cloneEff > 0) {
+    if (ownerShip && cloneSys && cloneSys.level > 0) {
       const decay = (v: number): number => Math.max(0, Math.round(v * 0.8 * 100) / 100);
       const baseMaxHp = spec.maxHp;
-      const reviveSec = ACTIVE_SYSTEM_TIMINGS.cloneBay.reviveSecByLevel[clamp(cloneEff, 1, 3)] ?? 12;
+      const reviveLevel = clamp(cloneEff > 0 ? cloneEff : Math.max(1, getOperationalCap(cloneSys)), 1, 3);
+      const reviveSec = ACTIVE_SYSTEM_TIMINGS.cloneBay.reviveSecByLevel[reviveLevel] ?? 12;
       const cloneBlueprint: CrewEntityState = {
         ...dead,
         aboardShip: dead.owner,
@@ -1186,7 +1198,13 @@ function processFallenCrew(
       const entry: CloneQueueEntry = { crew: cloneBlueprint, progressSec: 0, durationSec: reviveSec };
       if (dead.owner === 'player') {
         playerQueue.push(entry);
-        cur = setBanner(cur, `CLONING ${dead.callsign.toUpperCase()} (${reviveSec}S)`, 2.2);
+        cur = setBanner(
+          cur,
+          cloneEff > 0
+            ? `CLONING ${dead.callsign.toUpperCase()} (${reviveSec}S)`
+            : `CLONE BAY OFFLINE - POWER TO SAVE ${dead.callsign.toUpperCase()}!`,
+          2.4,
+        );
       } else {
         enemyQueue.push(entry);
       }
@@ -4146,11 +4164,12 @@ function tickCloneBay(state: SimState, events: SimEvent[]): SimState {
     const ship = side === 'player' ? cur.player : cur.enemy;
     if (!ship) continue;
     const cloneSys = findSystem(ship, 'clone_bay');
-    const online = cloneSys !== undefined && getEffectiveSystemPower(cloneSys) > 0 && cloneSys.hackedTimerSec <= 0;
+    const cloneEff = cloneSys && cloneSys.hackedTimerSec <= 0 ? getEffectiveSystemPower(cloneSys) : 0;
     const head = queue[0]!;
-    if (online) {
+    if (cloneSys && cloneEff > 0) {
+      const durationSec = ACTIVE_SYSTEM_TIMINGS.cloneBay.reviveSecByLevel[clamp(cloneEff, 1, 3)] ?? head.durationSec;
       const nextProgress = head.progressSec + DT;
-      if (nextProgress >= head.durationSec - EPS) {
+      if (nextProgress >= durationSec - EPS) {
         const bp = getHullBlueprint(ship.blueprintId);
         const room = bp.rooms.find((r) => r.id === cloneSys.roomId) ?? bp.rooms[0]!;
         const used = ship.crew.filter((c) => c.roomId === room.id).map((c) => c.tileIndex);
@@ -4182,7 +4201,7 @@ function tickCloneBay(state: SimState, events: SimEvent[]): SimState {
           cur = setBanner(cur, `${revived.callsign.toUpperCase()} REVIVED IN CLONE BAY`, 2.2);
         }
       } else {
-        const nextQueue = [{ ...head, progressSec: nextProgress }, ...queue.slice(1)];
+        const nextQueue = [{ ...head, progressSec: nextProgress, durationSec }, ...queue.slice(1)];
         cur = {
           ...cur,
           cloneQueue: { ...cur.cloneQueue, [side]: nextQueue },
@@ -5466,6 +5485,98 @@ function tickEnemyAi(state: SimState, events: SimEvent[]): SimState {
     );
     if (victim) {
       next = activateMindControlForSide(next, 'enemy', victim.id, events);
+    }
+  }
+  const curEnemy = next.enemy;
+  const eTlp = curEnemy ? findSystem(curEnemy, 'teleporter') : undefined;
+  if (
+    curEnemy &&
+    eTlp &&
+    getEffectiveSystemPower(eTlp) > 0 &&
+    eTlp.cooldownTimerSec <= 0 &&
+    eTlp.ionLockSec <= 0 &&
+    eTlp.hackedTimerSec <= 0
+  ) {
+    const isLowHpBoarder = (c: CrewEntityState): boolean => c.hp <= Math.max(25, c.maxHp * 0.3);
+    const enemyBoarders = next.player.crew.filter(
+      (c) => c.hp > 0 && c.owner === 'enemy' && c.mindControlledSec <= 0,
+    );
+    const woundedBoarder = enemyBoarders.find(isLowHpBoarder);
+    if (woundedBoarder) {
+      next = executeTeleport(next, 'enemy', 'recall', woundedBoarder.roomId, eTlp.roomId, events);
+    } else if (enemyBoarders.length === 0 && !boarderRoom && pool.length > 0) {
+      const ownedAboard = curEnemy.crew.filter(
+        (c) => c.hp > 0 && c.owner === 'enemy' && c.mindControlledSec <= 0,
+      );
+      const tilePx = DISPLAY_CONTRACT.deckTilePx;
+      const enRouteToPad = ownedAboard.filter((c) => {
+        if (c.roomId === eTlp.roomId || c.pathWaypoints.length === 0) return false;
+        const dest = c.pathWaypoints[c.pathWaypoints.length - 1]!;
+        return findRoomAtPoint(enemyBp, curEnemy.originX, curEnemy.originY, dest.x, dest.y - 6, tilePx)?.id === eTlp.roomId;
+      });
+      const readyInPad = ownedAboard.filter(
+        (c) =>
+          c.roomId === eTlp.roomId &&
+          !isLowHpBoarder(c) &&
+          c.pathWaypoints.length === 0 &&
+          c.stunSec <= 0 &&
+          c.action !== 'fighting' &&
+          c.action !== 'repairing' &&
+          c.action !== 'extinguishing',
+      );
+      if (readyInPad.length > 0 && enRouteToPad.length === 0) {
+        const targetPick = nextInt(next.rng, 0, pool.length - 1);
+        const targetRoom = pool[targetPick.value]!;
+        next = executeTeleport({ ...next, rng: targetPick.rng }, 'enemy', 'send', eTlp.roomId, targetRoom.id, events);
+      } else if (readyInPad.length === 0 && enRouteToPad.length === 0 && !urgentRoom && next.player.cloakedSec <= 0) {
+        const padRoom = enemyBp.rooms.find((r) => r.id === eTlp.roomId);
+        const pilotingRoomId = findSystem(curEnemy, 'piloting')?.roomId ?? -1;
+        const desiredSquad = padRoom ? Math.min(2, padRoom.cols * padRoom.rows, ownedAboard.length - 1) : 0;
+        if (desiredSquad > 0) {
+          const unlockedOpenDoors = curEnemy.doors.map((d) =>
+            d.hackLocked || d.stasisLocked ? d : { ...d, open: true },
+          );
+          const candidates = ownedAboard
+            .filter(
+              (c) =>
+                c.roomId !== eTlp.roomId &&
+                !isLowHpBoarder(c) &&
+                c.pathWaypoints.length === 0 &&
+                c.stunSec <= 0 &&
+                c.action !== 'fighting' &&
+                c.action !== 'repairing' &&
+                c.action !== 'extinguishing',
+            )
+            .sort((a, b) => {
+              const aPilot = a.roomId === pilotingRoomId ? 1 : 0;
+              const bPilot = b.roomId === pilotingRoomId ? 1 : 0;
+              if (aPilot !== bPilot) return aPilot - bPilot;
+              return getCrewCombatDamageMult(b.species) - getCrewCombatDamageMult(a.species);
+            });
+          const dispatchIds: string[] = [];
+          const doorIdsToOpen = new Set<number>();
+          for (const candidate of candidates) {
+            if (dispatchIds.length >= desiredSquad) break;
+            const openPath = findRoomPath(enemyBp, curEnemy.doors, candidate.roomId, eTlp.roomId, false);
+            const path =
+              openPath.length > 0 ? openPath : findRoomPath(enemyBp, unlockedOpenDoors, candidate.roomId, eTlp.roomId, false);
+            if (path.length === 0) continue;
+            dispatchIds.push(candidate.id);
+            for (const step of path) {
+              doorIdsToOpen.add(step.doorId);
+            }
+          }
+          if (dispatchIds.length > 0) {
+            const openedDoors = curEnemy.doors.map((d) =>
+              doorIdsToOpen.has(d.id) && !d.hackLocked && !d.stasisLocked ? { ...d, open: true } : d,
+            );
+            next = {
+              ...next,
+              enemy: issueCrewMove({ ...curEnemy, doors: openedDoors }, dispatchIds, eTlp.roomId, 'enemy'),
+            };
+          }
+        }
+      }
     }
   }
   for (const dSlot of next.enemy?.drones ?? []) {
