@@ -1,0 +1,2076 @@
+/**
+ * IRON VECTOR (`krunked-ftl`) — Stateless Locked `640x360` (`hiScale = 1`) Atlas Renderer.
+ *
+ * Enforces:
+ * - Zero procedural stick-figure crew or boxy placeholder consoles (strict `hasSprite` / `drawSprite1x`).
+ * - Manifest `facing` contract: right-facing sprites flip horizontally for left-facing hostiles
+ *   (`wpn_boss_artillery` is already `facing: "left"` and never double-flips).
+ * - Clean room-to-hull framing via `source-atop` interior armor matting (preserves outer wings,
+ *   thrusters, and 2px `#000` ink outline while hiding baked illustrative interior rooms).
+ * - Subtle `1px` recessed dark mounting border around every `console_stations` tile.
+ * - Sharp `0px-2px` pixel-beveled gunmetal/iron chrome, thick `2px #000` outlines, and hard
+ *   `0 3px 0 #000` drop shadows on interactive HUD/modal buttons.
+ * - Zero browser-antialiased `fillText` / `strokeText`, zero SVG, `imageSmoothingEnabled = false`.
+ */
+
+import { drawSprite1x, getSprite, hasSprite } from '../assets/atlasLoader';
+import {
+  CONSUMABLE_PRICES,
+  DISPLAY_CONTRACT,
+  HUD_LAYOUT,
+  PALETTE,
+  REACTOR_SPEC,
+  SIM_CLOCK,
+  SPECIES_SPECS,
+  SYSTEM_IDS,
+  SYSTEM_PARITY_TABLE,
+  interpolateCoord,
+  type CrewActionState,
+  type PixelRect,
+  type Point2,
+  type RoomBlueprint,
+  type ShipRenderSnapshot,
+  type SystemId,
+  type WeaponSlotState,
+} from '../contracts';
+import { CREW_SHEET_LAYOUT } from '../contracts/spriteSlots';
+import {
+  SECTOR_MAP_BOUNDS,
+  getDoorAnchorPx,
+  getEffectiveDoorLevel,
+  getEffectiveSystemPower,
+  getHardpointMountPx,
+  getHardpointMuzzlePx,
+  getHullBlueprint,
+  getOperationalCap,
+  getRoomCenterPx,
+  getRoomRectPx,
+  getWeaponBlueprint,
+  type SimState,
+  type VisualEffectState,
+} from '../sim';
+import {
+  getActiveSystemColumnRects,
+  getAirlockControlRects,
+  getCrewCardRects,
+  getCrewStationButtonRects,
+  getDefeatModalRects,
+  getJumpButtonRect,
+  getPlaytestDrawerLayout,
+  getSectorMapModalRects,
+  getSpeedChipRects,
+  getStoreModalLayout,
+  getVictoryModalRects,
+  getWeaponTrayRects,
+  pointInRect,
+} from './hitTest';
+import { drawPixelText, measurePixelText } from './pixelFont';
+
+export interface RenderUiOverlayState {
+  readonly pointerX: number;
+  readonly pointerY: number;
+  readonly pointerInside: boolean;
+  readonly hoveredEnemyRoomId: number | null;
+  readonly hoveredPlayerRoomId: number | null;
+  readonly hoveredDoorId: number | null;
+  readonly draggingCrewIds: readonly string[];
+  readonly beamDragStart: Point2 | null;
+  readonly renderFps: number;
+  readonly simHz: number;
+  readonly inputMode: 'mouse' | 'gamepad';
+}
+
+const SYSTEM_INDEX_MAP: Readonly<Record<SystemId, number>> = Object.fromEntries(
+  SYSTEM_IDS.map((id, idx) => [id, idx]),
+) as Readonly<Record<SystemId, number>>;
+
+const CREW_ANIM_MAP = Object.fromEntries(
+  CREW_SHEET_LAYOUT.animations.map((anim) => [anim.name, anim]),
+);
+
+interface HullMatteProfile {
+  readonly baseFill: string;
+  readonly ribHighlight: string;
+  readonly ribShadow: string;
+  readonly seamStep: number;
+  readonly rects: readonly PixelRect[];
+}
+
+/**
+ * Pixel-exact interior cutout matte masks (in native right-facing frame-0 coordinates).
+ * Composited with `source-atop` so outer wings, thrusters, and `2px #000` silhouettes stay intact
+ * while baked illustrative room floors inside deck notches are cleanly armored over.
+ */
+const HULL_MATTE_PROFILES: Readonly<Record<string, HullMatteProfile>> = {
+  hull_player_vanguard_a: {
+    baseFill: '#3b4754',
+    ribHighlight: '#4e5d6e',
+    ribShadow: '#262f3a',
+    seamStep: 12,
+    rects: [
+      { x: 56, y: 12, w: 68, h: 168 },
+      { x: 26, y: 50, w: 238, h: 92 },
+      { x: 118, y: 38, w: 96, h: 116 },
+    ],
+  },
+  hull_enemy_fighter: {
+    baseFill: '#472529',
+    ribHighlight: '#5e3136',
+    ribShadow: '#2d1619',
+    seamStep: 10,
+    rects: [
+      { x: 26, y: 40, w: 136, h: 76 },
+      { x: 50, y: 24, w: 48, h: 108 },
+    ],
+  },
+  hull_enemy_scout: {
+    baseFill: '#46262a',
+    ribHighlight: '#5c3338',
+    ribShadow: '#2b1619',
+    seamStep: 10,
+    rects: [
+      { x: 22, y: 34, w: 118, h: 68 },
+      { x: 42, y: 22, w: 46, h: 92 },
+    ],
+  },
+  hull_enemy_cruiser: {
+    baseFill: '#442428',
+    ribHighlight: '#5a3035',
+    ribShadow: '#2a1518',
+    seamStep: 12,
+    rects: [
+      { x: 18, y: 40, w: 168, h: 112 },
+      { x: 58, y: 24, w: 58, h: 144 },
+    ],
+  },
+};
+
+const mattedHullCache = new Map<string, HTMLCanvasElement>();
+
+function getMattedHullCanvas(key: string): HTMLCanvasElement | null {
+  const existing = mattedHullCache.get(key);
+  if (existing) return existing;
+  const sprite = getSprite(key);
+  if (!sprite) return null;
+
+  const off = document.createElement('canvas');
+  off.width = sprite.frameWidth;
+  off.height = sprite.frameHeight;
+  const octx = off.getContext('2d');
+  if (!octx) return null;
+  octx.imageSmoothingEnabled = false;
+  octx.drawImage(
+    sprite.image as CanvasImageSource,
+    sprite.x,
+    sprite.y,
+    sprite.frameWidth,
+    sprite.frameHeight,
+    0,
+    0,
+    sprite.frameWidth,
+    sprite.frameHeight,
+  );
+
+  const profile = HULL_MATTE_PROFILES[key];
+  if (profile) {
+    octx.save();
+    octx.globalCompositeOperation = 'source-atop';
+    for (const r of profile.rects) {
+      octx.fillStyle = profile.baseFill;
+      octx.fillRect(r.x, r.y, r.w, r.h);
+      for (let x = r.x; x < r.x + r.w; x += profile.seamStep) {
+        octx.fillStyle = profile.ribShadow;
+        octx.fillRect(x, r.y, 1, r.h);
+        if (x + 1 < r.x + r.w) {
+          octx.fillStyle = profile.ribHighlight;
+          octx.fillRect(x + 1, r.y, 1, r.h);
+        }
+      }
+      // Subtle horizontal structural bulkhead spine lines
+      octx.fillStyle = profile.ribShadow;
+      octx.fillRect(r.x, Math.floor(sprite.frameHeight / 2) - 1, r.w, 1);
+      octx.fillStyle = profile.ribHighlight;
+      octx.fillRect(r.x, Math.floor(sprite.frameHeight / 2), r.w, 1);
+      // Corner rivets
+      octx.fillStyle = profile.ribHighlight;
+      for (let y = r.y + 4; y < r.y + r.h - 2; y += 16) {
+        for (let x = r.x + 3; x < r.x + r.w - 2; x += profile.seamStep) {
+          octx.fillRect(x, y, 1, 1);
+        }
+      }
+    }
+    octx.restore();
+  }
+
+  mattedHullCache.set(key, off);
+  return off;
+}
+
+export function shouldFlipXForFacing(spriteKey: string, desiredFacing: 'right' | 'left'): boolean {
+  const sprite = getSprite(spriteKey);
+  if (!sprite) return desiredFacing === 'left';
+  return sprite.facing !== desiredFacing;
+}
+
+function animFrame(tick: number, fps: number, count: number, startFrame: number = 0): number {
+  if (fps <= 0 || count <= 1) return startFrame;
+  const elapsed = Math.floor((tick * fps) / SIM_CLOCK.tickHz);
+  return startFrame + (elapsed % count);
+}
+
+function crewAnimNameForState(action: CrewActionState, facing: 'n' | 's' | 'e' | 'w'): string {
+  switch (action) {
+    case 'walking':
+      return `walk_${facing}`;
+    case 'manning':
+      return 'console_work';
+    case 'repairing':
+      return 'repair';
+    case 'extinguishing':
+      return 'extinguish';
+    case 'fighting':
+      return 'combat';
+    case 'stunned':
+      return 'stunned';
+    case 'teleporting_out':
+    case 'teleporting_in':
+      return 'teleport';
+    case 'cloning':
+      return 'clone_reform';
+    default:
+      return 'idle';
+  }
+}
+
+function weaponFrameForSlot(slot: WeaponSlotState, totalFrames: number): number {
+  if (!slot.powered) return 0;
+  if (slot.recoilFrame > 6) return Math.max(0, totalFrames - 2);
+  if (slot.recoilFrame > 0) return Math.max(0, totalFrames - 1);
+  const ratio = slot.effectiveCooldownSec > 0 ? slot.chargeSec / slot.effectiveCooldownSec : 1;
+  const readyIdx = Math.max(1, totalFrames - 3);
+  if (ratio >= 0.999) return readyIdx;
+  if (totalFrames <= 3) return Math.floor(ratio * readyIdx);
+  return 1 + Math.floor(ratio * (readyIdx - 1));
+}
+
+function drawPixelLine(
+  ctx: CanvasRenderingContext2D,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  color: string,
+  thickness: number = 1,
+): void {
+  let ix0 = Math.round(x0);
+  let iy0 = Math.round(y0);
+  const ix1 = Math.round(x1);
+  const iy1 = Math.round(y1);
+  const dx = Math.abs(ix1 - ix0);
+  const dy = Math.abs(iy1 - iy0);
+  const sx = ix0 < ix1 ? 1 : -1;
+  const sy = iy0 < iy1 ? 1 : -1;
+  let err = dx - dy;
+  const off = Math.floor(thickness / 2);
+  ctx.fillStyle = color;
+
+  let guard = 0;
+  while (guard < 900) {
+    guard += 1;
+    ctx.fillRect(ix0 - off, iy0 - off, thickness, thickness);
+    if (ix0 === ix1 && iy0 === iy1) break;
+    const e2 = err * 2;
+    if (e2 > -dy) {
+      err -= dy;
+      ix0 += sx;
+    }
+    if (e2 < dx) {
+      err += dx;
+      iy0 += sy;
+    }
+  }
+}
+
+function drawDashedPixelLine(
+  ctx: CanvasRenderingContext2D,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  color: string,
+  dashOn: number = 3,
+  dashOff: number = 3,
+): void {
+  let ix0 = Math.round(x0);
+  let iy0 = Math.round(y0);
+  const ix1 = Math.round(x1);
+  const iy1 = Math.round(y1);
+  const dx = Math.abs(ix1 - ix0);
+  const dy = Math.abs(iy1 - iy0);
+  const sx = ix0 < ix1 ? 1 : -1;
+  const sy = iy0 < iy1 ? 1 : -1;
+  let err = dx - dy;
+  const period = dashOn + dashOff;
+  ctx.fillStyle = color;
+
+  let step = 0;
+  while (step < 900) {
+    if (step % period < dashOn) {
+      ctx.fillRect(ix0, iy0, 1, 1);
+    }
+    if (ix0 === ix1 && iy0 === iy1) break;
+    const e2 = err * 2;
+    if (e2 > -dy) {
+      err -= dy;
+      ix0 += sx;
+    }
+    if (e2 < dx) {
+      err += dx;
+      iy0 += sy;
+    }
+    step += 1;
+  }
+}
+
+function drawPixelCircleDashed(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  radius: number,
+  color: string,
+  clipRect?: PixelRect,
+): void {
+  ctx.fillStyle = color;
+  const steps = Math.max(48, Math.round(radius * 3));
+  for (let i = 0; i < steps; i += 1) {
+    if ((i % 6) >= 3) continue;
+    const ang = (i / steps) * Math.PI * 2;
+    const px = Math.round(cx + Math.cos(ang) * radius);
+    const py = Math.round(cy + Math.sin(ang) * radius);
+    if (clipRect && !pointInRect(px, py, clipRect)) continue;
+    ctx.fillRect(px, py, 1, 1);
+  }
+}
+
+function drawBevelPanel(
+  ctx: CanvasRenderingContext2D,
+  r: PixelRect,
+  fill: string = PALETTE.ironPanel,
+  topEdge: string = PALETTE.ironLight,
+  bottomEdge: string = PALETTE.ironDark,
+): void {
+  if (r.w < 4 || r.h < 4) return;
+  ctx.fillStyle = PALETTE.ink;
+  ctx.fillRect(r.x, r.y, r.w, r.h);
+  ctx.fillStyle = fill;
+  ctx.fillRect(r.x + 2, r.y + 2, r.w - 4, r.h - 4);
+  ctx.fillStyle = topEdge;
+  ctx.fillRect(r.x + 2, r.y + 2, r.w - 4, 1);
+  ctx.fillRect(r.x + 2, r.y + 2, 1, r.h - 4);
+  ctx.fillStyle = bottomEdge;
+  ctx.fillRect(r.x + 2, r.y + r.h - 3, r.w - 4, 1);
+  ctx.fillRect(r.x + r.w - 3, r.y + 2, 1, r.h - 4);
+}
+
+/** Tactile retro arcade button with crisp 2px #000 outline and hard `0 3px 0 #000` bottom shadow. */
+function drawRetroButton(
+  ctx: CanvasRenderingContext2D,
+  r: PixelRect,
+  opts: {
+    readonly fill: string;
+    readonly topEdge?: string;
+    readonly bottomEdge?: string;
+    readonly hovered?: boolean;
+    readonly disabled?: boolean;
+    readonly shadowPx?: 1 | 2 | 3;
+    readonly outlinePx?: 1 | 2;
+  },
+): void {
+  const shadow = opts.shadowPx ?? 3;
+  const out = opts.outlinePx ?? 1;
+  ctx.fillStyle = PALETTE.ink;
+  ctx.fillRect(r.x, r.y + r.h, r.w, shadow);
+  ctx.fillRect(r.x, r.y, r.w, r.h);
+  if (r.w <= out * 2 || r.h <= out * 2) return;
+  ctx.fillStyle = opts.disabled ? '#1a1f28' : opts.fill;
+  ctx.fillRect(r.x + out, r.y + out, r.w - out * 2, r.h - out * 2);
+  ctx.fillStyle = opts.disabled
+    ? '#2b323e'
+    : opts.hovered
+      ? PALETTE.textPrimary
+      : (opts.topEdge ?? PALETTE.ironHighlight);
+  ctx.fillRect(r.x + out, r.y + out, r.w - out * 2, 1);
+  ctx.fillRect(r.x + out, r.y + out, 1, r.h - out * 2);
+  ctx.fillStyle = opts.bottomEdge ?? PALETTE.ironDark;
+  ctx.fillRect(r.x + out, r.y + r.h - out - 1, r.w - out * 2, 1);
+  ctx.fillRect(r.x + r.w - out - 1, r.y + out, 1, r.h - out * 2);
+}
+
+function drawMonitorFrame(ctx: CanvasRenderingContext2D, r: PixelRect, tintFill: string): void {
+  ctx.fillStyle = tintFill;
+  ctx.fillRect(r.x + 2, r.y + 2, r.w - 4, r.h - 4);
+  ctx.fillStyle = PALETTE.ink;
+  ctx.fillRect(r.x, r.y, r.w, 2);
+  ctx.fillRect(r.x, r.y + r.h - 2, r.w, 2);
+  ctx.fillRect(r.x, r.y, 2, r.h);
+  ctx.fillRect(r.x + r.w - 2, r.y, 2, r.h);
+  ctx.fillStyle = PALETTE.ironLight;
+  ctx.fillRect(r.x + 2, r.y + 2, r.w - 4, 1);
+  ctx.fillRect(r.x + 2, r.y + 2, 1, r.h - 4);
+  ctx.fillStyle = PALETTE.ironDark;
+  ctx.fillRect(r.x + 2, r.y + r.h - 3, r.w - 4, 1);
+  ctx.fillRect(r.x + r.w - 3, r.y + 2, 1, r.h - 4);
+}
+
+function drawWallAutotile(
+  ctx: CanvasRenderingContext2D,
+  tx: number,
+  ty: number,
+  gx: number,
+  gy: number,
+  cols: number,
+  rows: number,
+): void {
+  let mask = 0;
+  if (gy === 0) mask |= 1;
+  if (gx === cols - 1) mask |= 2;
+  if (gy === rows - 1) mask |= 4;
+  if (gx === 0) mask |= 8;
+  if (mask === 0) return;
+  if (hasSprite('tile_deck_wall_mask')) {
+    drawSprite1x(ctx, 'tile_deck_wall_mask', tx, ty, { frame: mask, useAnchor: false });
+  }
+}
+
+function drawShieldLayers(ctx: CanvasRenderingContext2D, ship: ShipRenderSnapshot, tick: number): void {
+  if (ship.shieldBubbles <= 0) return;
+  const { cx, cy, rx, ry } = ship.boundary.shieldEllipse;
+  const pulse = (Math.floor(tick / 12) & 1) === 0;
+
+  for (let layer = 0; layer < ship.shieldBubbles; layer += 1) {
+    const lrx = rx - layer * 3;
+    const lry = ry - layer * 3;
+    const isOuter = layer === 0;
+
+    // Soft dithered hex-rim sheen strictly near outer edge (1px crisp native steps)
+    if (isOuter) {
+      ctx.fillStyle = 'rgba(73, 198, 242, 0.14)';
+      for (let a = 0; a < 360; a += 3) {
+        const rad = (a * Math.PI) / 180;
+        const px = Math.round(cx + Math.cos(rad) * (lrx - 3));
+        const py = Math.round(cy + Math.sin(rad) * (lry - 3));
+        if (((px >> 1) + (py >> 1)) % 3 === 0) {
+          ctx.fillRect(px, py, 2, 2);
+        }
+      }
+    }
+
+    ctx.fillStyle = isOuter ? PALETTE.shieldDeep : 'rgba(29, 105, 150, 0.65)';
+    for (let a = 0; a < 360; a += 2) {
+      const rad = (a * Math.PI) / 180;
+      const px = Math.round(cx + Math.cos(rad) * (lrx - 1));
+      const py = Math.round(cy + Math.sin(rad) * (lry - 1));
+      if (((px + py) & 1) === 0) {
+        ctx.fillRect(px, py, 1, 1);
+      }
+    }
+
+    ctx.fillStyle = isOuter ? (pulse ? '#7ae0ff' : PALETTE.shieldCyan) : '#3da8d4';
+    for (let a = 0; a < 360; a += 1) {
+      const rad = (a * Math.PI) / 180;
+      const px = Math.round(cx + Math.cos(rad) * lrx);
+      const py = Math.round(cy + Math.sin(rad) * lry);
+      if (isOuter ? a % 8 !== 7 : a % 4 < 3) {
+        ctx.fillRect(px, py, 1, 1);
+      }
+    }
+  }
+}
+
+function drawRoomSystemGlyph(
+  ctx: CanvasRenderingContext2D,
+  room: RoomBlueprint,
+  rxPx: number,
+  ryPx: number,
+  sysId: SystemId,
+  damage: number,
+  level: number,
+  ionLockSec: number,
+  powered: boolean,
+): void {
+  if (!hasSprite('icons_system_room')) return;
+  const tile = DISPLAY_CONTRACT.deckTilePx;
+  // Prefer an open non-console tile when room has >= 2 tiles so glyph never obscures the terminal
+  const total = room.cols * room.rows;
+  let glyphTile = 0;
+  if (total > 1) {
+    glyphTile = room.consoleTileIndex === 0 ? 1 : 0;
+  }
+  const gx = glyphTile % room.cols;
+  const gy = Math.floor(glyphTile / room.cols);
+  const cx = rxPx + gx * tile + 12;
+  const cy = ryPx + gy * tile + 12;
+
+  ctx.save();
+  ctx.globalAlpha = 0.72;
+  drawSprite1x(ctx, 'icons_system_room', cx, cy, { frame: SYSTEM_INDEX_MAP[sysId] });
+  ctx.restore();
+
+  // Subtle status pip in top-right of glyph when damaged, ionized, or unpowered
+  if (damage >= level) {
+    ctx.fillStyle = PALETTE.damageRed;
+    ctx.fillRect(cx + 4, cy - 7, 3, 3);
+  } else if (damage > 0) {
+    ctx.fillStyle = PALETTE.hullWarn;
+    ctx.fillRect(cx + 4, cy - 7, 3, 3);
+  } else if (ionLockSec > 0) {
+    ctx.fillStyle = PALETTE.ionAzure;
+    ctx.fillRect(cx + 4, cy - 7, 3, 3);
+  } else if (!powered && !SYSTEM_PARITY_TABLE[sysId].isSubsystem) {
+    ctx.fillStyle = PALETTE.ironLight;
+    ctx.fillRect(cx + 4, cy - 7, 2, 2);
+  }
+}
+
+function drawShip(
+  ctx: CanvasRenderingContext2D,
+  ship: ShipRenderSnapshot,
+  state: SimState,
+  ui: RenderUiOverlayState,
+  alpha: number,
+): void {
+  const bp = getHullBlueprint(ship.blueprintId);
+  const tile = DISPLAY_CONTRACT.deckTilePx;
+  const deckW = bp.gridCols * tile;
+  const deckH = bp.gridRows * tile;
+  const ox = ship.originX;
+  const oy = ship.originY;
+  const hullCx = ox + Math.floor(deckW / 2);
+  const hullCy = oy + Math.floor(deckH / 2);
+  const desiredFacing: 'right' | 'left' = ship.side === 'player' ? 'right' : 'left';
+  const hullFlipX = shouldFlipXForFacing(bp.spriteSlotId, desiredFacing);
+
+  // Layer 2A: Thruster plumes
+  const engines = ship.systems.find((s) => s.id === 'engines');
+  const enginesRunning = engines ? getEffectiveSystemPower(engines) > 0 : false;
+  if (enginesRunning && hasSprite('vfx_thruster_plume')) {
+    const tf = animFrame(state.tick + (ship.side === 'enemy' ? 5 : 0), 12, 4);
+    const plumeFlip = shouldFlipXForFacing('vfx_thruster_plume', desiredFacing);
+    if (ship.side === 'player') {
+      drawSprite1x(ctx, 'vfx_thruster_plume', ox - 14, oy + 14, { frame: tf, flipX: plumeFlip });
+      drawSprite1x(ctx, 'vfx_thruster_plume', ox - 4, hullCy, { frame: (tf + 2) % 4, flipX: plumeFlip });
+      drawSprite1x(ctx, 'vfx_thruster_plume', ox - 14, oy + deckH - 14, { frame: (tf + 1) % 4, flipX: plumeFlip });
+    } else {
+      const aftOffset = bp.id === 'hull_enemy_scout' || bp.spriteSlotId === 'hull_enemy_scout' ? 60 : bp.spriteSlotId === 'hull_enemy_cruiser' ? 84 : 70;
+      drawSprite1x(ctx, 'vfx_thruster_plume', hullCx + aftOffset, hullCy, { frame: tf, flipX: plumeFlip });
+    }
+  }
+
+  // Layer 2B: Hull exterior armor (with `source-atop` interior cutout matte so zero baked rooms peek around notches)
+  if (hasSprite(bp.spriteSlotId)) {
+    if (ship.cloakedSec > 0) {
+      drawSprite1x(ctx, bp.spriteSlotId, hullCx, hullCy, { frame: 1, flipX: hullFlipX });
+    } else {
+      const matted = getMattedHullCanvas(bp.spriteSlotId);
+      const sprite = getSprite(bp.spriteSlotId);
+      if (matted && sprite) {
+        ctx.save();
+        ctx.imageSmoothingEnabled = false;
+        if (hullFlipX) {
+          ctx.translate(hullCx, hullCy);
+          ctx.scale(-1, 1);
+          ctx.drawImage(matted, -sprite.anchorX, -sprite.anchorY);
+        } else {
+          ctx.drawImage(matted, hullCx - sprite.anchorX, hullCy - sprite.anchorY);
+        }
+        ctx.restore();
+      } else {
+        drawSprite1x(ctx, bp.spriteSlotId, hullCx, hullCy, { frame: 0, flipX: hullFlipX });
+      }
+    }
+  }
+
+  // Clean recessed bulkhead collar right behind every active room deck tile so notches frame tightly
+  const collarOuter = PALETTE.ink;
+  const collarTrim = ship.side === 'player' ? '#252d38' : '#2e181b';
+  for (const room of bp.rooms) {
+    const r = getRoomRectPx(ox, oy, room);
+    ctx.fillStyle = collarOuter;
+    ctx.fillRect(r.x - 3, r.y - 3, r.w + 6, r.h + 6);
+  }
+  for (const room of bp.rooms) {
+    const r = getRoomRectPx(ox, oy, room);
+    ctx.fillStyle = collarTrim;
+    ctx.fillRect(r.x - 2, r.y - 2, r.w + 4, r.h + 4);
+  }
+
+  // Layer 3: Native 24x24 Deck Floors, inlays, room system silhouettes & O2 hazard hatching
+  const hasFloor = hasSprite('tile_deck_floor');
+  const hasConsole = hasSprite('console_stations');
+  const hasHazardStripe = hasSprite('tile_o2_hazard_stripe');
+  const medSys = ship.systems.find((s) => s.id === 'medbay');
+  const medPowered = medSys ? getEffectiveSystemPower(medSys) > 0 : false;
+  const airlockRoomIds = new Set<number>();
+  for (const d of bp.doors) {
+    if (!d.isAirlock) continue;
+    if (d.roomA >= 0) airlockRoomIds.add(d.roomA);
+    if (d.roomB >= 0) airlockRoomIds.add(d.roomB);
+  }
+
+  const roomStateMap = new Map(ship.rooms.map((r) => [r.id, r]));
+  const sysByRoom = new Map(ship.systems.map((s) => [s.roomId, s]));
+
+  for (const room of bp.rooms) {
+    const rmState = roomStateMap.get(room.id);
+    const sys = sysByRoom.get(room.id);
+    const rxPx = ox + room.gridX * tile;
+    const ryPx = oy + room.gridY * tile;
+    const isAirlockBay = airlockRoomIds.has(room.id);
+    const isEngineBay = room.systemId === 'engines';
+
+    for (let gy = 0; gy < room.rows; gy += 1) {
+      for (let gx = 0; gx < room.cols; gx += 1) {
+        const tx = rxPx + gx * tile;
+        const ty = ryPx + gy * tile;
+        if (hasFloor) {
+          const floorFrame =
+            ship.side === 'enemy'
+              ? (gx + gy) % 2 === 0
+                ? 4
+                : 5
+              : isAirlockBay
+                ? 3
+                : isEngineBay
+                  ? 2
+                  : (gx + gy) % 2;
+          drawSprite1x(ctx, 'tile_deck_floor', tx, ty, { frame: floorFrame, useAnchor: false });
+        }
+      }
+    }
+
+    // 2x2 Medbay nanite emitter inlay
+    if (sys?.id === 'medbay' && room.cols === 2 && room.rows === 2 && hasSprite('room_emitter_medbay_2x2')) {
+      drawSprite1x(ctx, 'room_emitter_medbay_2x2', rxPx, ryPx, {
+        frame: medPowered ? animFrame(state.tick, 4, 4) : 0,
+        useAnchor: false,
+      });
+      if (medPowered) {
+        ctx.fillStyle = 'rgba(99, 226, 107, 0.14)';
+        ctx.fillRect(rxPx + 2, ryPx + 2, room.cols * tile - 4, room.rows * tile - 4);
+      }
+    }
+
+    // Layer 4A: Consoles with subtle `1px` recessed dark mounting border
+    const sysForConsole = sys?.id ?? null;
+    const consoleIdx = room.consoleTileIndex ?? (sysForConsole && sysForConsole !== 'medbay' ? 0 : null);
+    if (sysForConsole && consoleIdx !== null && hasConsole) {
+      const cGx = consoleIdx % room.cols;
+      const cGy = Math.floor(consoleIdx / room.cols);
+      const cx = rxPx + cGx * tile;
+      const cy = ryPx + cGy * tile;
+      drawSprite1x(ctx, 'console_stations', cx, cy, {
+        frame: SYSTEM_INDEX_MAP[sysForConsole],
+        useAnchor: false,
+      });
+      // Subtle 1px recessed dark mounting collar so console tile seats cleanly inside multi-tile room
+      ctx.fillStyle = 'rgba(12, 16, 22, 0.88)';
+      ctx.fillRect(cx, cy, tile, 1);
+      ctx.fillRect(cx, cy, 1, tile);
+      ctx.fillStyle = 'rgba(24, 31, 42, 0.78)';
+      ctx.fillRect(cx, cy + tile - 1, tile, 1);
+      ctx.fillRect(cx + tile - 1, cy, 1, tile);
+    }
+
+    // System silhouette glyph for instant room identification
+    if (sys && !(sys.id === 'medbay' && room.cols === 2 && room.rows === 2)) {
+      drawRoomSystemGlyph(
+        ctx,
+        room,
+        rxPx,
+        ryPx,
+        sys.id,
+        sys.damage,
+        sys.level,
+        sys.ionLockSec,
+        getEffectiveSystemPower(sys) > 0,
+      );
+    }
+
+    // Low-O2 tint + diagonal hazard hatching
+    const o2 = rmState?.oxygenPct ?? 100;
+    if (o2 < 65) {
+      const pinkAlpha = o2 < 5 ? 0.34 : o2 < 25 ? 0.24 : ((65 - o2) / 40) * 0.16;
+      ctx.fillStyle = `rgba(201, 73, 87, ${pinkAlpha.toFixed(2)})`;
+      ctx.fillRect(rxPx + 1, ryPx + 1, room.cols * tile - 2, room.rows * tile - 2);
+    }
+    if (o2 < 25 && hasHazardStripe) {
+      const hf = o2 < 5 ? animFrame(state.tick, 4, 2) : 0;
+      ctx.save();
+      ctx.globalAlpha = o2 < 5 ? 0.8 : 0.52;
+      for (let gy = 0; gy < room.rows; gy += 1) {
+        for (let gx = 0; gx < room.cols; gx += 1) {
+          drawSprite1x(ctx, 'tile_o2_hazard_stripe', rxPx + gx * tile, ryPx + gy * tile, {
+            frame: hf,
+            useAnchor: false,
+          });
+        }
+      }
+      ctx.restore();
+    }
+
+    // Subtle tile damage tint if system fully destroyed
+    if (sys && sys.damage >= sys.level) {
+      ctx.fillStyle = 'rgba(217, 65, 65, 0.22)';
+      ctx.fillRect(rxPx + 1, ryPx + 1, room.cols * tile - 2, room.rows * tile - 2);
+    }
+
+    // Layer 4B: Bulkhead 4-bit autotile walls
+    for (let gy = 0; gy < room.rows; gy += 1) {
+      for (let gx = 0; gx < room.cols; gx += 1) {
+        drawWallAutotile(ctx, rxPx + gx * tile, ryPx + gy * tile, gx, gy, room.cols, room.rows);
+      }
+    }
+
+    // Compact numeric O2 tag when visibly draining/vented or when toggled in F9 (inset clear of horizontal doors)
+    if (state.playtest.showOxygenNumbers || o2 < 60) {
+      const label = `${Math.round(o2)}%`;
+      const tagW = measurePixelText(label) + 2;
+      const tagX = rxPx + 4;
+      const tagY = ryPx + room.rows * tile - 12;
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.8)';
+      ctx.fillRect(tagX, tagY, tagW, 7);
+      drawPixelText(ctx, label, tagX + 1, tagY + 1, o2 < 5 ? '#ff6b78' : o2 < 25 ? PALETTE.hullWarn : PALETTE.textPrimary, false);
+    }
+
+    // System repair / sabotage progress strip along top interior edge
+    if (sys && Math.abs(sys.repairProgress) > 0.01) {
+      const w = room.cols * tile - 8;
+      const frac = Math.min(1, Math.abs(sys.repairProgress));
+      ctx.fillStyle = PALETTE.ink;
+      ctx.fillRect(rxPx + 4, ryPx + 3, w, 4);
+      ctx.fillStyle = sys.repairProgress > 0 ? PALETTE.batteryAmber : PALETTE.damageRed;
+      ctx.fillRect(rxPx + 5, ryPx + 4, Math.max(1, Math.round((w - 2) * frac)), 2);
+    }
+
+    // Hover outline for player crew destination or enemy weapon lock preview
+    const isHoveredPlayer =
+      ship.side === 'player' &&
+      ui.hoveredPlayerRoomId === room.id &&
+      (state.selectedCrewIds.length > 0 || ui.draggingCrewIds.length > 0) &&
+      state.selectedWeaponSlot === null;
+    const isHoveredEnemy =
+      ship.side === 'enemy' &&
+      ui.hoveredEnemyRoomId === room.id &&
+      state.mode === 'combat' &&
+      !state.playtest.visible;
+
+    if (isHoveredPlayer) {
+      ctx.fillStyle = PALETTE.reactorGreen;
+      ctx.fillRect(rxPx + 1, ryPx + 1, room.cols * tile - 2, 1);
+      ctx.fillRect(rxPx + 1, ryPx + room.rows * tile - 2, room.cols * tile - 2, 1);
+      ctx.fillRect(rxPx + 1, ryPx + 1, 1, room.rows * tile - 2);
+      ctx.fillRect(rxPx + room.cols * tile - 2, ryPx + 1, 1, room.rows * tile - 2);
+    } else if (isHoveredEnemy) {
+      const col = state.selectedWeaponSlot !== null ? PALETTE.readyHot : PALETTE.autoFireGold;
+      ctx.fillStyle = col;
+      ctx.fillRect(rxPx + 1, ryPx + 1, room.cols * tile - 2, 1);
+      ctx.fillRect(rxPx + 1, ryPx + room.rows * tile - 2, room.cols * tile - 2, 1);
+      ctx.fillRect(rxPx + 1, ryPx + 1, 1, room.rows * tile - 2);
+      ctx.fillRect(rxPx + room.cols * tile - 2, ryPx + 1, 1, room.rows * tile - 2);
+    }
+  }
+
+  // Layer 4C: Blast doors & outer airlocks
+  const doorTierRow = Math.max(0, Math.min(3, getEffectiveDoorLevel(ship) - 1));
+  const hasDoorH = hasSprite('door_horizontal');
+  const hasDoorV = hasSprite('door_vertical');
+  const doorStateMap = new Map(ship.doors.map((d) => [d.id, d]));
+
+  for (const doorBp of bp.doors) {
+    const ds = doorStateMap.get(doorBp.id);
+    const isOpen = Boolean(ds && (ds.open || ds.forcedOpenSec > 0));
+    const isDamaged = Boolean(ds && ds.maxHp > 0 && ds.hp < ds.maxHp);
+    const row = doorBp.isAirlock ? Math.max(1, doorTierRow) : doorTierRow;
+    const col = isDamaged && !isOpen ? 3 : isOpen ? 2 : 0;
+    const frame = row * 4 + col;
+    const anchor = getDoorAnchorPx(ox, oy, doorBp);
+    const hovered = ship.side === 'player' && ui.hoveredDoorId === doorBp.id;
+
+    if (hovered) {
+      ctx.fillStyle = PALETTE.autoFireGold;
+      if (doorBp.orientation === 'vertical') {
+        ctx.fillRect(anchor.x - 4, anchor.y - 9, 8, 18);
+      } else {
+        ctx.fillRect(anchor.x - 9, anchor.y - 4, 18, 8);
+      }
+    }
+    if (doorBp.orientation === 'vertical' && hasDoorV) {
+      drawSprite1x(ctx, 'door_vertical', anchor.x, anchor.y, { frame });
+    } else if (doorBp.orientation === 'horizontal' && hasDoorH) {
+      drawSprite1x(ctx, 'door_horizontal', anchor.x, anchor.y, { frame });
+    }
+    // High-visibility amber airlock chevron pixels when sealed so outer vents read clearly
+    if (doorBp.isAirlock && ship.side === 'player' && !isOpen) {
+      ctx.fillStyle = PALETTE.deckAirlock;
+      if (doorBp.orientation === 'vertical') {
+        ctx.fillRect(anchor.x - 3, anchor.y - 1, 1, 2);
+      } else {
+        ctx.fillRect(anchor.x - 1, anchor.y - 3, 2, 1);
+      }
+    }
+  }
+
+  // Layer 5A: Crew (`20x24` calibrated species sheets, sorted by Y for clean foot overlap)
+  const sortedCrew = [...ship.crew].sort((a, b) => a.pos.y - b.pos.y);
+  const selectedSet = new Set(state.selectedCrewIds);
+  for (const member of sortedCrew) {
+    if (member.hp <= 0) continue;
+    const key = `crew_${member.species}_sheet`;
+    const cx = Math.round(interpolateCoord(member.pos.prevX, member.pos.x, alpha));
+    const cy = Math.round(interpolateCoord(member.pos.prevY, member.pos.y, alpha));
+    const isSelected = ship.side === 'player' && member.owner === 'player' && selectedSet.has(member.id);
+    const isBoarder = member.owner !== ship.side;
+
+    if (isSelected) {
+      ctx.fillStyle = PALETTE.reactorGreen;
+      ctx.fillRect(cx - 8, cy - 1, 16, 2);
+      ctx.fillRect(cx - 9, cy - 20, 3, 1);
+      ctx.fillRect(cx - 9, cy - 20, 1, 3);
+      ctx.fillRect(cx + 6, cy - 20, 3, 1);
+      ctx.fillRect(cx + 8, cy - 20, 1, 3);
+    } else if (isBoarder) {
+      ctx.fillStyle = PALETTE.damageRed;
+      ctx.fillRect(cx - 8, cy - 1, 16, 2);
+    }
+
+    if (hasSprite(key)) {
+      const animKey = crewAnimNameForState(member.action, member.facing);
+      const range = CREW_ANIM_MAP[animKey] ?? CREW_SHEET_LAYOUT.animations[0]!;
+      const frame =
+        member.action === 'idle'
+          ? animFrame(state.tick, 2, 2, 0)
+          : animFrame(state.tick, range.fps, range.count, range.startFrame);
+      const desiredCrewFacing: 'right' | 'left' = member.facing === 'w' ? 'left' : 'right';
+      const flipX = member.action === 'walking' ? false : shouldFlipXForFacing(key, desiredCrewFacing);
+      drawSprite1x(ctx, key, cx, cy, { frame, flipX });
+    }
+
+    // Crisp pixel health bar over injured, selected, fighting, or hostile crew
+    if (member.hp < member.maxHp || isSelected || member.owner === 'enemy') {
+      const ratio = Math.max(0, Math.min(1, member.hp / member.maxHp));
+      const bw = 14;
+      const bx = cx - 7;
+      const by = cy - 23;
+      ctx.fillStyle = PALETTE.ink;
+      ctx.fillRect(bx, by, bw, 3);
+      ctx.fillStyle =
+        member.owner === 'enemy'
+          ? PALETTE.readyHot
+          : ratio > 0.5
+            ? PALETTE.reactorGreen
+            : ratio > 0.25
+              ? PALETTE.hullWarn
+              : PALETTE.damageRed;
+      ctx.fillRect(bx + 1, by + 1, Math.max(1, Math.round((bw - 2) * ratio)), 1);
+    }
+  }
+
+  // Layer 5B: Active tile fires & hull breaches
+  const hasFire = hasSprite('vfx_fire_tile');
+  const hasBreach = hasSprite('vfx_breach_tile');
+  for (const room of bp.rooms) {
+    const rmState = roomStateMap.get(room.id);
+    if (!rmState) continue;
+    const rxPx = ox + room.gridX * tile;
+    const ryPx = oy + room.gridY * tile;
+    for (const t of rmState.tiles) {
+      const gx = t.tileIndex % room.cols;
+      const gy = Math.floor(t.tileIndex / room.cols);
+      const tx = rxPx + gx * tile;
+      const ty = ryPx + gy * tile;
+      if (t.breach > 0 && hasBreach) {
+        drawSprite1x(ctx, 'vfx_breach_tile', tx, ty, {
+          frame: animFrame(state.tick + room.id * 3, 4, 4),
+          useAnchor: false,
+        });
+        if (t.breach < 99.5) {
+          const sealedFrac = Math.max(0, Math.min(1, (100 - t.breach) / 100));
+          ctx.fillStyle = PALETTE.ink;
+          ctx.fillRect(tx + 4, ty + 3, tile - 8, 3);
+          ctx.fillStyle = PALETTE.batteryAmber;
+          ctx.fillRect(tx + 5, ty + 4, Math.max(1, Math.round((tile - 10) * sealedFrac)), 1);
+        }
+      }
+      if (t.fire > 0 && hasFire) {
+        drawSprite1x(ctx, 'vfx_fire_tile', tx, ty, {
+          frame: animFrame(state.tick + room.id * 5 + t.tileIndex * 2, 10, 6),
+          useAnchor: false,
+        });
+      }
+    }
+  }
+
+  // Layer 6: Hull Weapons / Turrets (respecting manifest `facing` + crisp charge-ready LED pip)
+  for (const slot of ship.weapons) {
+    const wbp = getWeaponBlueprint(slot.blueprintId);
+    const sprite = getSprite(wbp.spriteSlotId);
+    if (!sprite || !hasSprite(wbp.spriteSlotId)) continue;
+    const mnt = getHardpointMountPx(bp, ox, oy, slot.slotIndex);
+    const flipX = shouldFlipXForFacing(wbp.spriteSlotId, desiredFacing);
+    const recoilShift = slot.recoilFrame > 0 ? -bp.facing * Math.ceil(slot.recoilFrame / 4) : 0;
+    const drawX = Math.round(mnt.x + recoilShift);
+    const drawY = Math.round(mnt.y);
+    const frame = weaponFrameForSlot(slot, sprite.frames);
+
+    // Armored pylon strut connecting turret mount base toward hull centerline so wing mounts seat solidly
+    const strutDir = drawY < hullCy ? 1 : -1;
+    const strutLen = 9;
+    const strutX = Math.round(mnt.x) - 3;
+    const strutY = strutDir > 0 ? drawY : drawY - strutLen;
+    ctx.fillStyle = PALETTE.ink;
+    ctx.fillRect(strutX, strutY, 6, strutLen);
+    ctx.fillStyle = ship.side === 'player' ? '#3b4754' : '#472529';
+    ctx.fillRect(strutX + 1, strutY + 1, 4, strutLen - 2);
+    ctx.fillStyle = ship.side === 'player' ? '#56647a' : '#66363c';
+    ctx.fillRect(strutX + 1, strutY + 1, 1, strutLen - 2);
+
+    drawSprite1x(ctx, wbp.spriteSlotId, drawX, drawY, {
+      frame,
+      flipX,
+      flipY: mnt.mirrorY,
+    });
+
+    // High-contrast ready-light LED pip anchored via manifest `readyLightAnchor`
+    const anchor = sprite.readyLightAnchor ?? { x: Math.floor(sprite.frameWidth / 2), y: 4 };
+    const offX = anchor.x - sprite.anchorX;
+    const offY = anchor.y - sprite.anchorY;
+    const lx = drawX + (flipX ? -offX : offX);
+    const ly = drawY + (mnt.mirrorY ? -offY : offY);
+    const pipColor =
+      slot.readyLight === 'firing'
+        ? '#ffffff'
+        : slot.readyLight === 'ready'
+          ? ship.side === 'player'
+            ? PALETTE.readyFriendly
+            : PALETTE.readyHot
+          : slot.readyLight === 'almost_ready'
+            ? PALETTE.readyWarn
+            : slot.readyLight === 'ionized'
+              ? PALETTE.ionAzure
+              : slot.readyLight === 'charging'
+                ? '#4c7ea8'
+                : PALETTE.readyOff;
+
+    ctx.fillStyle = PALETTE.ink;
+    ctx.fillRect(lx - 2, ly - 2, 5, 4);
+    ctx.fillStyle = pipColor;
+    ctx.fillRect(lx - 1, ly - 1, 3, 2);
+  }
+
+  // Targeted enemy room locked weapon reticles (rendered inside enemy pane so players see volley locks)
+  if (ship.side === 'enemy') {
+    for (const pw of state.player.weapons) {
+      if (!pw.powered || pw.targetRoomId === null) continue;
+      const room = bp.rooms.find((r) => r.id === pw.targetRoomId);
+      if (!room) continue;
+      const wbp = getWeaponBlueprint(pw.blueprintId);
+      const lockColor = pw.autoFire || state.globalAutoFire ? PALETTE.autoFireGold : PALETTE.readyHot;
+
+      if (wbp.family === 'beam' && pw.targetPoint && pw.beamEndPoint) {
+        drawDashedPixelLine(ctx, pw.targetPoint.x, pw.targetPoint.y, pw.beamEndPoint.x, pw.beamEndPoint.y, lockColor, 3, 2);
+        ctx.fillStyle = lockColor;
+        ctx.fillRect(Math.round(pw.targetPoint.x) - 2, Math.round(pw.targetPoint.y) - 2, 5, 5);
+        ctx.fillRect(Math.round(pw.beamEndPoint.x) - 1, Math.round(pw.beamEndPoint.y) - 1, 3, 3);
+      } else {
+        const center = getRoomCenterPx(ox, oy, room);
+        const shift = (pw.slotIndex - 0.5) * 6;
+        const rx = Math.round(center.x + shift);
+        const ry = Math.round(center.y);
+        ctx.fillStyle = PALETTE.ink;
+        ctx.fillRect(rx - 6, ry - 6, 13, 13);
+        ctx.fillStyle = lockColor;
+        ctx.fillRect(rx - 5, ry - 5, 11, 1);
+        ctx.fillRect(rx - 5, ry + 5, 11, 1);
+        ctx.fillRect(rx - 5, ry - 5, 1, 11);
+        ctx.fillRect(rx + 5, ry - 5, 1, 11);
+        ctx.fillStyle = 'rgba(0,0,0,0.8)';
+        ctx.fillRect(rx - 4, ry - 4, 9, 9);
+        drawPixelText(ctx, `${pw.slotIndex + 1}`, rx - 1, ry - 2, lockColor, false);
+      }
+    }
+  }
+
+  // Layer 7: Pixel-stepped concentric shield bubbles
+  drawShieldLayers(ctx, ship, state.tick);
+
+  // Optional `hitPlaneX` tactical boundary guide (toggled via F9 or H)
+  if (state.playtest.showHitPlanes) {
+    const mode = HUD_LAYOUT.combatModes.standard;
+    const pane = ship.side === 'player' ? mode.playerPane : mode.enemyPane;
+    const planeX = ship.boundary.hullHitPlaneX;
+    const col = ship.side === 'player' ? PALETTE.shieldCyan : PALETTE.readyHot;
+    for (let y = pane.y + 8; y < pane.y + pane.h - 8; y += 5) {
+      ctx.fillStyle = col;
+      ctx.fillRect(planeX, y, 1, 2);
+    }
+    drawPixelText(ctx, 'HITX', ship.side === 'player' ? planeX - 18 : planeX + 3, pane.y + 6, col);
+  }
+}
+
+function drawProjectilesBeamsAndEffects(
+  ctx: CanvasRenderingContext2D,
+  state: SimState,
+  alpha: number,
+): void {
+  // Active beam sweeps
+  for (const beam of state.beams) {
+    const attacker = beam.sourceSide === 'player' ? state.player : state.enemy;
+    const muzzle: Point2 = attacker
+      ? getHardpointMuzzlePx(getHullBlueprint(attacker.blueprintId), attacker.originX, attacker.originY, 0)
+      : { x: beam.sourceSide === 'player' ? 320 : 440, y: 150 };
+    const tipX = beam.startPoint.x + (beam.endPoint.x - beam.startPoint.x) * beam.progress;
+    const tipY = beam.startPoint.y + (beam.endPoint.y - beam.startPoint.y) * beam.progress;
+
+    // Drawn path scar along swept segment
+    drawPixelLine(ctx, beam.startPoint.x, beam.startPoint.y, tipX, tipY, '#7a1f16', 3);
+    drawPixelLine(ctx, beam.startPoint.x, beam.startPoint.y, tipX, tipY, '#ff6838', 1);
+    // Emitter beam ribbon from hull muzzle to active cutting tip
+    drawPixelLine(ctx, muzzle.x, muzzle.y, tipX, tipY, '#d93626', 5);
+    drawPixelLine(ctx, muzzle.x, muzzle.y, tipX, tipY, '#ff9d3b', 3);
+    drawPixelLine(ctx, muzzle.x, muzzle.y, tipX, tipY, '#fff6c7', 1);
+    // Cutting flash square
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(Math.round(tipX) - 2, Math.round(tipY) - 2, 5, 5);
+  }
+
+  // Teleporting bomb fuses
+  for (const bomb of state.bombs) {
+    if (hasSprite('proj_bomb_core')) {
+      const ratio = 1 - bomb.fuseSec / Math.max(0.01, bomb.maxFuseSec);
+      const frame = Math.min(5, Math.floor(ratio * 6));
+      drawSprite1x(ctx, 'proj_bomb_core', bomb.x, bomb.y, { frame });
+    }
+  }
+
+  // In-flight projectiles snapped strictly to integer framebuffer coordinates
+  for (const proj of state.projectiles) {
+    const px = Math.round(interpolateCoord(proj.pos.prevX, proj.pos.x, alpha));
+    const py = Math.round(interpolateCoord(proj.pos.prevY, proj.pos.y, alpha));
+    if (!hasSprite(proj.spriteSlotId)) continue;
+    const desired: 'right' | 'left' = proj.vx >= 0 ? 'right' : 'left';
+    const flipX = shouldFlipXForFacing(proj.spriteSlotId, desired);
+    const frame =
+      proj.spriteSlotId === 'proj_laser_bolt'
+        ? proj.sourceSide === 'player'
+          ? 1
+          : 0
+        : animFrame(state.tick + proj.id * 2, 12, getSprite(proj.spriteSlotId)?.frames ?? 1);
+
+    if (proj.dodged) {
+      ctx.save();
+      ctx.globalAlpha = 0.42;
+      drawSprite1x(ctx, proj.spriteSlotId, px, py, { frame, flipX });
+      ctx.restore();
+    } else {
+      drawSprite1x(ctx, proj.spriteSlotId, px, py, { frame, flipX });
+    }
+  }
+
+  // Timed explosions, shield hex ripples, ion sparks & pixel floating callouts
+  for (const fx of state.effects) {
+    drawEffect(ctx, fx);
+  }
+}
+
+function drawEffect(ctx: CanvasRenderingContext2D, fx: VisualEffectState): void {
+  const ratio = Math.max(0, Math.min(0.999, fx.ageSec / Math.max(0.01, fx.durationSec)));
+  const x = Math.round(fx.x);
+  const y = Math.round(fx.y);
+  if (fx.kind === 'shield_ripple' && hasSprite('vfx_shield_ripple')) {
+    drawSprite1x(ctx, 'vfx_shield_ripple', x, y, { frame: Math.floor(ratio * 4), flipX: fx.flipX });
+    return;
+  }
+  if (fx.kind === 'explosion' && hasSprite('vfx_explosion_small')) {
+    drawSprite1x(ctx, 'vfx_explosion_small', x, y, { frame: Math.floor(ratio * 5) });
+    return;
+  }
+  if (fx.kind === 'ion_spark' && hasSprite('vfx_ion_spark')) {
+    drawSprite1x(ctx, 'vfx_ion_spark', x, y, { frame: Math.floor(ratio * 4) });
+    return;
+  }
+  if (fx.kind === 'miss' && hasSprite('vfx_miss_callout')) {
+    drawSprite1x(ctx, 'vfx_miss_callout', x, y, { frame: 0 });
+    return;
+  }
+  if (fx.text.length > 0) {
+    const tw = measurePixelText(fx.text);
+    drawPixelText(ctx, fx.text, x - Math.floor(tw / 2), y, fx.color, true);
+  }
+}
+
+function drawTopBar(ctx: CanvasRenderingContext2D, state: SimState, ui: RenderUiOverlayState): void {
+  ctx.fillStyle = PALETTE.ironDark;
+  ctx.fillRect(0, 0, HUD_LAYOUT.topBar.w, HUD_LAYOUT.topBar.h);
+  ctx.fillStyle = PALETTE.ink;
+  ctx.fillRect(0, HUD_LAYOUT.topBar.h - 2, HUD_LAYOUT.topBar.w, 2);
+
+  const s = HUD_LAYOUT.topSections;
+  const p = state.player;
+  const hullRatio = p.hull / Math.max(1, p.maxHull);
+  const hullColor = hullRatio > 0.55 ? PALETTE.hullGood : hullRatio > 0.28 ? PALETTE.hullWarn : PALETTE.hullCrit;
+
+  drawBevelPanel(ctx, s.hullPanel);
+  drawPixelText(ctx, 'HULL', s.hullPanel.x + 5, s.hullPanel.y + 5, PALETTE.textMuted);
+  if (state.playtest.godMode) {
+    drawPixelText(ctx, 'GOD', s.hullPanel.x + 28, s.hullPanel.y + 5, PALETTE.autoFireGold);
+  }
+  const hullStr = `${String(p.hull).padStart(2, '0')}/${p.maxHull}`;
+  drawPixelText(ctx, hullStr, s.hullPanel.x + s.hullPanel.w - measurePixelText(hullStr) - 5, s.hullPanel.y + 5, hullColor);
+  for (let i = 0; i < p.maxHull; i += 1) {
+    const groupGap = Math.floor(i / 5) * 4;
+    const px = s.hullPanel.x + 7 + i * 5 + groupGap;
+    const py = s.hullPanel.y + 14;
+    ctx.fillStyle = PALETTE.ink;
+    ctx.fillRect(px, py, 4, 10);
+    ctx.fillStyle = i < p.hull ? hullColor : PALETTE.ironDark;
+    ctx.fillRect(px + 1, py + 1, 2, 8);
+  }
+
+  // Shields panel
+  drawBevelPanel(ctx, s.shieldPanel);
+  drawPixelText(ctx, 'SHIELD', s.shieldPanel.x + 5, s.shieldPanel.y + 5, PALETTE.textMuted);
+  for (let b = 0; b < 4; b += 1) {
+    const bx = s.shieldPanel.x + 6 + b * 19;
+    const by = s.shieldPanel.y + 13;
+    ctx.fillStyle = PALETTE.ink;
+    ctx.fillRect(bx, by, 16, 10);
+    const active = b < p.shieldBubbles;
+    const charging = b === p.shieldBubbles && b < p.maxShieldBubbles;
+    const capped = b < p.maxShieldBubbles;
+    ctx.fillStyle = active ? PALETTE.shieldCyan : capped ? '#192a38' : '#12161d';
+    ctx.fillRect(bx + 1, by + 1, 14, 8);
+    if (active) {
+      ctx.fillStyle = '#c5f2ff';
+      ctx.fillRect(bx + 2, by + 2, 5, 2);
+    } else if (charging) {
+      ctx.fillStyle = '#3c96c7';
+      ctx.fillRect(bx + 1, by + 1, Math.round(14 * p.shieldRechargeRatio), 8);
+    }
+  }
+
+  // Resources & live evade readout
+  drawBevelPanel(ctx, s.resourcePanel);
+  const hasMicro = hasSprite('icons_hud_micro');
+  if (hasMicro) {
+    drawSprite1x(ctx, 'icons_hud_micro', s.resourcePanel.x + 10, s.resourcePanel.y + 9, { frame: 16 });
+    drawSprite1x(ctx, 'icons_hud_micro', s.resourcePanel.x + 10, s.resourcePanel.y + 21, { frame: 17 });
+    drawSprite1x(ctx, 'icons_hud_micro', s.resourcePanel.x + 64, s.resourcePanel.y + 9, { frame: 18 });
+    drawSprite1x(ctx, 'icons_hud_micro', s.resourcePanel.x + 64, s.resourcePanel.y + 21, { frame: 21 });
+  }
+  drawPixelText(ctx, String(state.fuel).padStart(2, '0'), s.resourcePanel.x + 20, s.resourcePanel.y + 7, state.fuel <= 2 ? PALETTE.damageRed : PALETTE.textPrimary);
+  drawPixelText(ctx, String(state.ordnance).padStart(2, '0'), s.resourcePanel.x + 20, s.resourcePanel.y + 19, PALETTE.batteryAmber);
+  drawPixelText(ctx, String(state.droneParts).padStart(2, '0'), s.resourcePanel.x + 74, s.resourcePanel.y + 7, PALETTE.shieldCyan);
+  drawPixelText(ctx, `${p.dodgePct}%`, s.resourcePanel.x + 74, s.resourcePanel.y + 19, p.cloakedSec > 0 ? PALETTE.textBlueOption : PALETTE.reactorGreen);
+
+  // Scrap counter
+  drawBevelPanel(ctx, s.scrapPanel);
+  drawPixelText(ctx, 'SCRAP', s.scrapPanel.x + 6, s.scrapPanel.y + 5, PALETTE.textMuted);
+  if (hasMicro) {
+    drawSprite1x(ctx, 'icons_hud_micro', s.scrapPanel.x + 12, s.scrapPanel.y + 19, { frame: 19 });
+    drawPixelText(ctx, String(state.scrap).padStart(4, '0'), s.scrapPanel.x + 21, s.scrapPanel.y + 17, PALETTE.autoFireGold);
+  } else {
+    drawPixelText(ctx, String(state.scrap).padStart(4, '0'), s.scrapPanel.x + 6, s.scrapPanel.y + 17, PALETTE.autoFireGold);
+  }
+
+  // Speed & tactical pause buttons
+  drawBevelPanel(ctx, s.speedPanel);
+  const modeLabel = state.paused ? 'PAUSED' : `${state.activeSpeed}X RUN`;
+  drawPixelText(ctx, modeLabel, s.speedPanel.x + 6, s.speedPanel.y + 5, state.paused ? PALETTE.hullWarn : PALETTE.reactorGreen);
+  for (const chip of getSpeedChipRects()) {
+    const active =
+      (chip.id === 'pause' && state.paused) ||
+      (chip.id !== 'pause' && !state.paused && state.activeSpeed === chip.id);
+    const hovered = pointInRect(ui.pointerX, ui.pointerY, chip.rect);
+    drawRetroButton(ctx, chip.rect, {
+      fill: active ? PALETTE.ironHighlight : PALETTE.ironMid,
+      hovered,
+      shadowPx: 2,
+      outlinePx: 1,
+    });
+    const tw = measurePixelText(chip.label);
+    drawPixelText(
+      ctx,
+      chip.label,
+      chip.rect.x + Math.floor((chip.rect.w - tw) / 2),
+      chip.rect.y + 3,
+      active ? PALETTE.ink : PALETTE.textPrimary,
+      !active,
+    );
+  }
+
+  // Jump button
+  const jumpRect = getJumpButtonRect();
+  const canJump = !state.enemy || state.enemy.hull <= 0 || state.mode === 'store' || state.mode === 'sector_map';
+  const jumpHovered = pointInRect(ui.pointerX, ui.pointerY, jumpRect);
+  drawRetroButton(ctx, { ...jumpRect, h: jumpRect.h - 2 }, {
+    fill: state.mode === 'sector_map' ? '#2c5a4f' : canJump ? '#23473c' : '#2d2930',
+    topEdge: canJump ? '#56b597' : PALETTE.ironLight,
+    bottomEdge: canJump ? '#112620' : PALETTE.ironDark,
+    hovered: jumpHovered && canJump,
+    shadowPx: 2,
+    outlinePx: 2,
+  });
+  drawPixelText(ctx, `SEC ${state.sectorIndex + 1}/8`, jumpRect.x + 6, jumpRect.y + 6, PALETTE.textMuted);
+  drawPixelText(
+    ctx,
+    state.mode === 'sector_map' ? 'CLOSE MAP' : canJump ? 'JUMP RDY' : 'IN COMBAT',
+    jumpRect.x + 6,
+    jumpRect.y + 16,
+    canJump ? PALETTE.reactorGreen : PALETTE.hullWarn,
+  );
+}
+
+function drawCrewRail(ctx: CanvasRenderingContext2D, state: SimState, ui: RenderUiOverlayState): void {
+  const rail = HUD_LAYOUT.crewRail;
+  ctx.fillStyle = PALETTE.ironDark;
+  ctx.fillRect(rail.x, rail.y, rail.w, rail.h);
+  ctx.fillStyle = PALETTE.ink;
+  ctx.fillRect(rail.x + rail.w - 2, rail.y, 2, rail.h);
+
+  const stBtns = getCrewStationButtonRects();
+  drawRetroButton(ctx, stBtns.save, {
+    fill: PALETTE.ironMid,
+    hovered: pointInRect(ui.pointerX, ui.pointerY, stBtns.save),
+    shadowPx: 2,
+    outlinePx: 1,
+  });
+  drawPixelText(ctx, 'SAVE', stBtns.save.x + 7, stBtns.save.y + 5, PALETTE.textPrimary);
+
+  drawRetroButton(ctx, stBtns.recall, {
+    fill: PALETTE.ironMid,
+    hovered: pointInRect(ui.pointerX, ui.pointerY, stBtns.recall),
+    shadowPx: 2,
+    outlinePx: 1,
+  });
+  drawPixelText(ctx, 'CALL', stBtns.recall.x + 7, stBtns.recall.y + 5, PALETTE.shieldCyan);
+
+  const selectedSet = new Set(state.selectedCrewIds);
+  const cards = getCrewCardRects(state.player);
+  const crewById = new Map(state.player.crew.map((c) => [c.id, c]));
+
+  for (const card of cards) {
+    const member = crewById.get(card.crewId);
+    if (!member) continue;
+    const spec = SPECIES_SPECS[member.species];
+    const selected = selectedSet.has(member.id);
+    const hovered = pointInRect(ui.pointerX, ui.pointerY, card.rect);
+    drawBevelPanel(
+      ctx,
+      card.rect,
+      selected ? '#2c4237' : hovered ? '#3c4759' : PALETTE.ironPanel,
+      selected ? PALETTE.reactorGreen : PALETTE.ironLight,
+      PALETTE.ironDark,
+    );
+    const portraitKey = `portrait_${member.species}`;
+    const lowHp = member.hp < member.maxHp * 0.35;
+    if (hasSprite(portraitKey)) {
+      drawSprite1x(ctx, portraitKey, card.rect.x + 4, card.rect.y + 6, {
+        frame: lowHp ? 1 : 0,
+        useAnchor: false,
+      });
+    }
+    drawPixelText(ctx, member.callsign.slice(0, 6), card.rect.x + 23, card.rect.y + 5, PALETTE.textPrimary);
+    const actTag =
+      member.action === 'fighting'
+        ? 'FIGHT'
+        : member.action === 'repairing'
+          ? 'REPAIR'
+          : member.action === 'extinguishing'
+            ? 'FIRE!'
+            : member.action === 'walking'
+              ? 'MOVE'
+              : member.action === 'manning'
+                ? 'MANNED'
+                : spec.displayName.slice(0, 6);
+    drawPixelText(
+      ctx,
+      actTag,
+      card.rect.x + 23,
+      card.rect.y + 12,
+      member.action === 'fighting' || member.action === 'extinguishing' ? PALETTE.hullWarn : spec.accentColor,
+      false,
+    );
+    const hpRatio = Math.max(0, Math.min(1, member.hp / member.maxHp));
+    ctx.fillStyle = PALETTE.ink;
+    ctx.fillRect(card.rect.x + 23, card.rect.y + 19, 36, 5);
+    ctx.fillStyle = hpRatio > 0.5 ? PALETTE.reactorGreen : hpRatio > 0.25 ? PALETTE.hullWarn : PALETTE.damageRed;
+    ctx.fillRect(card.rect.x + 24, card.rect.y + 20, Math.max(1, Math.round(34 * hpRatio)), 3);
+  }
+
+  // Average ship O2 readout at foot of crew rail
+  const avgO2 =
+    state.player.rooms.length > 0
+      ? Math.round(state.player.rooms.reduce((s, r) => s + r.oxygenPct, 0) / state.player.rooms.length)
+      : 100;
+  drawPixelText(ctx, `O2 ${avgO2}%`, rail.x + 6, rail.y + rail.h - 19, avgO2 < 35 ? PALETTE.damageRed : PALETTE.shieldCyan);
+  drawPixelText(ctx, '[F9] DEV', rail.x + 6, rail.y + rail.h - 10, PALETTE.textMuted);
+}
+
+function drawBottomBar(ctx: CanvasRenderingContext2D, state: SimState, ui: RenderUiOverlayState): void {
+  const bar = HUD_LAYOUT.bottomBar;
+  ctx.fillStyle = PALETTE.ironDark;
+  ctx.fillRect(bar.x, bar.y, bar.w, bar.h);
+  ctx.fillStyle = PALETTE.ink;
+  ctx.fillRect(bar.x, bar.y, bar.w, 2);
+
+  const b = HUD_LAYOUT.bottomSections;
+  const p = state.player;
+  const hasMicro = hasSprite('icons_hud_micro');
+
+  // Reactor stack panel
+  drawBevelPanel(ctx, b.reactorPanel);
+  drawPixelText(ctx, `${String(p.reactorFree).padStart(2, '0')}`, b.reactorPanel.x + 13, b.reactorPanel.y + 4, p.reactorFree > 0 ? PALETTE.reactorGreen : PALETTE.textMuted);
+  const cols = p.reactorTotal > 10 ? 2 : 1;
+  const rows = Math.ceil(p.reactorTotal / cols);
+  const stepY = rows > 8 ? 3 : 4;
+  const pipH = rows > 8 ? 2 : 3;
+  const pipW = cols === 2 ? 10 : 20;
+  for (let i = 0; i < p.reactorTotal; i += 1) {
+    const col = Math.floor(i / rows);
+    const row = i % rows;
+    const rx = b.reactorPanel.x + 6 + col * 11;
+    const ry = b.reactorPanel.y + b.reactorPanel.h - 7 - row * stepY;
+    ctx.fillStyle = PALETTE.ink;
+    ctx.fillRect(rx, ry, pipW + 2, pipH + 1);
+    ctx.fillStyle = i < p.reactorFree ? PALETTE.reactorGreen : PALETTE.reactorEmpty;
+    ctx.fillRect(rx + 1, ry + 1, pipW, Math.max(1, pipH - 1));
+  }
+
+  // Interactive active systems bar (LMB +1 / RMB -1 instant zero-charge power)
+  drawBevelPanel(ctx, b.systemsPanel);
+  const sysCols = getActiveSystemColumnRects(p);
+  for (const col of sysCols) {
+    const sys = p.systems.find((s) => s.id === col.systemId);
+    if (!sys) continue;
+    const hovered = pointInRect(ui.pointerX, ui.pointerY, col.rect);
+    if (hovered) {
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
+      ctx.fillRect(col.rect.x, col.rect.y, col.rect.w, col.rect.h);
+    }
+    const barW = 16;
+    const bx = col.rect.x + Math.floor((col.rect.w - barW) / 2);
+    const cap = getOperationalCap(sys);
+    const eff = getEffectiveSystemPower(sys);
+    const step = sys.level > 5 ? 4 : 5;
+    const bh = sys.level > 5 ? 3 : 4;
+    const baseY = b.systemsPanel.y + 32;
+
+    for (let i = 0; i < sys.level; i += 1) {
+      const py = baseY - i * step;
+      ctx.fillStyle = PALETTE.ink;
+      ctx.fillRect(bx, py, barW, bh);
+      let fill: string = PALETTE.ironDark;
+      if (i >= cap) {
+        fill = PALETTE.damageRed;
+      } else if (i < eff) {
+        fill = sys.activeTimerSec > 0 ? PALETTE.textBlueOption : sys.cooldownTimerSec > 0 ? PALETTE.ionAzure : PALETTE.reactorGreen;
+      } else if (sys.ionLockSec > 0 && i >= cap - sys.ionLockedBars) {
+        fill = '#24466e';
+      }
+      ctx.fillStyle = fill;
+      ctx.fillRect(bx + 1, py + 1, barW - 2, Math.max(1, bh - 2));
+    }
+    if (hasMicro) {
+      drawSprite1x(ctx, 'icons_hud_micro', bx + 8, b.systemsPanel.y + 41, {
+        frame: SYSTEM_INDEX_MAP[sys.id],
+      });
+    }
+    const code = SYSTEM_PARITY_TABLE[sys.id].shortCode;
+    const cw = measurePixelText(code);
+    drawPixelText(ctx, code, bx + Math.floor((barW - cw) / 2), b.systemsPanel.y + 48, sys.mannedByCrewId ? PALETTE.reactorGreen : PALETTE.textMuted, false);
+
+    // Floating tactile CLOAK trigger chip above the Cloaking column
+    if (col.actionRect && sys.id === 'cloaking') {
+      const ready = eff > 0 && sys.activeTimerSec <= 0 && sys.cooldownTimerSec <= 0;
+      const chipHover = pointInRect(ui.pointerX, ui.pointerY, col.actionRect);
+      drawRetroButton(ctx, col.actionRect, {
+        fill: sys.activeTimerSec > 0 ? '#1d5e7a' : ready ? '#234c5e' : PALETTE.ironDark,
+        topEdge: ready ? PALETTE.textBlueOption : PALETTE.ironLight,
+        hovered: chipHover && ready,
+        shadowPx: 2,
+        outlinePx: 1,
+      });
+      const lbl =
+        sys.activeTimerSec > 0
+          ? `${Math.ceil(sys.activeTimerSec)}S`
+          : sys.cooldownTimerSec > 0
+            ? `CD${Math.ceil(sys.cooldownTimerSec)}`
+            : 'CLK[C]';
+      const lw = measurePixelText(lbl);
+      drawPixelText(ctx, lbl, col.actionRect.x + Math.floor((col.actionRect.w - lw) / 2), col.actionRect.y + 4, ready ? PALETTE.textBlueOption : PALETTE.textMuted, false);
+    }
+  }
+
+  // Weapon tray (`1-4` target arm, LMB select/power, RMB depower, Ctrl+Click autofire, Shift+Click Volley-Sync)
+  drawBevelPanel(ctx, b.weaponTray);
+  const wTray = getWeaponTrayRects();
+  for (let i = 0; i < wTray.slots.length; i += 1) {
+    const rect = wTray.slots[i]!;
+    const slot = p.weapons[i];
+    const hovered = pointInRect(ui.pointerX, ui.pointerY, rect);
+    const armed = state.selectedWeaponSlot === i;
+
+    if (!slot) {
+      ctx.fillStyle = PALETTE.ink;
+      ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+      ctx.fillStyle = '#141921';
+      ctx.fillRect(rect.x + 1, rect.y + 1, rect.w - 2, rect.h - 2);
+      drawPixelText(ctx, `${i + 1}`, rect.x + 3, rect.y + 3, '#3b4656', false);
+      continue;
+    }
+
+    const wbp = getWeaponBlueprint(slot.blueprintId);
+    const ratio = slot.effectiveCooldownSec > 0 ? Math.min(1, slot.chargeSec / slot.effectiveCooldownSec) : 1;
+    const isReady = slot.powered && ratio >= 0.999;
+
+    drawRetroButton(ctx, rect, {
+      fill: armed ? '#4f282c' : isReady ? '#233b32' : slot.powered ? '#253140' : '#181d26',
+      topEdge: armed ? PALETTE.readyHot : isReady ? PALETTE.reactorGreen : slot.targetRoomId !== null ? PALETTE.autoFireGold : PALETTE.ironLight,
+      hovered,
+      shadowPx: 2,
+      outlinePx: 1,
+    });
+
+    drawPixelText(ctx, `${i + 1}`, rect.x + 3, rect.y + 3, armed ? PALETTE.readyHot : PALETTE.textMuted, false);
+    // Power cost pips in top bar
+    for (let pp = 0; pp < wbp.power; pp += 1) {
+      ctx.fillStyle = slot.powered ? PALETTE.reactorGreen : PALETTE.ironMid;
+      ctx.fillRect(rect.x + 9 + pp * 4, rect.y + 4, 3, 3);
+    }
+    if (slot.autoFire) {
+      drawPixelText(ctx, 'A', rect.x + 27, rect.y + 3, PALETTE.autoFireGold, false);
+    }
+    if (slot.volleySyncGroup !== null) {
+      drawPixelText(ctx, 'V', rect.x + 33, rect.y + 3, PALETTE.volleyLinkViolet, false);
+    }
+
+    if (hasSprite(wbp.spriteSlotId)) {
+      const sp = getSprite(wbp.spriteSlotId)!;
+      const dx = rect.x + Math.floor((rect.w - sp.frameWidth) / 2);
+      drawSprite1x(ctx, wbp.spriteSlotId, dx, rect.y + 11, {
+        frame: weaponFrameForSlot(slot, sp.frames),
+        useAnchor: false,
+      });
+    }
+
+    const shortLabel = wbp.displayName.split(' ')[0]!.slice(0, 8);
+    drawPixelText(ctx, shortLabel, rect.x + 3, rect.y + 29, slot.powered ? PALETTE.textPrimary : PALETTE.textMuted, false);
+
+    // Charge meter
+    ctx.fillStyle = PALETTE.ink;
+    ctx.fillRect(rect.x + 3, rect.y + 37, rect.w - 6, 5);
+    ctx.fillStyle = isReady
+      ? PALETTE.reactorGreen
+      : slot.volleySyncGroup !== null
+        ? PALETTE.volleyLinkViolet
+        : PALETTE.batteryAmber;
+    ctx.fillRect(rect.x + 4, rect.y + 38, Math.round((rect.w - 8) * ratio), 3);
+  }
+
+  // Global AUTO & Volley-SYNC buttons
+  drawRetroButton(ctx, wTray.autoButton, {
+    fill: state.globalAutoFire ? '#634f1b' : '#2a2b34',
+    topEdge: state.globalAutoFire ? PALETTE.autoFireGold : PALETTE.ironLight,
+    hovered: pointInRect(ui.pointerX, ui.pointerY, wTray.autoButton),
+    shadowPx: 2,
+    outlinePx: 1,
+  });
+  drawPixelText(ctx, 'AUTO', wTray.autoButton.x + 3, wTray.autoButton.y + 8, state.globalAutoFire ? PALETTE.autoFireGold : PALETTE.textMuted, false);
+
+  const anySynced = p.weapons.some((w) => w.volleySyncGroup !== null);
+  drawRetroButton(ctx, wTray.syncButton, {
+    fill: anySynced ? '#462c69' : '#2a2b34',
+    topEdge: anySynced ? PALETTE.volleyLinkViolet : PALETTE.ironLight,
+    hovered: pointInRect(ui.pointerX, ui.pointerY, wTray.syncButton),
+    shadowPx: 2,
+    outlinePx: 1,
+  });
+  drawPixelText(ctx, 'SYNC', wTray.syncButton.x + 3, wTray.syncButton.y + 8, anySynced ? PALETTE.volleyLinkViolet : PALETTE.textMuted, false);
+
+  // Compact tactical telemetry & hotkey hint strip inside drone tray slot (no fake active drones!)
+  drawBevelPanel(ctx, b.droneTray);
+  drawPixelText(ctx, 'TACTICAL CTRL', b.droneTray.x + 6, b.droneTray.y + 6, PALETTE.textMuted);
+  drawPixelText(ctx, '[SPC] PAUSE', b.droneTray.x + 6, b.droneTray.y + 15, PALETTE.textPrimary, false);
+  drawPixelText(ctx, '[1-4] ARM WPN', b.droneTray.x + 6, b.droneTray.y + 23, PALETTE.textPrimary, false);
+  drawPixelText(ctx, 'CTRL:AUTO SHF:V', b.droneTray.x + 6, b.droneTray.y + 31, PALETTE.autoFireGold, false);
+  drawPixelText(ctx, '[Z/X] VENT/SEAL', b.droneTray.x + 6, b.droneTray.y + 39, PALETTE.deckAirlock, false);
+  drawPixelText(ctx, 'L:+PWR R:-PWR', b.droneTray.x + 6, b.droneTray.y + 47, PALETTE.reactorGreen, false);
+
+  // Subsystems & airlock vent / seal buttons
+  drawBevelPanel(ctx, b.subsystemsPanel);
+  const airBtns = getAirlockControlRects();
+  drawRetroButton(ctx, airBtns.openAll, {
+    fill: '#4d3618',
+    topEdge: PALETTE.deckAirlock,
+    hovered: pointInRect(ui.pointerX, ui.pointerY, airBtns.openAll),
+    shadowPx: 2,
+    outlinePx: 1,
+  });
+  drawPixelText(ctx, 'VENT', airBtns.openAll.x + 7, airBtns.openAll.y + 4, PALETTE.deckAirlock, false);
+
+  drawRetroButton(ctx, airBtns.closeAll, {
+    fill: '#263847',
+    topEdge: PALETTE.shieldCyan,
+    hovered: pointInRect(ui.pointerX, ui.pointerY, airBtns.closeAll),
+    shadowPx: 2,
+    outlinePx: 1,
+  });
+  drawPixelText(ctx, 'SEAL', airBtns.closeAll.x + 7, airBtns.closeAll.y + 4, PALETTE.shieldCyan, false);
+
+  const subs: readonly SystemId[] = ['piloting', 'sensors', 'doors'];
+  subs.forEach((sysId, i) => {
+    const sys = p.systems.find((s) => s.id === sysId);
+    const sx = b.subsystemsPanel.x + 6 + i * 20;
+    const lvl = sys?.level ?? 0;
+    const cap = sys ? getOperationalCap(sys) : 0;
+    const manned = Boolean(sys?.mannedByCrewId && cap > 0);
+    for (let barIdx = 0; barIdx < lvl; barIdx += 1) {
+      ctx.fillStyle = PALETTE.ink;
+      ctx.fillRect(sx, b.subsystemsPanel.y + 29 - barIdx * 4, 16, 4);
+      ctx.fillStyle = barIdx >= cap ? PALETTE.damageRed : manned ? PALETTE.reactorGreen : PALETTE.ironHighlight;
+      ctx.fillRect(sx + 1, b.subsystemsPanel.y + 30 - barIdx * 4, 14, 2);
+    }
+    if (hasMicro) {
+      drawSprite1x(ctx, 'icons_hud_micro', sx + 8, b.subsystemsPanel.y + 42, { frame: SYSTEM_INDEX_MAP[sysId] });
+    }
+  });
+}
+
+function drawVictoryModal(ctx: CanvasRenderingContext2D, state: SimState, ui: RenderUiOverlayState): void {
+  const reward = state.victoryReward;
+  if (!reward) return;
+  ctx.fillStyle = 'rgba(5, 7, 12, 0.56)';
+  ctx.fillRect(0, 38, 640, 258);
+  const { panel, claimButton } = getVictoryModalRects();
+  drawBevelPanel(ctx, panel, '#1c2430', PALETTE.autoFireGold, PALETTE.ink);
+  const heading =
+    reward.reason === 'distress_salvage'
+      ? 'SALVAGE RECOVERED'
+      : reward.reason === 'crew_eliminated'
+        ? 'HOSTILE CREW NEUTRALIZED'
+        : 'HOSTILE VESSEL DESTROYED';
+  drawPixelText(ctx, heading, panel.x + Math.floor((panel.w - measurePixelText(heading)) / 2), panel.y + 12, PALETTE.reactorGreen);
+  drawPixelText(ctx, reward.enemyName, panel.x + Math.floor((panel.w - measurePixelText(reward.enemyName)) / 2), panel.y + 24, PALETTE.textMuted);
+
+  const rowBox: PixelRect = { x: panel.x + 18, y: panel.y + 42, w: panel.w - 36, h: 46 };
+  drawBevelPanel(ctx, rowBox, '#121821', PALETTE.ironMid, PALETTE.ink);
+  drawPixelText(ctx, `SCRAP REWARD:  +${reward.scrap}`, rowBox.x + 14, rowBox.y + 9, PALETTE.autoFireGold);
+  drawPixelText(ctx, `FUEL CELLS:    +${reward.fuel}`, rowBox.x + 14, rowBox.y + 20, PALETTE.textPrimary);
+  drawPixelText(ctx, `ORDNANCE:      +${reward.ordnance}`, rowBox.x + 14, rowBox.y + 31, PALETTE.batteryAmber);
+
+  drawRetroButton(ctx, claimButton, {
+    fill: '#234c3f',
+    topEdge: PALETTE.reactorGreen,
+    bottomEdge: '#10241e',
+    hovered: pointInRect(ui.pointerX, ui.pointerY, claimButton),
+    shadowPx: 3,
+    outlinePx: 2,
+  });
+  const btnLabel = 'COLLECT & OPEN JUMP MAP';
+  drawPixelText(
+    ctx,
+    btnLabel,
+    claimButton.x + Math.floor((claimButton.w - measurePixelText(btnLabel)) / 2),
+    claimButton.y + 7,
+    PALETTE.textPrimary,
+  );
+}
+
+function drawDefeatModal(ctx: CanvasRenderingContext2D, ui: RenderUiOverlayState): void {
+  ctx.fillStyle = 'rgba(10, 4, 6, 0.72)';
+  ctx.fillRect(0, 38, 640, 258);
+  const { panel, restartButton } = getDefeatModalRects();
+  drawBevelPanel(ctx, panel, '#24171a', PALETTE.damageRed, PALETTE.ink);
+  const title = 'VANGUARD MK.I LOST';
+  drawPixelText(ctx, title, panel.x + Math.floor((panel.w - measurePixelText(title)) / 2), panel.y + 18, PALETTE.readyHot);
+  const sub = 'HULL INTEGRITY FAILED IN DEEP SPACE';
+  drawPixelText(ctx, sub, panel.x + Math.floor((panel.w - measurePixelText(sub)) / 2), panel.y + 40, PALETTE.textMuted);
+  drawRetroButton(ctx, restartButton, {
+    fill: '#4d2329',
+    topEdge: PALETTE.readyHot,
+    hovered: pointInRect(ui.pointerX, ui.pointerY, restartButton),
+    shadowPx: 3,
+    outlinePx: 2,
+  });
+  const label = 'LAUNCH NEW RUN';
+  drawPixelText(ctx, label, restartButton.x + Math.floor((restartButton.w - measurePixelText(label)) / 2), restartButton.y + 7, PALETTE.textPrimary);
+}
+
+function drawSectorMapModal(ctx: CanvasRenderingContext2D, state: SimState, ui: RenderUiOverlayState): void {
+  const { panel, closeButton } = getSectorMapModalRects();
+  if (hasSprite('bg_sector_map_plate')) {
+    drawSprite1x(ctx, 'bg_sector_map_plate', 0, 0, { useAnchor: false, scale: 1 });
+    ctx.fillStyle = 'rgba(7, 10, 16, 0.34)';
+    ctx.fillRect(0, 38, 640, 322);
+  } else {
+    ctx.fillStyle = 'rgba(7, 10, 16, 0.9)';
+    ctx.fillRect(0, 38, 640, 322);
+  }
+
+  drawMonitorFrame(ctx, panel, 'rgba(10, 15, 24, 0.54)');
+  const map = state.sectorMap;
+  const headerBar: PixelRect = { x: panel.x + 2, y: panel.y + 2, w: panel.w - 4, h: 22 };
+  ctx.fillStyle = '#19212e';
+  ctx.fillRect(headerBar.x, headerBar.y, headerBar.w, headerBar.h);
+  ctx.fillStyle = PALETTE.ink;
+  ctx.fillRect(headerBar.x, headerBar.y + headerBar.h - 1, headerBar.w, 1);
+
+  drawPixelText(ctx, `SECTOR ${map.sectorIndex + 1}: ${map.displayName}`, panel.x + 10, panel.y + 9, PALETTE.textPrimary);
+  const pursuitStr = `PURSUIT: EXIT IN ${map.pursuit.exitOvertakenInJumps} JUMPS`;
+  drawPixelText(ctx, pursuitStr, panel.x + 266, panel.y + 9, map.pursuit.exitOvertakenInJumps <= 2 ? PALETTE.readyHot : PALETTE.hullWarn);
+
+  drawRetroButton(ctx, closeButton, {
+    fill: PALETTE.ironMid,
+    hovered: pointInRect(ui.pointerX, ui.pointerY, closeButton),
+    shadowPx: 2,
+    outlinePx: 1,
+  });
+  drawPixelText(ctx, 'BACK', closeButton.x + 16, closeButton.y + 4, PALETTE.textPrimary, false);
+
+  const mapArea: PixelRect = { x: SECTOR_MAP_BOUNDS.x - 16, y: SECTOR_MAP_BOUNDS.y - 4, w: SECTOR_MAP_BOUNDS.w + 32, h: SECTOR_MAP_BOUNDS.h + 16 };
+  const frontX = Math.max(mapArea.x, Math.min(mapArea.x + mapArea.w, Math.round(map.pursuit.currentFrontX)));
+  if (frontX > mapArea.x) {
+    ctx.fillStyle = 'rgba(190, 42, 52, 0.28)';
+    ctx.fillRect(mapArea.x, mapArea.y, frontX - mapArea.x, mapArea.h);
+    ctx.fillStyle = PALETTE.readyHot;
+    ctx.fillRect(frontX - 1, mapArea.y, 2, mapArea.h);
+  }
+  // Projected fleet pursuit step bands (+1, +2 jumps)
+  map.pursuit.projectedFrontXByJumps.slice(0, 2).forEach((projX, idx) => {
+    const px = Math.round(projX);
+    if (px <= mapArea.x || px >= mapArea.x + mapArea.w) return;
+    drawDashedPixelLine(ctx, px, mapArea.y, px, mapArea.y + mapArea.h, idx === 0 ? '#f2742c' : '#8a4134', 3, 4);
+    drawPixelText(ctx, `+${idx + 1}`, px + 2, mapArea.y + 4, idx === 0 ? '#f2742c' : '#9c6358', false);
+  });
+
+  const nodeById = new Map(map.nodes.map((n) => [n.id, n]));
+  const current = nodeById.get(map.currentBeaconId);
+  const hovered = map.hoveredBeaconId ? nodeById.get(map.hoveredBeaconId) : null;
+
+  // Native jump-radius ring around current (and preview ring around hovered) beacon
+  if (current) {
+    drawPixelCircleDashed(ctx, current.x, current.y, map.jumpRadiusPx, 'rgba(99, 226, 107, 0.58)', mapArea);
+  }
+  if (hovered && hovered.id !== current?.id) {
+    drawPixelCircleDashed(ctx, hovered.x, hovered.y, map.jumpRadiusPx, 'rgba(73, 198, 242, 0.45)', mapArea);
+  }
+
+  // Faint web links
+  const drawn = new Set<string>();
+  for (const node of map.nodes) {
+    for (const nid of node.neighborIds) {
+      const pairKey = node.id < nid ? `${node.id}:${nid}` : `${nid}:${node.id}`;
+      if (drawn.has(pairKey)) continue;
+      drawn.add(pairKey);
+      const other = nodeById.get(nid);
+      if (!other) continue;
+      const isFromCurrent = node.id === current?.id || other.id === current?.id;
+      const isFromHover = hovered !== null && hovered !== undefined && (node.id === hovered.id || other.id === hovered.id);
+      if (isFromCurrent) {
+        drawDashedPixelLine(ctx, node.x, node.y, other.x, other.y, PALETTE.reactorGreen, 4, 2);
+      } else if (isFromHover) {
+        drawDashedPixelLine(ctx, node.x, node.y, other.x, other.y, PALETTE.shieldCyan, 3, 3);
+      } else {
+        drawDashedPixelLine(ctx, node.x, node.y, other.x, other.y, 'rgba(131, 147, 171, 0.24)', 1, 5);
+      }
+    }
+  }
+
+  // Beacons
+  const nextJumpDanger = new Set(map.pursuit.overtakenNodeIdsNextJump);
+  for (const node of map.nodes) {
+    const isCurrent = node.id === current?.id;
+    const isReachable = Boolean(current?.neighborIds.includes(node.id));
+    const isHovered = node.id === hovered?.id;
+    const r = isCurrent || node.isExit ? 6 : 4;
+
+    if (node.hazard === 'nebula') {
+      ctx.fillStyle = 'rgba(130, 86, 204, 0.34)';
+      ctx.fillRect(node.x - 12, node.y - 10, 24, 20);
+    }
+    if (isHovered && isReachable) {
+      ctx.fillStyle = PALETTE.autoFireGold;
+      ctx.fillRect(node.x - r - 3, node.y - r - 3, (r + 3) * 2 + 1, (r + 3) * 2 + 1);
+    }
+    ctx.fillStyle = PALETTE.ink;
+    ctx.fillRect(node.x - r - 1, node.y - r - 1, (r + 1) * 2 + 1, (r + 1) * 2 + 1);
+    ctx.fillStyle = isCurrent
+      ? PALETTE.reactorGreen
+      : node.overtaken
+        ? PALETTE.damageRed
+        : node.hasStore
+          ? PALETTE.shieldCyan
+          : node.isExit
+            ? PALETTE.autoFireGold
+            : node.hasDistress
+              ? PALETTE.fireOrange
+              : node.visited
+                ? PALETTE.ironHighlight
+                : isReachable
+                  ? PALETTE.textPrimary
+                  : PALETTE.ironLight;
+    ctx.fillRect(node.x - r, node.y - r, r * 2 + 1, r * 2 + 1);
+
+    if (node.hasStore) {
+      drawPixelText(ctx, 'STORE', node.x - 9, node.y - 13, PALETTE.shieldCyan);
+    } else if (node.isExit) {
+      drawPixelText(ctx, 'EXIT', node.x - 7, node.y - 15, PALETTE.autoFireGold);
+    } else if (node.hasDistress) {
+      drawPixelText(ctx, 'SOS', node.x - 5, node.y - 12, PALETTE.fireOrange);
+    } else if (isCurrent) {
+      drawPixelText(ctx, 'YOU', node.x - 5, node.y - 14, PALETTE.reactorGreen);
+    }
+    if (nextJumpDanger.has(node.id) && !node.overtaken) {
+      drawPixelText(ctx, '!', node.x + r + 3, node.y - r - 1, PALETTE.readyHot);
+    }
+  }
+
+  // Footer legend + hover tooltip
+  const footY = panel.y + panel.h - 17;
+  ctx.fillStyle = '#151c27';
+  ctx.fillRect(panel.x + 2, footY - 3, panel.w - 4, 18);
+  const info = hovered
+    ? `${hovered.hasStore ? 'OUTPOST STORE' : hovered.isExit ? 'SECTOR EXIT GATE' : hovered.hasDistress ? 'DISTRESS SIGNAL' : hovered.overtaken ? 'OVERTAKEN ZONE' : hovered.visited ? 'CLEARED BEACON' : 'UNEXPLORED CONTACT'}${hovered.hazard === 'nebula' ? ' [NEBULA 0.5X PURSUIT]' : ''} - ${current?.neighborIds.includes(hovered.id) ? 'CLICK TO JUMP (-1 FUEL)' : hovered.id === current?.id ? 'CURRENT LOCATION' : 'OUT OF RANGE'}`
+    : `GREEN RING: JUMP RADIUS (${map.jumpRadiusPx}PX)  |  FUEL: ${state.fuel}  |  CLICK A LINKED BEACON TO JUMP`;
+  drawPixelText(ctx, info, panel.x + 10, footY + 3, hovered && current?.neighborIds.includes(hovered.id) ? PALETTE.reactorGreen : PALETTE.textPrimary, false);
+}
+
+function drawStoreModal(ctx: CanvasRenderingContext2D, state: SimState, ui: RenderUiOverlayState): void {
+  const store = state.store;
+  if (!store) return;
+  ctx.fillStyle = 'rgba(6, 9, 15, 0.72)';
+  ctx.fillRect(0, 38, 640, 258);
+  const layout = getStoreModalLayout(state);
+  const { panel, leaveButton } = layout;
+  drawBevelPanel(ctx, panel, '#1b222e', PALETTE.shieldCyan, PALETTE.ink);
+  drawPixelText(ctx, `OUTPOST TRADING POST  //  SCRAP: ${state.scrap}`, panel.x + 14, panel.y + 11, PALETTE.autoFireGold);
+
+  drawRetroButton(ctx, leaveButton, {
+    fill: '#23473c',
+    topEdge: PALETTE.reactorGreen,
+    hovered: pointInRect(ui.pointerX, ui.pointerY, leaveButton),
+    shadowPx: 2,
+    outlinePx: 1,
+  });
+  drawPixelText(ctx, 'JUMP MAP', leaveButton.x + 24, leaveButton.y + 5, PALETTE.textPrimary, false);
+
+  // Column headings
+  drawPixelText(ctx, 'REPAIRS & SUPPLIES', panel.x + 14, panel.y + 38, PALETTE.shieldCyan);
+  drawPixelText(ctx, 'WEAPONS & SYSTEMS', panel.x + 186, panel.y + 38, PALETTE.batteryAmber);
+  drawPixelText(ctx, 'SHIP UPGRADES', panel.x + 376, panel.y + 38, PALETTE.reactorGreen);
+
+  const missingHull = state.player.maxHull - state.player.hull;
+  const repairAllCost = Math.min(missingHull, Math.floor(state.scrap / store.hullRepairCost)) * store.hullRepairCost;
+  const supplyMeta: readonly { readonly label: string; readonly cost: number; readonly enabled: boolean }[] = [
+    { label: `REPAIR 1 HULL (${state.player.hull}/${state.player.maxHull})`, cost: store.hullRepairCost, enabled: missingHull > 0 && state.scrap >= store.hullRepairCost },
+    { label: `REPAIR ALL (+${Math.min(missingHull, Math.floor(state.scrap / store.hullRepairCost))})`, cost: repairAllCost || missingHull * store.hullRepairCost, enabled: repairAllCost > 0 },
+    { label: `FUEL CELL [${store.fuelStock}]`, cost: CONSUMABLE_PRICES.fuel, enabled: store.fuelStock > 0 && state.scrap >= CONSUMABLE_PRICES.fuel },
+    { label: `ORDNANCE [${store.ordnanceStock}]`, cost: CONSUMABLE_PRICES.ordnance, enabled: store.ordnanceStock > 0 && state.scrap >= CONSUMABLE_PRICES.ordnance },
+    { label: `DRONE PART [${store.dronePartStock}]`, cost: CONSUMABLE_PRICES.droneParts, enabled: store.dronePartStock > 0 && state.scrap >= CONSUMABLE_PRICES.droneParts },
+  ];
+  layout.supplies.forEach((btn, i) => {
+    const meta = supplyMeta[i]!;
+    drawRetroButton(ctx, btn.rect, {
+      fill: '#263242',
+      hovered: pointInRect(ui.pointerX, ui.pointerY, btn.rect),
+      disabled: !meta.enabled,
+      shadowPx: 3,
+      outlinePx: 1,
+    });
+    drawPixelText(ctx, meta.label, btn.rect.x + 6, btn.rect.y + 8, meta.enabled ? PALETTE.textPrimary : PALETTE.textMuted, false);
+    const price = `${meta.cost}`;
+    drawPixelText(ctx, price, btn.rect.x + btn.rect.w - measurePixelText(price) - 6, btn.rect.y + 8, meta.enabled ? PALETTE.autoFireGold : '#585f6b', false);
+  });
+
+  // Weapon offers
+  layout.weapons.forEach((btn, i) => {
+    const offer = store.weapons[i];
+    if (!offer) return;
+    const wbp = getWeaponBlueprint(offer.weaponId);
+    const canBuy = !offer.sold && state.scrap >= offer.cost && state.player.weapons.length < 4;
+    drawRetroButton(ctx, btn.rect, {
+      fill: '#283344',
+      hovered: pointInRect(ui.pointerX, ui.pointerY, btn.rect),
+      disabled: !canBuy,
+      shadowPx: 3,
+      outlinePx: 1,
+    });
+    if (hasSprite(wbp.spriteSlotId)) {
+      drawSprite1x(ctx, wbp.spriteSlotId, btn.rect.x + 4, btn.rect.y + 10, { frame: 5, useAnchor: false });
+    }
+    drawPixelText(ctx, wbp.displayName.slice(0, 16), btn.rect.x + 42, btn.rect.y + 7, canBuy ? PALETTE.textPrimary : PALETTE.textMuted, false);
+    const dmgStat = wbp.ionDamage > 0 && wbp.hullDamage === 0 ? `ION ${wbp.ionDamage}` : `DMG ${wbp.hullDamage}`;
+    drawPixelText(
+      ctx,
+      `PWR ${wbp.power}  ${dmgStat}  CD ${wbp.cooldownSec}S`,
+      btn.rect.x + 42,
+      btn.rect.y + 16,
+      PALETTE.textMuted,
+      false,
+    );
+    const rightTag = offer.sold ? 'SOLD' : `${offer.cost} SCRAP`;
+    drawPixelText(ctx, rightTag, btn.rect.x + 42, btn.rect.y + 25, offer.sold ? PALETTE.reactorGreen : canBuy ? PALETTE.autoFireGold : PALETTE.damageRed, false);
+  });
+
+  // System offers
+  layout.systems.forEach((btn, i) => {
+    const offer = store.systems[i];
+    if (!offer) return;
+    const spec = SYSTEM_PARITY_TABLE[offer.systemId];
+    const owned = state.player.systems.some((s) => s.id === offer.systemId);
+    const canBuy = !offer.sold && !owned && state.scrap >= offer.cost;
+    drawRetroButton(ctx, btn.rect, {
+      fill: '#213646',
+      hovered: pointInRect(ui.pointerX, ui.pointerY, btn.rect),
+      disabled: !canBuy,
+      shadowPx: 3,
+      outlinePx: 1,
+    });
+    if (hasSprite('icons_hud_micro')) {
+      drawSprite1x(ctx, 'icons_hud_micro', btn.rect.x + 14, btn.rect.y + 16, { frame: SYSTEM_INDEX_MAP[offer.systemId] });
+    }
+    drawPixelText(ctx, `${spec.label.toUpperCase()} SYS`, btn.rect.x + 28, btn.rect.y + 8, canBuy ? PALETTE.textBlueOption : PALETTE.textMuted, false);
+    const tag = owned || offer.sold ? 'INSTALLED' : `${offer.cost} SCRAP`;
+    drawPixelText(ctx, tag, btn.rect.x + 28, btn.rect.y + 18, owned || offer.sold ? PALETTE.reactorGreen : canBuy ? PALETTE.autoFireGold : PALETTE.damageRed, false);
+  });
+
+  // Reactor & core system upgrades
+  for (const btn of layout.upgrades) {
+    let label = '';
+    let cost: number | null = null;
+    if (btn.item.kind === 'upgrade_reactor') {
+      cost = REACTOR_SPEC.costForNextBar(state.player.reactorTotal);
+      label = `REACTOR ${state.player.reactorTotal}->${state.player.reactorTotal + 1}`;
+    } else if (btn.item.kind === 'upgrade_system') {
+      const targetSysId = btn.item.systemId;
+      const sys = state.player.systems.find((s) => s.id === targetSysId);
+      const spec = SYSTEM_PARITY_TABLE[targetSysId];
+      if (sys && sys.level < spec.maxPower) {
+        cost = spec.stepUpgradeCosts[sys.level - 1] ?? null;
+        label = `${spec.shortCode} L${sys.level}->L${sys.level + 1}`;
+      } else {
+        label = `${spec.shortCode} MAX`;
+      }
+    }
+    const enabled = cost !== null && state.scrap >= cost;
+    drawRetroButton(ctx, btn.rect, {
+      fill: '#22362d',
+      hovered: pointInRect(ui.pointerX, ui.pointerY, btn.rect),
+      disabled: !enabled,
+      shadowPx: 2,
+      outlinePx: 1,
+    });
+    drawPixelText(ctx, label, btn.rect.x + 6, btn.rect.y + 7, enabled ? PALETTE.textPrimary : PALETTE.textMuted, false);
+    const price = cost !== null ? `${cost}` : 'MAX';
+    drawPixelText(ctx, price, btn.rect.x + btn.rect.w - measurePixelText(price) - 6, btn.rect.y + 7, enabled ? PALETTE.autoFireGold : PALETTE.textMuted, false);
+  }
+}
+
+function drawPlaytestDrawer(ctx: CanvasRenderingContext2D, state: SimState, ui: RenderUiOverlayState): void {
+  const layout = getPlaytestDrawerLayout();
+  const { panel, closeButton, buttons } = layout;
+  drawBevelPanel(ctx, panel, '#121822', PALETTE.shieldCyan, PALETTE.ink);
+  ctx.fillStyle = '#1b2636';
+  ctx.fillRect(panel.x + 2, panel.y + 2, panel.w - 4, 17);
+  drawPixelText(ctx, 'PLAYTEST DRAWER [F9]', panel.x + 7, panel.y + 8, PALETTE.shieldCyan);
+
+  drawRetroButton(ctx, closeButton, {
+    fill: '#4d2329',
+    topEdge: PALETTE.readyHot,
+    hovered: pointInRect(ui.pointerX, ui.pointerY, closeButton),
+    shadowPx: 1,
+    outlinePx: 1,
+  });
+  drawPixelText(ctx, 'X', closeButton.x + 5, closeButton.y + 3, PALETTE.textPrimary, false);
+
+  // Live telemetry readout
+  drawPixelText(ctx, `FPS:${ui.renderFps}  SIM:${ui.simHz}HZ`, panel.x + 7, panel.y + 24, PALETTE.reactorGreen, false);
+  drawPixelText(ctx, `TICK:${state.tick}  IN:${ui.inputMode.toUpperCase()}`, panel.x + 7, panel.y + 32, PALETTE.textPrimary, false);
+  const seedHex = state.rng.seed.toString(16).toUpperCase().padStart(8, '0');
+  drawPixelText(ctx, `SEED:0X${seedHex}`, panel.x + 7, panel.y + 40, PALETTE.textMuted, false);
+
+  for (const btn of buttons) {
+    const active =
+      (btn.id === 'god_mode' && state.playtest.godMode) ||
+      (btn.id === 'hit_planes' && state.playtest.showHitPlanes);
+    const hovered = pointInRect(ui.pointerX, ui.pointerY, btn.rect);
+    drawRetroButton(ctx, btn.rect, {
+      fill: active ? '#28523c' : '#242e3e',
+      topEdge: active ? PALETTE.reactorGreen : PALETTE.ironLight,
+      hovered,
+      shadowPx: 2,
+      outlinePx: 1,
+    });
+    const suffix =
+      btn.id === 'god_mode'
+        ? state.playtest.godMode
+          ? ': ON'
+          : ': OFF'
+        : btn.id === 'hit_planes'
+          ? state.playtest.showHitPlanes
+            ? ': ON'
+            : ': OFF'
+          : '';
+    drawPixelText(ctx, `${btn.label}${suffix}`, btn.rect.x + 5, btn.rect.y + 3, active ? PALETTE.reactorGreen : PALETTE.textPrimary, false);
+  }
+  drawPixelText(ctx, '[ESC/F9] CLOSE & RESUME AIM', panel.x + 7, panel.y + panel.h - 11, PALETTE.textMuted, false);
+}
+
+function drawPointerReticle(ctx: CanvasRenderingContext2D, state: SimState, ui: RenderUiOverlayState): void {
+  if (!ui.pointerInside || state.mode !== 'combat' || state.playtest.visible || state.victoryReward) return;
+
+  // Crew drag line feedback
+  if (ui.draggingCrewIds.length > 0) {
+    const lead = state.player.crew.find((c) => c.id === ui.draggingCrewIds[0]);
+    if (lead) {
+      drawDashedPixelLine(ctx, lead.pos.x, lead.pos.y - 10, ui.pointerX, ui.pointerY, PALETTE.reactorGreen, 3, 2);
+      ctx.fillStyle = PALETTE.reactorGreen;
+      ctx.fillRect(Math.round(ui.pointerX) - 2, Math.round(ui.pointerY) - 2, 5, 5);
+    }
+    return;
+  }
+
+  // Armed weapon targeting crosshair (and drag beam preview)
+  if (state.selectedWeaponSlot !== null) {
+    const slot = state.player.weapons[state.selectedWeaponSlot];
+    const wbp = slot ? getWeaponBlueprint(slot.blueprintId) : null;
+    const px = Math.round(ui.pointerX);
+    const py = Math.round(ui.pointerY);
+    if (wbp?.family === 'beam' && ui.beamDragStart) {
+      const dx = px - ui.beamDragStart.x;
+      const dy = py - ui.beamDragStart.y;
+      const len = Math.hypot(dx, dy) || 1;
+      const clamped = Math.min(len, wbp.beamLengthPx);
+      const ex = ui.beamDragStart.x + (dx / len) * clamped;
+      const ey = ui.beamDragStart.y + (dy / len) * clamped;
+      drawPixelLine(ctx, ui.beamDragStart.x, ui.beamDragStart.y, ex, ey, PALETTE.readyHot, 1);
+    }
+    const col = ui.hoveredEnemyRoomId !== null ? PALETTE.readyHot : PALETTE.autoFireGold;
+    ctx.fillStyle = col;
+    ctx.fillRect(px - 6, py, 4, 1);
+    ctx.fillRect(px + 3, py, 4, 1);
+    ctx.fillRect(px, py - 6, 1, 4);
+    ctx.fillRect(px, py + 3, 1, 4);
+    ctx.fillStyle = PALETTE.ink;
+    ctx.fillRect(px, py, 1, 1);
+  }
+}
+
+export function renderGameFrame(
+  ctx: CanvasRenderingContext2D,
+  state: SimState,
+  ui: RenderUiOverlayState,
+  alpha: number,
+): void {
+  ctx.imageSmoothingEnabled = false;
+
+  // Layer 1: Native 640x360 deep-space vista backdrop (or 2x Bayer nebula plate inside nebula beacons)
+  if (state.hazard === 'nebula' && hasSprite('bg_nebula_lowfreq_plate')) {
+    drawSprite1x(ctx, 'bg_nebula_lowfreq_plate', 0, 0, {
+      useAnchor: false,
+      scale: 2,
+      frame: state.sectorIndex % 4,
+    });
+  } else if (hasSprite('bg_vista_deep_space')) {
+    drawSprite1x(ctx, 'bg_vista_deep_space', 0, 0, { useAnchor: false, scale: 1 });
+  } else {
+    ctx.fillStyle = PALETTE.voidBg;
+    ctx.fillRect(0, 0, DISPLAY_CONTRACT.logicalWidth, DISPLAY_CONTRACT.logicalHeight);
+  }
+
+  const paneLayout = HUD_LAYOUT.combatModes.standard;
+
+  ctx.save();
+  ctx.translate(Math.round(state.screenShake.x), Math.round(state.screenShake.y));
+
+  // Player nameplate
+  drawPixelText(ctx, 'VANGUARD MK.I', paneLayout.playerPane.x + 6, paneLayout.playerPane.y + 3, PALETTE.textPrimary);
+
+  // Enemy target monitor frame & header
+  const header = paneLayout.enemyHeader;
+  const enemy = state.enemy;
+  if (enemy) {
+    drawBevelPanel(ctx, header, '#2f2025', '#7d4c55', '#170f12');
+    drawPixelText(ctx, `HOSTILE: ${enemy.displayName.toUpperCase()}`, header.x + 6, header.y + 5, '#ffb8b8');
+    // Compact enemy hull pips
+    const pipW = Math.max(4, Math.min(8, Math.floor(116 / Math.max(1, enemy.maxHull))));
+    for (let i = 0; i < enemy.maxHull; i += 1) {
+      const px = header.x + 6 + i * (pipW + 1);
+      ctx.fillStyle = PALETTE.ink;
+      ctx.fillRect(px, header.y + 15, pipW, 7);
+      ctx.fillStyle = i < enemy.hull ? PALETTE.hullCrit : '#1b1114';
+      ctx.fillRect(px + 1, header.y + 16, Math.max(1, pipW - 2), 5);
+    }
+    const shdStr = `SHD:${enemy.shieldBubbles} EVD:${enemy.dodgePct}%`;
+    drawPixelText(ctx, shdStr, header.x + header.w - measurePixelText(shdStr) - 6, header.y + 16, PALETTE.shieldCyan, false);
+    drawMonitorFrame(ctx, paneLayout.enemyPane, 'rgba(10, 14, 24, 0.42)');
+  } else if (state.mode === 'combat' && !state.victoryReward) {
+    drawMonitorFrame(ctx, paneLayout.enemyPane, 'rgba(10, 14, 24, 0.25)');
+    drawPixelText(ctx, 'SECTOR CLEAR', paneLayout.enemyPane.x + 86, paneLayout.enemyPane.y + 102, PALETTE.reactorGreen);
+    drawPixelText(ctx, 'CLICK JUMP RDY', paneLayout.enemyPane.x + 82, paneLayout.enemyPane.y + 114, PALETTE.textMuted);
+  }
+
+  // Ships (Layers 2..7 inside drawShip)
+  drawShip(ctx, state.player, state, ui, alpha);
+  if (enemy) {
+    drawShip(ctx, enemy, state, ui, alpha);
+  }
+
+  // Layer 8: Projectiles, beams, explosions, hex ripples & floating callouts
+  drawProjectilesBeamsAndEffects(ctx, state, alpha);
+
+  ctx.restore();
+
+  // Slim contextual combat banner above bottom console
+  if (state.statusBannerTimerSec > 0 && state.statusBanner.length > 0 && state.mode === 'combat') {
+    const bw = measurePixelText(state.statusBanner) + 10;
+    const bx = 76;
+    const by = 282;
+    ctx.fillStyle = PALETTE.ink;
+    ctx.fillRect(bx, by, bw, 11);
+    ctx.fillStyle = '#18202c';
+    ctx.fillRect(bx + 1, by + 1, bw - 2, 9);
+    drawPixelText(ctx, state.statusBanner, bx + 5, by + 3, PALETTE.textPrimary, false);
+  } else if (state.paused && state.mode === 'combat' && !state.victoryReward) {
+    const pauseMsg = 'TACTICAL PAUSE - ASSIGN POWER, DOORS, CREW & TARGETS [SPACE]';
+    const bw = measurePixelText(pauseMsg) + 10;
+    ctx.fillStyle = PALETTE.ink;
+    ctx.fillRect(76, 282, bw, 11);
+    ctx.fillStyle = '#332814';
+    ctx.fillRect(77, 283, bw - 2, 9);
+    drawPixelText(ctx, pauseMsg, 81, 285, PALETTE.hullWarn, false);
+  }
+
+  // Layer 9: Crisp 1x Retro HUD docks
+  if (state.mode === 'sector_map') {
+    drawSectorMapModal(ctx, state, ui);
+    drawTopBar(ctx, state, ui);
+  } else {
+    drawTopBar(ctx, state, ui);
+    drawCrewRail(ctx, state, ui);
+    drawBottomBar(ctx, state, ui);
+    if (state.victoryReward) {
+      drawVictoryModal(ctx, state, ui);
+    } else if (state.mode === 'store') {
+      drawStoreModal(ctx, state, ui);
+    } else if (state.mode === 'defeat') {
+      drawDefeatModal(ctx, ui);
+    }
+  }
+
+  // Layer 10: Collapsible F9 Playtest Drawer & crisp targeting reticle
+  if (state.playtest.visible) {
+    drawPlaytestDrawer(ctx, state, ui);
+  }
+  drawPointerReticle(ctx, state, ui);
+}
