@@ -98,7 +98,7 @@ export function getSpeedChipRects(): readonly { readonly id: 'pause' | ActiveSim
 export interface AudioControlChip {
   readonly channel: AudioChannel;
   readonly rect: PixelRect;
-  /** One column per volume level 1..4; everything left of them is the mute icon. */
+  /** One column per volume level 1..5; everything left of them is the mute icon. */
   readonly pips: readonly { readonly level: AudioLevel; readonly rect: PixelRect }[];
 }
 
@@ -106,13 +106,13 @@ export interface AudioControlChip {
 export function getAudioControlChips(mode: SimState['mode']): readonly AudioControlChip[] {
   const w = 25;
   const h = 11;
-  const pipPitch = 4;
-  const iconW = w - 4 * pipPitch - 1;
+  const pipPitch = 3;
+  const iconW = w - 5 * pipPitch - 1;
   const sp = HUD_LAYOUT.topSections.scrapPanel;
   const at = (channel: AudioChannel, x: number, y: number): AudioControlChip => ({
     channel,
     rect: { x, y, w, h },
-    pips: ([1, 2, 3, 4] as const).map((level, i) => ({ level, rect: { x: x + iconW + i * pipPitch, y, w: pipPitch, h } })),
+    pips: ([1, 2, 3, 4, 5] as const).map((level, i) => ({ level, rect: { x: x + iconW + i * pipPitch, y, w: pipPitch, h } })),
   });
   return mode === 'title'
     ? [at('music', 574, 8), at('sfx', 603, 8)]

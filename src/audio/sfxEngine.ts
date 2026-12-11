@@ -1,5 +1,5 @@
 /**
- * IRON VECTOR (`krunked-ftl`) — Procedural weapon, tactical & hazard SFX with polyphony caps and dedup.
+ * IRON VECTOR (`krunked-ftl`) — Procedural weapon, tactical, foley & hazard SFX with polyphony caps and dedup.
  */
 
 import { createCrackleBuffer, createNoiseBuffer } from './buffers';
@@ -22,7 +22,15 @@ export const SFX_IDS = [
   'shield_down',
   'hull_hit',
   'miss_whoosh',
-  'ship_explode',
+  // Transition & interface foley
+  'jump_spool',
+  'jump_warp',
+  'jump_arrive',
+  'enemy_arrive',
+  'hull_breakup',
+  'ui_hover',
+  'modal_open',
+  'tutorial_step',
   // Systems
   'cloak_on',
   'cloak_off',
@@ -35,7 +43,6 @@ export const SFX_IDS = [
   'power_down',
   'pause_on',
   'pause_off',
-  'jump_spool',
   'store_purchase',
   'blue_option',
   // Stingers
@@ -61,6 +68,8 @@ export interface SfxPlayOptions {
   /** `0..1` strength. */
   readonly intensity?: number;
   readonly semitones?: number;
+  /** Schedules the sound this far ahead, to land on an animation beat. */
+  readonly delaySec?: number;
 }
 
 export interface SfxSpec {
@@ -108,22 +117,28 @@ export const SFX_SPECS: Readonly<Record<SfxId, SfxSpec>> = {
   shield_down: spec(0.62, 0.5, 2),
   hull_hit: spec(0.4, 0.65, 4, false, 35),
   miss_whoosh: spec(0.3, 0.6, 3),
-  ship_explode: spec(1.6, 0.75, 1, false, 40),
+  jump_spool: spec(0.6, 0.3, 1),
+  jump_warp: spec(0.7, 0.5, 1),
+  jump_arrive: spec(0.95, 0.36, 1),
+  enemy_arrive: spec(1.35, 0.42, 1),
+  hull_breakup: spec(1.6, 0.56, 1),
+  ui_hover: spec(0.05, 0.4, 2),
+  modal_open: spec(0.3, 0.4, 2),
+  tutorial_step: spec(1.2, 0.26, 1),
   cloak_on: spec(0.95, 0.4, 1),
   cloak_off: spec(0.7, 0.38, 1),
-  teleport: spec(0.7, 0.42, 2),
+  teleport: spec(0.75, 0.42, 2),
   hack_launch: spec(0.4, 0.65, 2),
   hack_latch: spec(0.4, 0.45, 2),
   hack_pulse: spec(0.75, 0.4, 2),
   mind_control: spec(1.3, 0.38, 2),
-  power_up: spec(0.09, 0.4, 4, false, 25),
-  power_down: spec(0.11, 0.4, 4, false, 25),
-  pause_on: spec(0.28, 0.38, 1),
-  pause_off: spec(0.28, 0.38, 1),
-  jump_spool: spec(1.7, 0.6, 1, false, 40),
-  store_purchase: spec(0.5, 0.42, 2),
-  blue_option: spec(0.9, 0.42, 1),
-  battle_won: spec(1.3, 0.5, 1, false, 40),
+  power_up: spec(0.09, 0.55, 4, false, 25),
+  power_down: spec(0.11, 0.55, 4, false, 25),
+  pause_on: spec(0.5, 0.45, 1),
+  pause_off: spec(0.35, 0.4, 1),
+  store_purchase: spec(0.5, 0.4, 2),
+  blue_option: spec(1.1, 0.28, 1),
+  battle_won: spec(2, 0.3, 1, false, 40),
   victory_fanfare: spec(3.6, 0.55, 1, false, 40),
   defeat_sting: spec(2.4, 0.55, 1, false, 40),
   alert_missile: spec(0.3, 0.5, 1, true, 40),
@@ -259,12 +274,6 @@ class VoiceKit {
 
 type Recipe = (v: VoiceKit) => void;
 
-/** Soft bell used by every friendly chime: two sine partials. */
-function chime(v: VoiceKit, hz: number, at: number, dur: number, peak: number): void {
-  v.tone({ hz: [hz], at, dur, peak });
-  v.tone({ hz: [hz * 2.01], at, dur: dur * 0.5, peak: peak * 0.3 });
-}
-
 /** Rounded horn used by fanfares: low-passed saw plus triangle body. */
 function horn(v: VoiceKit, hz: number, at: number, dur: number, peak: number): void {
   v.tone({ wave: 'sawtooth', hz: [hz], at, dur, peak: peak * 0.55, attack: 0.03, lowpass: 1700, sustain: true });
@@ -346,10 +355,59 @@ const RECIPES: Readonly<Record<SfxId, Recipe>> = {
   miss_whoosh: (v) => {
     v.noise({ filter: 'bandpass', hz: [700, 2300, 520], q: 1.3, dur: 0.29, peak: 0.9, attack: 0.1 });
   },
-  ship_explode: (v) => {
-    v.tone({ hz: [130, 26], dur: 1.4, peak: 1 });
-    v.noise({ filter: 'lowpass', hz: [3000, 700, 90], dur: 1.5, peak: 0.9 });
-    v.noise({ filter: 'lowpass', hz: [1800, 200], at: 0.22, dur: 0.7, peak: 0.6 });
+  // ---- Transition & interface foley ---------------------------------------------------------------------
+  // Everything here is low-passed velvet: slow attacks, no bare noise above ~1.2 kHz, nothing that startles.
+  jump_spool: (v) => {
+    // Deep turbine winding up, with a faint harmonic charge opening above it
+    v.tone({ wave: 'triangle', hz: [55, 82, 123], dur: 0.56, peak: 0.6, attack: 0.28, lowpass: 600, sustain: true });
+    v.tone({ wave: 'sawtooth', hz: [55.3, 82.6, 124], dur: 0.56, peak: 0.2, attack: 0.3, lowpass: 420, sustain: true });
+    v.tone({ hz: [165, 247], dur: 0.56, peak: 0.14, attack: 0.36, sustain: true });
+    v.tone({ hz: [220, 330], dur: 0.56, peak: 0.08, attack: 0.42, sustain: true });
+  },
+  jump_warp: (v) => {
+    // Velvet wind rushing past over a falling Doppler glide
+    v.noise({ filter: 'lowpass', hz: [260, 1100, 300], dur: 0.66, peak: 0.5, attack: 0.22, q: 0.6 });
+    v.noise({ filter: 'bandpass', hz: [360, 820, 240], dur: 0.62, peak: 0.28, attack: 0.2, q: 0.9 });
+    v.tone({ hz: [132, 58], dur: 0.64, peak: 0.5, attack: 0.1 });
+  },
+  jump_arrive: (v) => {
+    // Engines spooling down into the ship's own hum
+    v.tone({ hz: [104, 52], dur: 0.9, peak: 0.6, attack: 0.12 });
+    v.tone({ wave: 'triangle', hz: [156, 78], dur: 0.7, peak: 0.2, attack: 0.12, lowpass: 400 });
+    v.noise({ filter: 'lowpass', hz: [420, 110], dur: 0.8, peak: 0.35, attack: 0.14, q: 0.5 });
+  },
+  enemy_arrive: (v) => {
+    // Two distant radar returns across the slide-in...
+    v.tone({ hz: [311], dur: 0.3, peak: 0.26, attack: 0.04, lowpass: 900 });
+    v.tone({ hz: [311, 294], at: 0.33, dur: 0.34, peak: 0.26, attack: 0.04, lowpass: 900 });
+    // ...then their shields hum up, over the 0.35s sweep that follows it
+    v.tone({ wave: 'triangle', hz: [98, 147], at: 0.6, dur: 0.72, peak: 0.45, attack: 0.36, lowpass: 520 });
+    v.tone({ hz: [196, 294], at: 0.62, dur: 0.7, peak: 0.16, attack: 0.38, vibratoHz: 5, vibratoDepth: 3 });
+  },
+  hull_breakup: (v) => {
+    // Heard through your own hull: all low end, no bang
+    v.tone({ hz: [74, 28], dur: 1.45, peak: 0.85, attack: 0.05 });
+    v.noise({ filter: 'lowpass', hz: [340, 160, 65], dur: 1.5, peak: 1, attack: 0.06, q: 0.5 });
+    const debris: readonly (readonly [number, number, number])[] = [[0.2, 1900, 0.3], [0.46, 2600, 0.2], [0.63, 1500, 0.28], [0.91, 2200, 0.18], [1.14, 1700, 0.14]];
+    for (const [at, hz, peak] of debris) {
+      v.noise({ filter: 'bandpass', hz: [hz, hz * 0.8], q: 7, at, dur: 0.06, peak });
+      v.tone({ wave: 'triangle', hz: [hz * 0.34], at, dur: 0.09, peak: peak * 0.12 });
+    }
+  },
+  ui_hover: (v) => {
+    // A felt-damped relay, a few milliseconds long
+    v.tone({ hz: [250, 190], dur: 0.04, peak: 0.4 });
+    v.noise({ filter: 'bandpass', hz: [950], q: 2, dur: 0.014, peak: 0.4 });
+  },
+  modal_open: (v) => {
+    // Pneumatic panel easing open onto a soft stop
+    v.noise({ filter: 'lowpass', hz: [280, 760, 220], dur: 0.24, peak: 0.4, attack: 0.09, q: 0.6 });
+    v.tone({ hz: [118, 76], at: 0.12, dur: 0.16, peak: 0.45, attack: 0.02 });
+  },
+  tutorial_step: (v) => {
+    // One calm open fifth
+    v.tone({ hz: [294], dur: 1, peak: 0.36, attack: 0.04, lowpass: 900 });
+    v.tone({ hz: [440], at: 0.11, dur: 1.05, peak: 0.28, attack: 0.05, lowpass: 900 });
   },
 
   // ---- Systems -----------------------------------------------------------------------------------------
@@ -365,8 +423,9 @@ const RECIPES: Readonly<Record<SfxId, Recipe>> = {
     });
   },
   teleport: (v) => {
-    [659, 880, 988, 1319, 1760].forEach((hz, i) => chime(v, hz, i * 0.06, 0.34, 0.3));
-    v.noise({ filter: 'bandpass', hz: [1100, 5600], q: 3, dur: 0.5, peak: 0.2, attack: 0.2 });
+    v.tone({ hz: [220, 440, 660], dur: 0.55, peak: 0.34, attack: 0.2, vibratoHz: 11, vibratoDepth: 9 });
+    v.tone({ hz: [331, 660, 990], dur: 0.5, peak: 0.16, attack: 0.22 });
+    v.noise({ filter: 'bandpass', hz: [500, 2400, 800], q: 2, dur: 0.7, peak: 0.36, attack: 0.26 });
   },
   hack_launch: (v) => {
     v.noise({ filter: 'bandpass', hz: [500, 1600, 900], q: 1.4, dur: 0.36, peak: 0.6, attack: 0.05 });
@@ -387,39 +446,39 @@ const RECIPES: Readonly<Record<SfxId, Recipe>> = {
     });
   },
   power_up: (v) => {
-    v.tone({ wave: 'triangle', hz: [500, 560], dur: 0.075, peak: 0.5 });
+    v.noise({ filter: 'bandpass', hz: [1300], q: 3, dur: 0.018, peak: 0.5 });
+    v.tone({ hz: [270, 300], dur: 0.075, peak: 0.45, lowpass: 900 });
   },
   power_down: (v) => {
-    v.tone({ wave: 'triangle', hz: [400, 300], dur: 0.095, peak: 0.5 });
+    v.noise({ filter: 'bandpass', hz: [900], q: 3, dur: 0.02, peak: 0.5 });
+    v.tone({ hz: [220, 170], dur: 0.095, peak: 0.45, lowpass: 800 });
   },
   pause_on: (v) => {
-    v.tone({ hz: [523], dur: 0.16, peak: 0.4, lowpass: 900 });
-    v.tone({ hz: [392], at: 0.07, dur: 0.2, peak: 0.45, lowpass: 900 });
+    // Breath out
+    v.tone({ hz: [220, 147], dur: 0.46, peak: 0.4, attack: 0.06, lowpass: 500 });
+    v.noise({ filter: 'lowpass', hz: [520, 150], dur: 0.46, peak: 0.28, attack: 0.1, q: 0.5 });
   },
   pause_off: (v) => {
-    v.tone({ hz: [392], dur: 0.14, peak: 0.4, lowpass: 1100 });
-    v.tone({ hz: [523], at: 0.07, dur: 0.2, peak: 0.45, lowpass: 1100 });
-  },
-  jump_spool: (v) => {
-    v.tone({ wave: 'sawtooth', hz: [55, 130, 520], dur: 1.1, peak: 0.34, attack: 0.5, lowpass: 1500, sustain: true });
-    v.tone({ hz: [110, 260, 1040], dur: 1.1, peak: 0.3, attack: 0.5, sustain: true });
-    v.noise({ filter: 'bandpass', hz: [250, 900, 4200], q: 1.2, dur: 1.15, peak: 0.45, attack: 0.8 });
-    v.tone({ hz: [880, 60], at: 1.08, dur: 0.5, peak: 0.7 });
-    v.noise({ filter: 'lowpass', hz: [4200, 260], at: 1.08, dur: 0.55, peak: 0.5 });
+    // Breath in
+    v.tone({ hz: [147, 220], dur: 0.3, peak: 0.36, attack: 0.14, lowpass: 600 });
+    v.noise({ filter: 'lowpass', hz: [160, 520], dur: 0.3, peak: 0.2, attack: 0.16, q: 0.5 });
   },
   store_purchase: (v) => {
-    chime(v, 988, 0, 0.2, 0.42);
-    chime(v, 1319, 0.08, 0.36, 0.42);
+    v.noise({ filter: 'bandpass', hz: [1100], q: 3, dur: 0.02, peak: 0.5 });
+    v.tone({ hz: [294], dur: 0.2, peak: 0.36, attack: 0.01, lowpass: 900 });
+    v.tone({ hz: [440], at: 0.07, dur: 0.4, peak: 0.36, attack: 0.015, lowpass: 900 });
   },
   blue_option: (v) => {
-    [659, 831, 988, 1245].forEach((hz, i) => chime(v, hz, i * 0.075, 0.55, 0.36));
+    v.tone({ hz: [330], dur: 0.9, peak: 0.34, attack: 0.04, lowpass: 900 });
+    v.tone({ hz: [494], at: 0.13, dur: 0.95, peak: 0.28, attack: 0.05, lowpass: 900 });
   },
 
   // ---- Stingers ----------------------------------------------------------------------------------------
   battle_won: (v) => {
-    const notes: readonly (readonly [number, number, number])[] = [[392, 0, 0.18], [523, 0.15, 0.18], [659, 0.3, 0.18], [784, 0.45, 0.75]];
-    for (const [hz, at, dur] of notes) horn(v, hz, at, dur, 0.34);
-    horn(v, 523, 0.45, 0.75, 0.22);
+    // A long exhale on an open fifth
+    for (const [hz, peak] of [[147, 0.4], [220, 0.28], [294, 0.18]] as const) {
+      v.tone({ wave: 'triangle', hz: [hz], dur: 1.9, peak, attack: 0.45, lowpass: 700 });
+    }
   },
   victory_fanfare: (v) => {
     const melody: readonly (readonly [number, number, number])[] = [
@@ -511,7 +570,8 @@ export class SfxEngine {
     if (this.active.filter((v) => v.id === id).length >= s.maxVoices) return false;
 
     this.lastPlayedAt.set(id, now);
-    this.active.push({ id, endsAt: now + s.durSec });
+    const startAt = now + (opts.delaySec ?? 0);
+    this.active.push({ id, endsAt: startAt + s.durSec });
 
     const intensity = Math.max(0, Math.min(1, opts.intensity ?? 1));
     const out = this.ctx.createGain();
@@ -519,7 +579,7 @@ export class SfxEngine {
     const bus = this.pannedBus(opts.side);
     out.connect(bus);
     const pitch = Math.pow(2, (opts.semitones ?? 0) / 12) * (opts.side === 'enemy' ? 0.86 : 1);
-    RECIPES[id](new VoiceKit(this.ctx, out, this.noise, now, pitch, intensity));
+    RECIPES[id](new VoiceKit(this.ctx, out, this.noise, startAt, pitch, intensity));
     return true;
   }
 

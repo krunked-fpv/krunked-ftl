@@ -43,6 +43,27 @@ export function createCrackleBuffer(ctx: BaseAudioContext, seconds: number = 3.2
   return buffer;
 }
 
+/** Seamlessly looping brown noise: the raw material of the hull hum. */
+export function createRoomToneBuffer(ctx: BaseAudioContext, seconds: number = 7): AudioBuffer {
+  const rnd = seededRandom(0x5ea5);
+  const length = Math.floor(ctx.sampleRate * seconds);
+  const fade = Math.floor(length * 0.1);
+  const brown = new Float32Array(length + fade);
+  let acc = 0;
+  for (let i = 0; i < brown.length; i += 1) {
+    acc = acc * 0.996 + (rnd() * 2 - 1) * 0.06;
+    brown[i] = acc;
+  }
+  const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
+  const data = buffer.getChannelData(0);
+  for (let i = 0; i < length; i += 1) {
+    // The head is cross-faded in from the overrun, so the last sample flows straight into the first
+    const w = Math.min(1, i / fade);
+    data[i] = w < 1 ? brown[i]! * Math.sqrt(w) + brown[length + i]! * Math.sqrt(1 - w) : brown[i]!;
+  }
+  return buffer;
+}
+
 /** Dark, smooth, exponentially decaying stereo tail. */
 export function createReverbImpulse(ctx: BaseAudioContext, seconds: number, darkness: number): AudioBuffer {
   const rnd = seededRandom(0xbeac0);

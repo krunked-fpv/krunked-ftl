@@ -5,6 +5,7 @@
  * WebAudio and never feeds back into the deterministic simulation.
  */
 
+import { TRANSITION_TIMINGS } from '../app/transitions';
 import type { ProjectileEntityState, ShipRenderSnapshot, ShipSide, SystemSlotState } from '../contracts';
 import { getFlagshipPhaseFromBlueprintId, getHullBlueprint, type SimEvent, type SimState, type Wave1Command } from '../sim';
 import type { MusicDirective } from './musicEngine';
@@ -151,6 +152,11 @@ const POWER_COMMANDS: ReadonlySet<Wave1Command['type']> = new Set([
 /** Commands that replace the player ship or the whole run, so before/after stats are not comparable. */
 const RESET_COMMANDS: ReadonlySet<Wave1Command['type']> = new Set(['restart_run', 'debug_switch_ship', 'launch_hangar_ship', 'open_hangar', 'debug_max_ship']);
 
+/** Kills the app animates as a slow-motion breakup, which `onHullBreakup` voices. */
+function hasBreakupAnimation(s: SimState): boolean {
+  return s.victoryReward?.reason === 'hull_destroyed' || s.victoryReward?.reason === 'flagship_phase_cleared';
+}
+
 function damageCues(prev: SimState, next: SimState, alreadyHit: ReadonlySet<ShipSide>): SfxCue[] {
   const cues: SfxCue[] = [];
   const sameEnemy =
@@ -163,7 +169,6 @@ function damageCues(prev: SimState, next: SimState, alreadyHit: ReadonlySet<Ship
     if (b.hull < a.hull && !alreadyHit.has(side)) cues.push({ id: 'hull_hit', side });
     if (a.shieldBubbles > 0 && b.shieldBubbles === 0) cues.push({ id: 'shield_down', side, intensity: side === 'player' ? 1 : 0.6 });
     if (a.cloakedSec > 0 && b.cloakedSec <= 0) cues.push({ id: 'cloak_off', side });
-    if (side === 'enemy' && a.hull > 0 && b.hull <= 0) cues.push({ id: 'ship_explode', side });
   }
   const critical = next.player.maxHull * LOW_HULL_RATIO;
   if (prev.player.hull > critical && next.player.hull <= critical && next.player.hull > 0) cues.push({ id: 'alert_low_hull' });
@@ -236,14 +241,17 @@ export function deriveSfxCues(
     }
   }
 
-  // Campaign transitions
-  const jumped =
-    comparable && (prev.sectorIndex !== next.sectorIndex || prev.sectorMap.currentBeaconId !== next.sectorMap.currentBeaconId);
-  if (jumped || commands.some((c) => c.type === 'launch_hangar_ship')) cues.push({ id: 'jump_spool' });
+  // Campaign moments. Jumps, hostile arrivals and hull breakups belong to the transition hooks (`foley.ts`).
   const newEvent = next.activeEvent && prev.activeEvent?.eventId !== next.activeEvent.eventId;
   if (newEvent && next.activeEvent!.choices.some((c) => c.isBlue && c.eligible)) cues.push({ id: 'blue_option' });
-  if (prev.mode !== next.mode && next.mode === 'victory') cues.push({ id: 'victory_fanfare' });
+  if (prev.mode !== next.mode && next.mode === 'victory') {
+    // The final Flagship ends the run on the spot, with no breakup animation to voice its destruction
+    if (prev.enemy) cues.push({ id: 'hull_breakup', side: 'enemy' });
+    cues.push({ id: 'victory_fanfare' });
+  }
   if (prev.mode !== next.mode && next.mode === 'defeat') cues.push({ id: 'defeat_sting' });
-  if (!prev.victoryReward && next.victoryReward) cues.push({ id: 'battle_won' });
+  if (!prev.victoryReward && next.victoryReward) {
+    cues.push({ id: 'battle_won', ...(hasBreakupAnimation(next) ? { delaySec: TRANSITION_TIMINGS.hullBreakupSec } : {}) });
+  }
   return cues;
 }

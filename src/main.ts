@@ -984,6 +984,7 @@ function bootstrap(): void {
       if (audioHit.level === null) audio.toggleMute(audioHit.channel);
       else audio.setLevel(audioHit.channel, audioHit.level);
       if (audioHit.channel === 'sfx') audio.play('power_up');
+      refreshHoverTargets(); // the volume readout must not wait for a sim tick, which never comes while paused
       uiDirty = true;
       return;
     }
@@ -1563,6 +1564,7 @@ function bootstrap(): void {
       if (!ev.repeat) {
         if (ev.shiftKey) audio.toggleMute('music');
         else audio.toggleMasterMute();
+        refreshHoverTargets();
         uiDirty = true;
       }
       return;

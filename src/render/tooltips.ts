@@ -7,7 +7,7 @@
  */
 
 import type { AudioHudState } from '../audio/gameAudio';
-import { AUDIO_LEVEL_MAX, isChannelMuted } from '../audio/settings';
+import { channelPercent, isChannelMuted } from '../audio/settings';
 import {
   ACTIVE_SYSTEM_TIMINGS,
   ATMOSPHERE_SPEC,
@@ -270,12 +270,11 @@ function buildCrewTooltip(crew: CrewEntityState, anchor: PixelRect, idPrefix: st
 
 function audioTip(channel: 'music' | 'sfx', audio: AudioHudState, anchor: PixelRect): HoverTooltipSpec {
   const off = isChannelMuted(audio, channel) || audio.status === 'unavailable';
-  const lvl = channel === 'music' ? audio.musicLevel : audio.sfxLevel;
   const label = channel === 'music' ? 'MUSIC' : 'SFX';
   return {
     id: `audio:${channel}`,
     title: `${label} VOLUME`,
-    badge: audio.status === 'unavailable' ? 'N/A' : off ? 'MUTED' : `${lvl}/${AUDIO_LEVEL_MAX}`,
+    badge: audio.status === 'unavailable' ? 'N/A' : off ? 'MUTED' : `${channelPercent(audio, channel)}%`,
     accent: channel === 'music' ? PALETTE.textBlueOption : PALETTE.autoFireGold,
     anchor,
     lines: [

@@ -1,119 +1,131 @@
 /**
- * IRON VECTOR (`krunked-ftl`) — Original clean-room score data: four 8-bar harmonic biomes on a 16-step bar.
+ * IRON VECTOR (`krunked-ftl`) — Original clean-room score data on a 16-step bar.
  *
- * Explore and Battle always read the same `bars` (same chords, same melody), so a crossfade only ever changes
- * which stems are audible — never the harmony underneath them.
+ * Each biome holds two deliberately unrelated halves around one tonal center:
+ *  - `idle`: open-fifth / suspended pad voicings with no thirds, so nothing ever reads as a tune.
+ *  - `battle`: minor-key tension chords over a muted ostinato.
  */
 
 export const STEPS_PER_BAR = 16;
 export const STEPS_PER_BEAT = 4;
+/** One idle phrase: a single pad swell, then silence. */
+export const IDLE_PHRASE_BARS = 4;
+/** One battle chord. */
+export const BATTLE_CHORD_BARS = 2;
 
-export const BIOME_MOODS = ['civilian', 'nebula', 'hostile', 'citadel'] as const;
-export type BiomeMood = (typeof BIOME_MOODS)[number];
+export type BiomeMood = 'civilian' | 'nebula' | 'hostile' | 'citadel';
 
-/** `[step 0..15, MIDI note, length in steps]` */
-export type LeadNote = readonly [step: number, midi: number, len: number];
-
-export interface BarScore {
-  /** Pad voicing, low to high (MIDI). */
+export interface IdlePhrase {
+  /** Pad voicing, low to high (MIDI): root, fifth and suspensions only. */
   readonly pad: readonly number[];
-  /** Bass root (MIDI, around E1..G2). */
-  readonly root: number;
-  readonly lead: readonly LeadNote[];
+  /** The phrase's one distant sonar ping (MIDI). */
+  readonly shimmer: number;
 }
 
-export interface DrumPattern {
-  readonly kick: string;
-  readonly snare: string;
-  readonly hat: string;
+export interface BattleChord {
+  /** Ostinato root (MIDI). */
+  readonly root: number;
+  /** Brooding sustained voicing (MIDI); always carries the minor third. */
+  readonly tension: readonly number[];
+}
+
+export interface PercussionPattern {
+  /** Soft sub thud. */
+  readonly thud: string;
+  /** Crisp muted tick. */
+  readonly tick: string;
 }
 
 export interface BiomeScore {
   readonly bpm: number;
-  readonly bars: readonly BarScore[];
-  /** Semitone offsets from the bar root per 16th step (`null` = rest). */
-  readonly bass: readonly (number | null)[];
-  readonly drums: DrumPattern;
-  readonly leadVoice: 'glass' | 'chip' | 'brass';
   readonly padCutoffHz: number;
+  readonly idle: readonly IdlePhrase[];
+  readonly battle: readonly BattleChord[];
+  /** Semitone offsets from the chord root per 16th step (`null` = rest). */
+  readonly ostinato: readonly (number | null)[];
+  readonly percussion: PercussionPattern;
 }
 
 const _ = null;
 
-/** Civilian / deep space — hopeful D Lydian with major-7th & 9th color. */
+/** Civilian / deep space — D, wide and weightless; D minor under fire. */
 const CIVILIAN: BiomeScore = {
-  bpm: 92,
-  leadVoice: 'chip',
-  padCutoffHz: 1150,
-  bass: [0, _, _, 0, _, _, 12, _, 0, _, _, 0, _, 7, _, _],
-  drums: { kick: 'x.....x...x.....', snare: '....x.......x...', hat: 'x.x.x.x.x.x.x.x.' },
-  bars: [
-    { pad: [57, 61, 64, 66], root: 38, lead: [[0, 78, 6], [6, 76, 2], [8, 81, 8]] },
-    { pad: [56, 59, 64, 66], root: 38, lead: [[0, 80, 6], [6, 78, 2], [8, 76, 6], [14, 71, 2]] },
-    { pad: [57, 59, 64, 66], root: 42, lead: [[0, 73, 4], [4, 76, 4], [8, 78, 6], [14, 80, 2]] },
-    { pad: [56, 59, 61, 64], root: 33, lead: [[0, 81, 6], [6, 80, 2], [8, 76, 8]] },
-    { pad: [57, 61, 62, 66], root: 35, lead: [[0, 74, 4], [4, 78, 4], [8, 83, 6], [14, 81, 2]] },
-    { pad: [56, 59, 61, 64], root: 37, lead: [[0, 80, 6], [6, 76, 2], [8, 73, 8]] },
-    { pad: [57, 61, 64, 66], root: 38, lead: [[0, 78, 4], [4, 81, 4], [8, 85, 4], [12, 81, 4]] },
-    { pad: [56, 59, 61, 66], root: 40, lead: [[0, 83, 6], [6, 80, 2], [8, 78, 8]] },
+  bpm: 84,
+  padCutoffHz: 620,
+  idle: [
+    { pad: [38, 45, 52, 57], shimmer: 69 },
+    { pad: [43, 50, 57, 60], shimmer: 67 },
+    { pad: [45, 52, 57, 62], shimmer: 64 },
+    { pad: [38, 45, 50, 55], shimmer: 69 },
   ],
+  battle: [
+    { root: 38, tension: [50, 53, 57] },
+    { root: 38, tension: [50, 53, 58] },
+    { root: 43, tension: [50, 55, 58] },
+    { root: 33, tension: [48, 52, 57] },
+  ],
+  ostinato: [0, _, 0, _, 0, _, _, 3, 0, _, 0, _, 0, _, -2, _],
+  percussion: { thud: 'x.......x.......', tick: '..x...x...x...x.' },
 };
 
-/** Nebula — mysterious E minor-9th shimmer drifting through raised-4th color. */
+/** Nebula — E, darker and slower; sparse E minor pulse. */
 const NEBULA: BiomeScore = {
-  bpm: 80,
-  leadVoice: 'glass',
-  padCutoffHz: 820,
-  bass: [0, _, _, _, _, _, 0, _, _, _, 12, _, _, _, 7, _],
-  drums: { kick: 'x.........x.....', snare: '........x.......', hat: '..x...x...x...x.' },
-  bars: [
-    { pad: [55, 59, 62, 66], root: 40, lead: [[0, 71, 8], [8, 78, 8]] },
-    { pad: [55, 59, 62, 66], root: 40, lead: [[0, 76, 12], [12, 74, 4]] },
-    { pad: [55, 59, 64, 66], root: 36, lead: [[0, 79, 8], [8, 78, 8]] },
-    { pad: [54, 59, 62, 64], root: 36, lead: [[0, 71, 16]] },
-    { pad: [55, 59, 60, 64], root: 33, lead: [[0, 72, 6], [6, 76, 2], [8, 79, 8]] },
-    { pad: [57, 59, 62, 64], root: 33, lead: [[0, 76, 8], [8, 71, 8]] },
-    { pad: [57, 59, 60, 64], root: 41, lead: [[0, 69, 6], [6, 72, 2], [8, 76, 8]] },
-    { pad: [57, 59, 64, 66], root: 35, lead: [[0, 76, 8], [8, 75, 8]] },
+  bpm: 76,
+  padCutoffHz: 480,
+  idle: [
+    { pad: [40, 47, 54, 59], shimmer: 66 },
+    { pad: [36, 43, 50, 55], shimmer: 67 },
+    { pad: [45, 52, 57, 62], shimmer: 64 },
+    { pad: [40, 47, 52, 57], shimmer: 71 },
   ],
+  battle: [
+    { root: 40, tension: [52, 55, 59] },
+    { root: 40, tension: [52, 55, 60] },
+    { root: 45, tension: [52, 57, 60] },
+    { root: 40, tension: [52, 54, 55] },
+  ],
+  ostinato: [0, _, _, 0, _, _, 0, _, 0, _, _, 0, _, _, -2, _],
+  percussion: { thud: 'x.........x.....', tick: '....x.......x...' },
 };
 
-/** Hostile / pirate space — tense, driving G Dorian. */
+/** Hostile / pirate space — G, cold; pressing G minor. */
 const HOSTILE: BiomeScore = {
-  bpm: 108,
-  leadVoice: 'chip',
-  padCutoffHz: 900,
-  bass: [0, _, 0, 0, _, 0, 0, _, 0, _, 0, 0, _, 0, 7, 10],
-  drums: { kick: 'x..x..x...x..x..', snare: '....x.......x..x', hat: 'x.xxx.x.x.xxx.x.' },
-  bars: [
-    { pad: [58, 62, 65, 69], root: 31, lead: [[0, 74, 3], [3, 77, 3], [6, 79, 6], [12, 77, 2], [14, 74, 2]] },
-    { pad: [58, 62, 65, 67], root: 31, lead: [[0, 70, 6], [6, 69, 2], [8, 67, 8]] },
-    { pad: [55, 58, 62, 64], root: 36, lead: [[0, 76, 3], [3, 79, 3], [6, 82, 4], [10, 81, 2], [12, 79, 4]] },
-    { pad: [55, 58, 60, 64], root: 36, lead: [[0, 76, 6], [6, 74, 2], [8, 72, 8]] },
-    { pad: [57, 58, 62, 65], root: 34, lead: [[0, 74, 3], [3, 77, 3], [6, 81, 6], [12, 82, 4]] },
-    { pad: [57, 60, 65, 67], root: 33, lead: [[0, 81, 6], [6, 79, 2], [8, 77, 4], [12, 72, 4]] },
-    { pad: [57, 60, 62, 65], root: 38, lead: [[0, 74, 4], [4, 77, 4], [8, 81, 4], [12, 79, 4]] },
-    { pad: [55, 58, 60, 64], root: 36, lead: [[0, 79, 3], [3, 76, 3], [6, 77, 2], [8, 76, 4], [12, 74, 4]] },
+  bpm: 92,
+  padCutoffHz: 560,
+  idle: [
+    { pad: [43, 50, 55, 60], shimmer: 67 },
+    { pad: [39, 46, 53, 58], shimmer: 65 },
+    { pad: [41, 48, 55, 60], shimmer: 67 },
+    { pad: [43, 50, 57, 62], shimmer: 62 },
   ],
+  battle: [
+    { root: 31, tension: [50, 55, 58] },
+    { root: 31, tension: [51, 55, 58] },
+    { root: 36, tension: [51, 55, 60] },
+    { root: 38, tension: [50, 53, 57] },
+  ],
+  ostinato: [0, _, 0, 0, _, 0, 0, _, 0, _, 0, 0, _, 0, 3, 1],
+  percussion: { thud: 'x.....x.x.......', tick: '..x.x.x...x.x.x.' },
 };
 
-/** Sector 8 Citadel — urgent, heroic D minor with a harmonic-minor turnaround. */
+/** Sector 8 Citadel — D, the lowest and heaviest; relentless D minor. */
 const CITADEL: BiomeScore = {
-  bpm: 124,
-  leadVoice: 'brass',
-  padCutoffHz: 1300,
-  bass: [0, _, 0, 0, 0, _, 0, 0, 0, _, 0, 0, 0, _, 7, 12],
-  drums: { kick: 'x...x...x...x...', snare: '....x.......x...', hat: 'x.x.x.x.x.x.x.x.' },
-  bars: [
-    { pad: [57, 62, 64, 65], root: 38, lead: [[0, 74, 4], [4, 81, 6], [10, 79, 2], [12, 77, 4]] },
-    { pad: [57, 58, 62, 65], root: 34, lead: [[0, 77, 3], [3, 79, 3], [6, 81, 2], [8, 82, 8]] },
-    { pad: [57, 60, 65, 69], root: 33, lead: [[0, 84, 6], [6, 81, 2], [8, 77, 8]] },
-    { pad: [55, 60, 64, 67], root: 36, lead: [[0, 79, 4], [4, 76, 4], [8, 79, 4], [12, 84, 4]] },
-    { pad: [58, 62, 67, 69], root: 31, lead: [[0, 86, 6], [6, 82, 2], [8, 79, 4], [12, 82, 4]] },
-    { pad: [57, 62, 65, 69], root: 41, lead: [[0, 81, 8], [8, 77, 4], [12, 81, 4]] },
-    { pad: [58, 62, 65, 70], root: 34, lead: [[0, 82, 3], [3, 81, 3], [6, 77, 2], [8, 74, 4], [12, 77, 4]] },
-    { pad: [57, 61, 64, 69], root: 33, lead: [[0, 76, 6], [6, 73, 2], [8, 81, 8]] },
+  bpm: 100,
+  padCutoffHz: 520,
+  idle: [
+    { pad: [38, 45, 50, 55], shimmer: 62 },
+    { pad: [34, 41, 48, 53], shimmer: 65 },
+    { pad: [36, 43, 50, 55], shimmer: 67 },
+    { pad: [33, 45, 52, 57], shimmer: 64 },
   ],
+  battle: [
+    { root: 38, tension: [50, 53, 57] },
+    { root: 38, tension: [50, 53, 58] },
+    { root: 31, tension: [50, 55, 58] },
+    { root: 33, tension: [48, 52, 57] },
+  ],
+  ostinato: [0, _, 0, _, 0, _, 0, _, 0, _, 0, _, 3, _, -2, _],
+  percussion: { thud: 'x...x...x...x...', tick: '..x...x...x...x.' },
 };
 
 export const BIOME_SCORES: Readonly<Record<BiomeMood, BiomeScore>> = {
@@ -123,15 +135,33 @@ export const BIOME_SCORES: Readonly<Record<BiomeMood, BiomeScore>> = {
   citadel: CITADEL,
 };
 
-/** Sovereign Dreadnought percussion per Flagship Phase: four-on-floor -> syncopated -> full double-time. */
-export const BOSS_DRUMS: Readonly<Record<1 | 2 | 3, DrumPattern>> = {
-  1: { kick: 'x...x...x...x...', snare: '....x.......x...', hat: 'x.x.x.x.x.x.x.x.' },
-  2: { kick: 'x..xx...x..xx...', snare: '....x..x....x..x', hat: 'xxxxxxxxxxxxxxxx' },
-  3: { kick: 'x.xxx.x.x.xxx.x.', snare: '....x..x....x.xx', hat: 'xxxxxxxxxxxxxxxx' },
-};
+export interface BossPulse extends PercussionPattern {
+  readonly ostinato: readonly (number | null)[];
+  /** Steps on which the low brass swells. */
+  readonly brass: readonly number[];
+}
 
-/** Boss ostinato contour as indices into the bar's pad voicing. */
-export const OSTINATO_CONTOUR: readonly number[] = [0, 1, 2, 3, 2, 1, 3, 2];
+/** Sovereign Dreadnought per Flagship Phase: steady march -> driving -> relentless. */
+export const BOSS_PULSE: Readonly<Record<1 | 2 | 3, BossPulse>> = {
+  1: {
+    ostinato: [0, _, 0, _, 0, _, 0, _, 0, _, 0, _, 3, _, -2, _],
+    thud: 'x...x...x...x...',
+    tick: '..x...x...x...x.',
+    brass: [0],
+  },
+  2: {
+    ostinato: [0, _, 0, 0, 0, _, 0, 0, 0, _, 0, 0, 3, _, 1, -2],
+    thud: 'x...x..xx...x...',
+    tick: 'x.x.x.x.x.x.x.x.',
+    brass: [0, 8],
+  },
+  3: {
+    ostinato: [0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 1, 0, 3, -2],
+    thud: 'x..xx..xx..xx.x.',
+    tick: 'x.xxx.xxx.xxx.xx',
+    brass: [0, 6, 12],
+  },
+};
 
 export function midiToHz(midi: number): number {
   return 440 * Math.pow(2, (midi - 69) / 12);

@@ -1,16 +1,18 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createInitialSimState, stepSim, type SimEvent, type SimState, type Wave1Command } from '../sim';
+import { createRoomToneBuffer } from './buffers';
 import { deriveHazardLevels, deriveMusicDirective, deriveSfxCues } from './director';
-import { GameAudio, type GameAudioOptions } from './gameAudio';
+import { GameAudio, type AudioTransitionHookName, type GameAudioOptions } from './gameAudio';
 import { createAudioGraph } from './graph';
-import { MockAudioContext, asAudioContext, type MockAudioParam } from './mockAudioContext';
-import { MusicEngine, computeStemTargets, type MusicDirective } from './musicEngine';
-import { BIOME_MOODS, BIOME_SCORES, STEPS_PER_BAR } from './score';
+import { MockAudioContext, MockAudioNode, MockAudioParam, MockEffectNode, asAudioContext } from './mockAudioContext';
+import { MusicEngine, STEM_IDS, computeStemTargets, type MusicDirective } from './musicEngine';
+import { BIOME_SCORES, STEPS_PER_BAR, type BiomeMood } from './score';
 import { GLOBAL_VOICE_CAP, SFX_IDS, SFX_SPECS, SfxEngine, type SfxId } from './sfxEngine';
 import {
   AUDIO_SETTINGS_STORAGE_KEY,
   DEFAULT_AUDIO_SETTINGS,
   channelGain,
+  channelPercent,
   loadAudioSettings,
   saveAudioSettings,
   type StorageLike,
@@ -31,6 +33,11 @@ function memoryStorage(seed: Record<string, string> = {}): MemoryStorage {
 
 function param(p: AudioParam): MockAudioParam {
   return p as unknown as MockAudioParam;
+}
+
+/** Whether audio from `from` can flow into `to`. */
+function reaches(from: MockAudioNode, to: MockAudioNode): boolean {
+  return from === to || from.outputs.some((o) => o instanceof MockAudioNode && reaches(o, to));
 }
 
 function makeMusic(directive: MusicDirective): { ctx: MockAudioContext; music: MusicEngine } {
@@ -90,24 +97,62 @@ function runTicks(state: SimState, ticks: number): { next: SimState; cues: SfxId
   return { next: cur, cues };
 }
 
-describe('Audio settings — independent Music/SFX volume & mute persistence', () => {
+describe('Audio settings — 10% default mix, schema migration & persistence', () => {
+  const stored = (raw: object): MemoryStorage => memoryStorage({ [AUDIO_SETTINGS_STORAGE_KEY]: JSON.stringify(raw) });
+  /** What every pre-5B build wrote to disk: no schema field, levels on a 0..4 scale, loud music by default. */
+  const LEGACY = { musicLevel: 3, sfxLevel: 3, musicMuted: false, sfxMuted: false, masterMuted: false };
+
+  it('starts a fresh player at 10% music tucked behind 60% SFX', () => {
+    const s = loadAudioSettings(null);
+    expect(channelGain(s, 'music')).toBeCloseTo(0.1, 10);
+    expect(channelGain(s, 'sfx')).toBeCloseTo(0.6, 10);
+    expect(channelPercent(s, 'music')).toBe(10);
+    expect(channelPercent(s, 'sfx')).toBe(60);
+  });
+
+  it('steps music through 0 / 10 / 25 / 50 / 75 / 100 percent', () => {
+    const percents = ([0, 1, 2, 3, 4, 5] as const).map((musicLevel) => channelPercent({ ...DEFAULT_AUDIO_SETTINGS, musicLevel }, 'music'));
+    expect(percents).toEqual([0, 10, 25, 50, 75, 100]);
+  });
+
+  it('migrates loud pre-5B music down to 10% and records the new schema', () => {
+    for (const musicLevel of [1, 2, 3, 4]) {
+      const storage = stored({ ...LEGACY, musicLevel });
+      expect(channelPercent(loadAudioSettings(storage), 'music'), `old music level ${musicLevel}`).toBe(10);
+      expect(JSON.parse(storage.data.get(AUDIO_SETTINGS_STORAGE_KEY)!)).toMatchObject({ schema: 2, musicLevel: 1 });
+    }
+  });
+
+  it('never un-silences a player who had music off, and keeps their mutes and SFX loudness', () => {
+    expect(channelPercent(loadAudioSettings(stored({ ...LEGACY, musicLevel: 0 })), 'music')).toBe(0);
+    expect(loadAudioSettings(stored({ ...LEGACY, musicMuted: true, masterMuted: true }))).toMatchObject({
+      musicMuted: true,
+      sfxMuted: false,
+      masterMuted: true,
+    });
+    const sfx = [0, 1, 2, 3, 4].map((sfxLevel) => channelPercent(loadAudioSettings(stored({ ...LEGACY, sfxLevel })), 'sfx'));
+    expect(sfx).toEqual([0, 20, 40, 60, 100]);
+  });
+
+  it('migrates once: a volume chosen after the update survives every later load', () => {
+    const storage = stored(LEGACY);
+    saveAudioSettings(storage, { ...loadAudioSettings(storage), musicLevel: 4 });
+    expect(channelPercent(loadAudioSettings(storage), 'music')).toBe(75);
+    expect(channelPercent(loadAudioSettings(storage), 'music')).toBe(75);
+  });
+
   it('round-trips independent channel levels and mutes through storage', () => {
     const storage = memoryStorage();
-    saveAudioSettings(storage, { ...DEFAULT_AUDIO_SETTINGS, musicLevel: 1, sfxLevel: 4, musicMuted: true });
-    expect(storage.data.has(AUDIO_SETTINGS_STORAGE_KEY)).toBe(true);
-    const loaded = loadAudioSettings(storage);
-    expect(loaded.musicLevel).toBe(1);
-    expect(loaded.sfxLevel).toBe(4);
-    expect(loaded.musicMuted).toBe(true);
-    expect(loaded.sfxMuted).toBe(false);
+    saveAudioSettings(storage, { ...DEFAULT_AUDIO_SETTINGS, musicLevel: 2, sfxLevel: 5, musicMuted: true });
+    expect(loadAudioSettings(storage)).toEqual({ ...DEFAULT_AUDIO_SETTINGS, musicLevel: 2, sfxLevel: 5, musicMuted: true });
   });
 
   it('falls back to defaults for corrupt, out-of-range, or throwing storage', () => {
     expect(loadAudioSettings(memoryStorage({ [AUDIO_SETTINGS_STORAGE_KEY]: '{nope' }))).toEqual(DEFAULT_AUDIO_SETTINGS);
     expect(loadAudioSettings(memoryStorage({ [AUDIO_SETTINGS_STORAGE_KEY]: 'null' }))).toEqual(DEFAULT_AUDIO_SETTINGS);
-    expect(
-      loadAudioSettings(memoryStorage({ [AUDIO_SETTINGS_STORAGE_KEY]: '{"musicLevel":99,"sfxLevel":"x","sfxMuted":1}' })),
-    ).toEqual(DEFAULT_AUDIO_SETTINGS);
+    for (const schema of [undefined, 2]) {
+      expect(loadAudioSettings(stored({ schema, musicLevel: 99, sfxLevel: 'x', sfxMuted: 1 }))).toEqual(DEFAULT_AUDIO_SETTINGS);
+    }
     const throwing: StorageLike = {
       getItem: () => {
         throw new Error('SecurityError');
@@ -118,7 +163,8 @@ describe('Audio settings — independent Music/SFX volume & mute persistence', (
     };
     expect(loadAudioSettings(throwing)).toEqual(DEFAULT_AUDIO_SETTINGS);
     expect(() => saveAudioSettings(throwing, DEFAULT_AUDIO_SETTINGS)).not.toThrow();
-    expect(loadAudioSettings(null)).toEqual(DEFAULT_AUDIO_SETTINGS);
+    const readOnly: StorageLike = { getItem: () => JSON.stringify(LEGACY), setItem: throwing.setItem };
+    expect(channelPercent(loadAudioSettings(readOnly), 'music'), 'a full disk must not block the migration').toBe(10);
   });
 
   it('silences only the muted channel, and both under master mute', () => {
@@ -254,48 +300,197 @@ describe('GameAudio — safe unlock & WebAudio-unavailable hygiene', () => {
   });
 });
 
-describe('Music engine — tempo-locked Explore <-> Battle crossfade', () => {
-  it('crossfades into battle on a beat and back out without ever resetting the transport', () => {
+interface HeardVoice {
+  readonly hz: number;
+  readonly start: number;
+  readonly stop: number;
+  /** Cutoff of the stem low-pass the voice plays through. */
+  readonly ceilingHz: number;
+}
+
+/** Every pitched note the score scheduled (sub-audio LFOs excluded), with the filter it is heard through. */
+function heardVoices(ctx: MockAudioContext): readonly HeardVoice[] {
+  return ctx.sources
+    .filter((s) => s.nodeKind === 'oscillator' && s.frequency.value >= 20)
+    .map((s) => {
+      let node: MockAudioNode = s;
+      while (!(node instanceof MockEffectNode)) node = node.outputs[0] as MockAudioNode;
+      return { hz: s.frequency.value, start: s.startedAt!, stop: s.stoppedAt!, ceilingHz: node.frequency.target };
+    });
+}
+
+function onsets(voices: readonly HeardVoice[]): readonly number[] {
+  return [...new Set(voices.map((v) => v.start))].sort((a, b) => a - b);
+}
+
+const ALL_MOODS: readonly BiomeMood[] = ['civilian', 'nebula', 'hostile', 'citadel'];
+
+describe('Music engine — Idle: deep-space ASMR ambience', () => {
+  it.each(ALL_MOODS)('%s: breathes 4-8s dark pads with real silence between phrases, never a busy tune', (mood) => {
+    const { ctx, music } = makeMusic({ ...EXPLORE, mood });
+    runMusic(ctx, music, 60);
+    const voices = heardVoices(ctx);
+    const starts = onsets(voices);
+    expect(starts.length).toBeGreaterThanOrEqual(8);
+    expect(starts.length, 'at most ~1 event every 4 seconds').toBeLessThanOrEqual(15);
+
+    const pads = onsets(voices.filter((v) => v.stop - v.start >= 4));
+    expect(pads.length).toBeGreaterThanOrEqual(4);
+    pads.forEach((start, i) => {
+      const swell = voices.filter((v) => v.start === start);
+      const stop = Math.max(...swell.map((v) => v.stop));
+      expect(stop - start).toBeLessThanOrEqual(8);
+      for (const v of swell) expect(v.ceilingHz).toBeLessThan(900);
+      if (i + 1 < pads.length) expect(pads[i + 1]! - stop, 'silence between phrases').toBeGreaterThan(2.5);
+    });
+
+    // Distant shimmer: at most one muted ping every two bars, nothing bright
+    const bar = (60 / BIOME_SCORES[mood].bpm) * 4;
+    const pings = starts.filter((t) => !pads.includes(t));
+    pings.forEach((t, i) => {
+      if (i > 0) expect(t - pings[i - 1]!).toBeGreaterThanOrEqual(bar * 2 - 1e-6);
+    });
+    for (const v of voices) {
+      expect(v.hz).toBeLessThan(700);
+      expect(v.ceilingHz).toBeLessThanOrEqual(1200);
+    }
+  });
+
+  it('schedules no percussion while peacefully exploring', () => {
+    const { ctx, music } = makeMusic(EXPLORE);
+    runMusic(ctx, music, 12);
+    expect(ctx.sources.some((s) => s.nodeKind === 'bufferSource')).toBe(false);
+  });
+
+  it('voices idle in open fifths and suspensions (no major or minor third above the root)', () => {
+    for (const mood of ALL_MOODS) {
+      for (const { pad } of BIOME_SCORES[mood].idle) {
+        const intervals = pad.map((m) => (m - pad[0]!) % 12);
+        expect(intervals, `${mood} ${pad}`).toContain(7);
+        expect(intervals, `${mood} ${pad}`).not.toContain(3);
+        expect(intervals, `${mood} ${pad}`).not.toContain(4);
+      }
+    }
+  });
+});
+
+describe('Music engine — Battle: tactical pulse', () => {
+  it.each(ALL_MOODS)('%s: drives a dense low-mid ostinato with percussion and nothing bright', (mood) => {
+    const { ctx, music } = makeMusic({ ...BATTLE, mood });
+    runMusic(ctx, music, 20);
+    const voices = heardVoices(ctx);
+    expect(onsets(voices).length / 20, 'note onsets per second').toBeGreaterThan(1.5);
+    for (const v of voices) {
+      expect(v.hz).toBeLessThan(440);
+      if (v.hz > 100) expect(v.ceilingHz).toBeLessThanOrEqual(900);
+    }
+    expect(ctx.sources.filter((s) => s.nodeKind === 'bufferSource').length).toBeGreaterThan(8);
+  });
+
+  it('is grounded in minor: every chord has a minor third and never a major one', () => {
+    for (const mood of ALL_MOODS) {
+      for (const { root, tension } of BIOME_SCORES[mood].battle) {
+        const intervals = tension.map((m) => (m - root + 120) % 12);
+        expect(intervals, `${mood} root ${root}`).toContain(3);
+        expect(intervals, `${mood} root ${root}`).not.toContain(4);
+      }
+    }
+  });
+
+  it('shares not one audible stem with idle, in any biome or Flagship Phase', () => {
+    for (const mood of ALL_MOODS) {
+      for (const phase of [0, 1, 2, 3] as const) {
+        const idle = computeStemTargets('explore', mood, phase);
+        const battle = computeStemTargets('battle', mood, phase);
+        for (const id of STEM_IDS) expect(idle[id] > 0 && battle[id] > 0, `${mood} P${phase} ${id}`).toBe(false);
+      }
+    }
+  });
+
+  it('escalates Flagship Phases 1 -> 2 -> 3 in loudness, weight and rhythmic density', () => {
+    const weight = ([1, 2, 3] as const).map((p) => {
+      const t = computeStemTargets('battle', 'citadel', p);
+      return t.brass + t.percussion + t.bass;
+    });
+    expect(weight[0]!).toBeLessThan(weight[1]!);
+    expect(weight[1]!).toBeLessThan(weight[2]!);
+    for (const mood of ALL_MOODS) expect(computeStemTargets('battle', mood, 0).brass, 'brass is reserved for the Flagship').toBe(0);
+
+    const density = ([1, 2, 3] as const).map((bossPhase) => {
+      const { ctx, music } = makeMusic({ scene: 'battle', mood: 'citadel', bossPhase, muffled: false });
+      runMusic(ctx, music, 12);
+      for (const v of heardVoices(ctx)) expect(v.hz, `P${bossPhase} stays low`).toBeLessThan(440);
+      return ctx.sources.length;
+    });
+    expect(density[0]!).toBeLessThan(density[1]!);
+    expect(density[1]!).toBeLessThan(density[2]!);
+  });
+});
+
+describe('Music engine — transitions', () => {
+  /** Seconds from the engine accepting a scene change until `bass` settles at `target`. */
+  function settleSeconds(ctx: MockAudioContext, music: MusicEngine, to: MusicDirective, target: number): number {
+    music.setDirective(to);
+    let changedAt: number | null = null;
+    for (let i = 0; i < 300; i += 1) {
+      runMusic(ctx, music, 0.02);
+      const snap = music.getSnapshot();
+      if (changedAt === null && snap.scene === to.scene) changedAt = ctx.currentTime;
+      if (changedAt !== null && Math.abs(snap.stemGains.bass - target) < 1e-6) return ctx.currentTime - changedAt;
+    }
+    throw new Error('bass never settled');
+  }
+
+  it('moves into battle over 2-3 beats on a beat, and releases to calm over ~3 seconds, on one unbroken transport', () => {
     const { ctx, music } = makeMusic(EXPLORE);
     runMusic(ctx, music, 3.3);
     const before = music.getSnapshot();
-    expect(before.scene).toBe('explore');
     expect(before.stemGains.pad).toBeGreaterThan(0.3);
-    expect(before.stemGains.drums).toBe(0);
     expect(before.stemGains.bass).toBe(0);
+    expect(before.stemGains.percussion).toBe(0);
 
-    music.setDirective(BATTLE);
-    runMusic(ctx, music, 6);
+    const beat = 60 / before.bpm;
+    // The fade is scheduled up to one 0.22s lookahead before it is heard
+    const inSec = settleSeconds(ctx, music, BATTLE, computeStemTargets('battle', 'civilian', 0).bass);
+    expect(inSec).toBeGreaterThanOrEqual(beat * 2);
+    expect(inSec).toBeLessThanOrEqual(beat * 3 + 0.3);
     const battle = music.getSnapshot();
-    expect(battle.scene).toBe('battle');
     expect(battle.sceneChangeStep! % 4, 'scene swap must land on a beat').toBe(0);
-    expect(battle.stepIndex).toBeGreaterThan(before.stepIndex);
+    expect(battle.stemGains.pad).toBe(0);
+    expect(battle.stemGains.percussion).toBeGreaterThan(0.2);
+    expect(battle.stemGains.tension).toBeGreaterThan(0.2);
     expect(battle.transportOriginSec).toBe(before.transportOriginSec);
     expect(battle.bpm).toBe(before.bpm);
-    expect(battle.mood).toBe(before.mood);
-    expect(battle.stemGains.drums).toBeGreaterThan(0.3);
-    expect(battle.stemGains.bass).toBeGreaterThan(0.3);
-    expect(battle.stemGains.lead).toBeGreaterThan(0.2);
 
-    music.setDirective(EXPLORE);
-    runMusic(ctx, music, 10);
+    const outSec = settleSeconds(ctx, music, EXPLORE, 0);
+    expect(outSec).toBeGreaterThanOrEqual(2.7);
+    expect(outSec).toBeLessThanOrEqual(3.5);
     const after = music.getSnapshot();
-    expect(after.scene).toBe('explore');
     expect(after.sceneChangeStep! % 4).toBe(0);
-    expect(after.stemGains.drums).toBe(0);
     expect(after.stepIndex).toBeGreaterThan(battle.stepIndex);
     expect(after.transportOriginSec).toBe(before.transportOriginSec);
+  });
+
+  it('brings a calm pad in straight after a fight instead of leaving up to a whole phrase of dead air', () => {
+    for (const fightSec of [5, 7.3, 9.1]) {
+      const { ctx, music } = makeMusic(BATTLE);
+      runMusic(ctx, music, fightSec);
+      const over = ctx.currentTime;
+      music.setDirective(EXPLORE);
+      runMusic(ctx, music, 1.5);
+      expect(heardVoices(ctx).some((v) => v.start >= over && v.stop - v.start >= 4), `after ${fightSec}s`).toBe(true);
+    }
   });
 
   it('fades gradually rather than snapping, even when combat flickers mid-fade', () => {
     const { ctx, music } = makeMusic(EXPLORE);
     runMusic(ctx, music, 3);
-    let prev = music.getSnapshot().stemGains.drums;
+    let prev = music.getSnapshot().stemGains.bass;
     let biggestJump = 0;
     for (let i = 0; i < 160; i += 1) {
       music.setDirective(Math.floor(i / 25) % 2 === 0 ? BATTLE : EXPLORE);
       runMusic(ctx, music, 0.05);
-      const cur = music.getSnapshot().stemGains.drums;
+      const cur = music.getSnapshot().stemGains.bass;
       biggestJump = Math.max(biggestJump, Math.abs(cur - prev));
       prev = cur;
     }
@@ -311,25 +506,34 @@ describe('Music engine — tempo-locked Explore <-> Battle crossfade', () => {
     const snap = music.getSnapshot();
     expect(snap.mood).toBe('nebula');
     expect(snap.moodChangeStep! % STEPS_PER_BAR).toBe(0);
-    expect(snap.bpm).toBe(BIOME_SCORES.nebula.bpm);
   });
 
-  it('intensifies the Citadel boss theme across Flagship Phases 1 -> 2 -> 3', () => {
-    const energy = ([1, 2, 3] as const).map((p) => {
-      const t = computeStemTargets('battle', 'citadel', p);
-      return t.pulse + t.drums + t.lead;
-    });
-    expect(energy[0]!).toBeLessThan(energy[1]!);
-    expect(energy[1]!).toBeLessThan(energy[2]!);
-    expect(computeStemTargets('battle', 'civilian', 0).pulse).toBe(0);
+  it('sweeps to a ~400 Hz time-freeze and softens the pulse on tactical pause, then opens back up', () => {
+    const ctx = new MockAudioContext();
+    const graph = createAudioGraph(asAudioContext(ctx));
+    const music = new MusicEngine(asAudioContext(ctx), graph);
+    music.setDirective(BATTLE);
+    music.start();
+    runMusic(ctx, music, 4);
+    const open = param(graph.musicTone.frequency).target;
+    const live = music.getSnapshot();
+    expect(open).toBeGreaterThan(3000);
 
-    const noteCounts = ([1, 2, 3] as const).map((bossPhase) => {
-      const { ctx, music } = makeMusic({ scene: 'battle', mood: 'citadel', bossPhase, muffled: false });
-      runMusic(ctx, music, 8);
-      return ctx.sources.length;
-    });
-    expect(noteCounts[0]!).toBeLessThan(noteCounts[1]!);
-    expect(noteCounts[1]!).toBeLessThan(noteCounts[2]!);
+    music.setDirective({ ...BATTLE, muffled: true });
+    runMusic(ctx, music, 1);
+    const paused = music.getSnapshot();
+    expect(param(graph.musicTone.frequency).target).toBeGreaterThanOrEqual(350);
+    expect(param(graph.musicTone.frequency).target).toBeLessThanOrEqual(450);
+    expect(paused.stemGains.percussion).toBeLessThan(live.stemGains.percussion * 0.4);
+    expect(paused.stemGains.bass).toBeLessThan(live.stemGains.bass);
+    expect(paused.stemGains.bass, 'the pulse softens, it does not stop').toBeGreaterThan(0);
+    expect(paused.scene).toBe('battle');
+    expect(paused.stepIndex).toBeGreaterThan(live.stepIndex);
+
+    music.setDirective(BATTLE);
+    runMusic(ctx, music, 1);
+    expect(param(graph.musicTone.frequency).target).toBe(open);
+    expect(music.getSnapshot().stemGains).toEqual(live.stemGains);
   });
 
   it('keeps the grid after a long main-thread stall instead of machine-gunning missed notes', () => {
@@ -342,30 +546,34 @@ describe('Music engine — tempo-locked Explore <-> Battle crossfade', () => {
     expect(music.getSnapshot().stepIndex - before).toBeGreaterThan(100);
     expect(ctx.sources.length - sourcesBefore).toBeLessThan(60);
   });
+});
 
-  it('schedules no drum voices while peacefully exploring', () => {
-    const { ctx, music } = makeMusic(EXPLORE);
-    runMusic(ctx, music, 12);
-    expect(ctx.sources.length).toBeGreaterThan(0);
-    expect(ctx.sources.some((s) => s.nodeKind === 'bufferSource')).toBe(false);
+describe('Room tone — the ship is always quietly alive', () => {
+  it('hums under idle, recedes under battle, and belongs to the SFX bus so 10% music never buries it', () => {
+    const { ctx, audio } = makeAudio();
+    audio.unlock();
+    const loops = ctx.sources.filter((s) => s.loop);
+    expect(loops, 'one continuous hum, started with the first gesture').toHaveLength(1);
+    expect(reaches(loops[0]!, audio.graph!.sfxInput as unknown as MockAudioNode)).toBe(true);
+    expect(reaches(loops[0]!, audio.graph!.musicInput as unknown as MockAudioNode)).toBe(false);
+
+    audio.onFrame(createInitialSimState(7, 'standard', 'vanguard_a', 'hangar'));
+    const idle = audio.getSnapshot().roomTone;
+    expect(idle).toBeGreaterThan(0);
+    audio.onFrame(combat());
+    const battle = audio.getSnapshot().roomTone;
+    expect(battle).toBeGreaterThan(0);
+    expect(battle).toBeLessThan(idle * 0.7);
+    expect(ctx.sources.filter((s) => s.loop), 'retuned, never restarted').toHaveLength(1);
   });
 
-  it('defines four distinct 8-bar harmonic moods with in-range original lead melodies', () => {
-    expect(BIOME_MOODS).toEqual(['civilian', 'nebula', 'hostile', 'citadel']);
-    expect(new Set(BIOME_MOODS.map((m) => JSON.stringify(BIOME_SCORES[m].bars.map((b) => b.pad)))).size).toBe(4);
-    for (const mood of BIOME_MOODS) {
-      const score = BIOME_SCORES[mood];
-      expect(score.bars).toHaveLength(8);
-      for (const bar of score.bars) {
-        expect(bar.pad.length).toBeGreaterThanOrEqual(3);
-        for (const [s, midi, len] of bar.lead) {
-          expect(s).toBeGreaterThanOrEqual(0);
-          expect(s + len).toBeLessThanOrEqual(STEPS_PER_BAR);
-          expect(midi).toBeGreaterThanOrEqual(60);
-          expect(midi).toBeLessThanOrEqual(90);
-        }
-      }
-    }
+  it('seams its noise loop without a click', () => {
+    const buffer = createRoomToneBuffer(asAudioContext(new MockAudioContext()), 2);
+    const data = buffer.getChannelData(0);
+    let biggestStep = 0;
+    for (let i = 1; i < data.length; i += 1) biggestStep = Math.max(biggestStep, Math.abs(data[i]! - data[i - 1]!));
+    expect(biggestStep).toBeGreaterThan(0);
+    expect(Math.abs(data[0]! - data[data.length - 1]!)).toBeLessThanOrEqual(biggestStep);
   });
 });
 
@@ -615,14 +823,38 @@ describe('Director — tactical SFX cues from the real simulation', () => {
     expect(cues(s, { ...s, flagship: { ...s.flagship, surgeWarningRatio: 0.1 } })).toEqual(['alert_boss_surge']);
   });
 
-  it('plays purchase, jump, blue-option, victory and defeat stingers', () => {
+  it('leaves jumps and hull breakups to the transition hooks, so neither is ever heard twice', () => {
+    const hangar = createInitialSimState(7, 'standard', 'vanguard_a', 'hangar');
+    expect(step(hangar, [{ type: 'launch_hangar_ship' }]).cues).toEqual([]);
+
+    const s = combat();
+    const there = { ...s, sectorMap: { ...s.sectorMap, currentBeaconId: 'elsewhere' } };
+    expect(deriveSfxCues(s, there, [], [])).toEqual([]);
+
+    const wrecked = { ...s, enemy: { ...s.enemy!, hull: 0 }, victoryReward: { reason: 'hull_destroyed' } } as unknown as SimState;
+    expect(deriveSfxCues(s, wrecked, [], []).map((c) => c.id)).not.toContain('hull_breakup');
+  });
+
+  it('still hears the final Flagship break up, where the run ends before any breakup animation', () => {
+    const boss = stepSim(combat(), [{ type: 'debug', action: { type: 'jump_flagship_phase', phase: 3 } }], false).state;
+    const ended = stepSim({ ...boss, paused: false, enemy: { ...boss.enemy!, hull: 0 } }, [], true).state;
+    expect(ended.mode).toBe('victory');
+    expect(ended.victoryReward).toBeNull();
+    expect(deriveSfxCues(boss, ended, [], []).map((c) => c.id)).toContain('hull_breakup');
+  });
+
+  it('holds the victory resolve until the 1.20s hull breakup has played out', () => {
+    const s = combat();
+    const won = (reason: string): SimState => ({ ...s, victoryReward: { reason } }) as unknown as SimState;
+    expect(deriveSfxCues(s, won('hull_destroyed'), [], [])).toEqual([{ id: 'battle_won', delaySec: 1.2 }]);
+    expect(deriveSfxCues(s, won('crew_eliminated'), [], [])).toEqual([{ id: 'battle_won' }]);
+  });
+
+  it('plays purchase, blue-option, victory and defeat stingers', () => {
     const shop = stepSim(combat(), [{ type: 'debug_jump_store' }], false).state;
     const buyFuel: Wave1Command = { type: 'buy_store_item', item: { kind: 'fuel' } };
     expect(step({ ...shop, scrap: 500 }, [buyFuel]).cues).toEqual(['store_purchase']);
     expect(step({ ...shop, scrap: 0 }, [buyFuel]).cues).toEqual([]);
-
-    const hangar = createInitialSimState(7, 'standard', 'vanguard_a', 'hangar');
-    expect(step(hangar, [{ type: 'launch_hangar_ship' }]).cues).toContain('jump_spool');
 
     const blue = step(combat(), [{ type: 'debug_open_blue_event' }]);
     expect(blue.next.activeEvent!.choices.some((c) => c.isBlue && c.eligible)).toBe(true);
@@ -704,9 +936,7 @@ describe('GameAudio — end-to-end wiring', () => {
     const cmds: readonly Wave1Command[] = [{ type: 'launch_hangar_ship' }];
     const res = stepSim(hangar, cmds, false);
     expect(res.state.enemy).toBeNull();
-    const before = ctx.sources.length;
     audio.onSimStep(hangar, res.state, res.events, cmds);
-    expect(ctx.sources.length).toBeGreaterThan(before);
     for (let i = 0; i < 60; i += 1) {
       ctx.currentTime += 0.05;
       audio.onFrame(res.state);
@@ -750,5 +980,134 @@ describe('GameAudio — end-to-end wiring', () => {
     audio.debugPlayNextSfx();
     expect(ctx.sources.length).toBeGreaterThan(before);
     expect(SFX_IDS).toContain(audio.getSnapshot().lastSfx);
+  });
+});
+
+describe('Transition foley — built-in ASMR on all 8 Pass 5A hooks', () => {
+  const fire: Readonly<Record<AudioTransitionHookName, (a: GameAudio) => void>> = {
+    onJumpSpool: (a) => a.emitTransition('onJumpSpool', { fromBeaconId: 's0_b0', toBeaconId: 's0_b1', sectorIndex: 0 }),
+    onJumpWarp: (a) => a.emitTransition('onJumpWarp', { sectorIndex: 0 }),
+    onJumpArrive: (a) => a.emitTransition('onJumpArrive', { beaconId: 's0_b1', sectorIndex: 0, hazard: 'none' }),
+    onEnemyArrive: (a) => a.emitTransition('onEnemyArrive', { blueprintId: 'x', displayName: 'X', isBoss: false }),
+    onHullBreakup: (a) => a.emitTransition('onHullBreakup', { blueprintId: 'x', displayName: 'X', isBoss: false }),
+    onUiHover: (a) => a.emitTransition('onUiHover', { targetId: 'wpn:auto' }),
+    onModalOpen: (a) => a.emitTransition('onModalOpen', { modalId: 'sector_map' }),
+    onTutorialStep: (a) => a.emitTransition('onTutorialStep', { step: 1, title: 'REACTOR POWER' }),
+  };
+  const HOOKS = Object.keys(fire) as AudioTransitionHookName[];
+
+  function unlocked(): { ctx: MockAudioContext; audio: GameAudio } {
+    const made = makeAudio();
+    made.audio.unlock();
+    made.ctx.currentTime = 10;
+    return made;
+  }
+
+  /** Sources started by `fn`, as start offsets from now. */
+  function startsOf(ctx: MockAudioContext, fn: () => void): readonly number[] {
+    const base = ctx.sources.length;
+    fn();
+    return ctx.sources.slice(base).map((s) => s.startedAt! - ctx.currentTime);
+  }
+
+  it.each([
+    ['onJumpSpool', 'jump_spool', 0.5],
+    ['onJumpWarp', 'jump_warp', 0.5],
+    ['onJumpArrive', 'jump_arrive', 0.55],
+    ['onEnemyArrive', 'enemy_arrive', 1],
+    ['onHullBreakup', 'hull_breakup', 1.2],
+    ['onUiHover', 'ui_hover', null],
+    ['onModalOpen', 'modal_open', null],
+    ['onTutorialStep', 'tutorial_step', null],
+  ] as const)('%s plays %s, spanning its animation, with no observer attached', (hook, sfx, animSec) => {
+    const { ctx, audio } = unlocked();
+    const base = ctx.sources.length;
+    fire[hook](audio);
+    expect(audio.getSnapshot().lastSfx).toBe(sfx);
+    expect(audio.getSnapshot().lastError).toBeNull();
+    const voices = ctx.sources.slice(base);
+    expect(voices.length).toBeGreaterThan(0);
+    expect(Math.min(...voices.map((v) => v.startedAt!))).toBe(10);
+    if (animSec !== null) {
+      const tail = Math.max(...voices.map((v) => v.stoppedAt!)) - 10;
+      expect(tail).toBeGreaterThanOrEqual(animSec);
+      expect(tail, 'settles soon after the visuals do').toBeLessThanOrEqual(animSec + 0.5);
+    }
+  });
+
+  it.each(HOOKS)('%s still reaches an external observer, and a throwing observer cannot silence the foley', (hook) => {
+    const { ctx, audio } = unlocked();
+    const seen = vi.fn();
+    audio.setTransitionHooks({ [hook]: seen });
+    fire[hook](audio);
+    expect(seen).toHaveBeenCalledTimes(1);
+
+    audio.setTransitionHooks({
+      [hook]: () => {
+        throw new Error('observer bug');
+      },
+    });
+    ctx.currentTime += 5;
+    const base = ctx.sources.length;
+    expect(() => fire[hook](audio)).not.toThrow();
+    expect(ctx.sources.length).toBeGreaterThan(base);
+  });
+
+  it('stays silent but keeps notifying observers before the first gesture', () => {
+    const { ctx, audio } = makeAudio();
+    const seen = vi.fn();
+    audio.setTransitionHooks({ onModalOpen: seen });
+    for (const hook of HOOKS) fire[hook](audio);
+    expect(ctx.sources).toHaveLength(0);
+    expect(audio.getSnapshot().lastSfx).toBeNull();
+    expect(seen).toHaveBeenCalledTimes(1);
+  });
+
+  it('throttles a mouse sweep to a few hover ticks, then answers the next deliberate hover', () => {
+    const { ctx, audio } = unlocked();
+    let ticks = 0;
+    for (let i = 0; i < 50; i += 1) {
+      if (startsOf(ctx, () => fire.onUiHover(audio)).length > 0) ticks += 1;
+      ctx.currentTime += 0.02;
+    }
+    expect(ticks, 'one second of frantic sweeping').toBeGreaterThanOrEqual(3);
+    expect(ticks).toBeLessThanOrEqual(9);
+    ctx.currentTime += 0.3;
+    expect(startsOf(ctx, () => fire.onUiHover(audio)).length).toBeGreaterThan(0);
+  });
+
+  it('waits for the spool before the arrival thrum when the Hangar launch fires both hooks at once', () => {
+    const { ctx, audio } = unlocked();
+    fire.onJumpSpool(audio);
+    expect(Math.min(...startsOf(ctx, () => fire.onJumpArrive(audio)))).toBeCloseTo(0.5, 5);
+  });
+
+  it('arrives immediately on a full jump, where the spool is long finished', () => {
+    const { ctx, audio } = unlocked();
+    fire.onJumpSpool(audio);
+    ctx.currentTime += 0.5;
+    fire.onJumpWarp(audio);
+    ctx.currentTime += 0.75;
+    expect(Math.min(...startsOf(ctx, () => fire.onJumpArrive(audio)))).toBeCloseTo(0, 5);
+  });
+
+  it('holds the radar lock until the hostile actually slides in when jumping into a fight', () => {
+    const { ctx, audio } = unlocked();
+    fire.onJumpWarp(audio);
+    // The sim spawns the hostile mid-blackout: warp 0.50 + half the 0.25 breath. The slide starts at 1.30.
+    ctx.currentTime += 0.625;
+    expect(Math.min(...startsOf(ctx, () => fire.onEnemyArrive(audio)))).toBeCloseTo(0.675, 5);
+    ctx.currentTime += 60;
+    expect(Math.min(...startsOf(ctx, () => fire.onEnemyArrive(audio))), 'no jump in progress').toBeCloseTo(0, 5);
+  });
+
+  it('keeps interface cues low and soft', () => {
+    for (const id of ['ui_hover', 'modal_open', 'tutorial_step', 'power_up', 'power_down', 'pause_on', 'pause_off'] as const) {
+      const { ctx, sfx } = makeSfx();
+      sfx.play(id);
+      for (const s of ctx.sources.filter((v) => v.nodeKind === 'oscillator')) {
+        for (const ev of s.frequency.automation) expect(ev.value, id).toBeLessThanOrEqual(900);
+      }
+    }
   });
 });

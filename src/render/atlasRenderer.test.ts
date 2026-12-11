@@ -27,6 +27,7 @@ import {
   getSpeedChipRects,
   hitTestAudioControl,
 } from './hitTest';
+import { resolveHoverTooltip } from './tooltips';
 import { bayer2x2, resetHoneyVfxCache } from './honeyVfx';
 
 describe('Wave 2B — Renderer Matting & HUD Layout Bounds', () => {
@@ -673,7 +674,7 @@ describe('Wave 4 — HUD Audio Controls & F9 Audio Triggers', () => {
     }
   });
 
-  it('resolves every chip pixel to a mute toggle or a volume level 1..4', () => {
+  it('resolves every chip pixel to a mute toggle or a volume level 1..5', () => {
     for (const mode of ['combat', 'hangar', 'store'] as const) {
       for (const chip of getAudioControlChips(mode)) {
         const seen = new Set<string>();
@@ -682,10 +683,31 @@ describe('Wave 4 — HUD Audio Controls & F9 Audio Triggers', () => {
           expect(hit?.channel).toBe(chip.channel);
           seen.add(hit!.level === null ? 'mute' : String(hit!.level));
         }
-        expect([...seen]).toEqual(['mute', '1', '2', '3', '4']);
+        expect([...seen]).toEqual(['mute', '1', '2', '3', '4', '5']);
       }
     }
     expect(hitTestAudioControl('combat', 320, 180)).toBeNull();
+  });
+
+  it('reads the default music volume out as 10% on the chip tooltip, in every screen that shows the chip', () => {
+    const opts = {
+      pointerInside: true,
+      helpOpen: false,
+      hoveredDoorId: null,
+      hoveredPlayerRoomId: null,
+      hoveredEnemyRoomId: null,
+      draggingCrew: false,
+      jumpActive: false,
+    };
+    for (const mode of ['title', 'hangar', 'combat'] as const) {
+      const state = createInitialSimState(7, 'standard', 'vanguard_a', mode);
+      const [music, sfx] = getAudioControlChips(mode);
+      const badge = (r: { readonly x: number; readonly y: number }, audio = makeBaseUi().audio) =>
+        resolveHoverTooltip(state, r.x + 2, r.y + 2, audio, opts)?.badge;
+      expect(badge(music!.rect)).toBe('10%');
+      expect(badge(sfx!.rect)).toBe('60%');
+      expect(badge(music!.rect, { ...makeBaseUi().audio, musicMuted: true })).toBe('MUTED');
+    }
   });
 
   it('gives the F9 drawer six audio triggers that overlap no other control', () => {

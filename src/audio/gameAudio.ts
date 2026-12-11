@@ -7,12 +7,11 @@
 
 import type { AudioTransitionHooks } from '../app/transitions';
 import type { SimEvent, SimState, Wave1Command } from '../sim';
-
-export type { AudioTransitionHooks };
-export type AudioTransitionHookName = keyof AudioTransitionHooks;
 import { deriveHazardLevels, deriveMusicDirective, deriveSfxCues } from './director';
+import { TransitionFoley, type AudioTransitionDetail, type AudioTransitionHookName } from './foley';
 import { createAudioGraph, type AudioGraph } from './graph';
 import { MusicEngine, type BossPhase, type MusicDirective, type MusicScene, type MusicSnapshot } from './musicEngine';
+import { RoomTone } from './roomTone';
 import type { BiomeMood } from './score';
 import { SFX_IDS, SfxEngine, type HazardLevels, type SfxId, type SfxPlayOptions } from './sfxEngine';
 import {
@@ -26,6 +25,8 @@ import {
   type AudioSettings,
   type StorageLike,
 } from './settings';
+
+export type { AudioTransitionHookName, AudioTransitionHooks };
 
 export type AudioStatus = 'locked' | 'running' | 'suspended' | 'unavailable';
 
@@ -42,6 +43,8 @@ export interface AudioSnapshot {
   readonly status: AudioStatus;
   readonly settings: AudioSettings;
   readonly music: MusicSnapshot | null;
+  /** Hull-hum level the ship is settling toward. */
+  readonly roomTone: number;
   readonly hazardGains: { readonly fire: number; readonly breach: number };
   readonly lastSfx: SfxId | null;
   readonly sfxPlayed: number;
@@ -53,7 +56,7 @@ export interface AudioSnapshot {
 export interface GameAudioOptions {
   readonly createContext: () => AudioContext | null;
   readonly storage: StorageLike | null;
-  /** Optional transition foley callbacks attached cleanly by the audio pass. */
+  /** Optional external observers; the built-in foley plays with or without them. */
   readonly transitionHooks?: AudioTransitionHooks;
   /** Starts the music scheduler timer and returns its canceller. Injectable for tests. */
   readonly startTimer?: (tick: () => void, ms: number) => () => void;
@@ -92,6 +95,7 @@ interface Engines {
   readonly graph: AudioGraph;
   readonly music: MusicEngine;
   readonly sfx: SfxEngine;
+  readonly roomTone: RoomTone;
 }
 
 export class GameAudio {
@@ -104,6 +108,7 @@ export class GameAudio {
   private lastError: string | null = null;
   private lastSfx: SfxId | null = null;
   private sfxPlayed = 0;
+  private readonly foley = new TransitionFoley();
   private transitionHooks: AudioTransitionHooks = {};
   private transitionHooksFired: AudioTransitionHookName[] = [];
   private sceneOverrideIdx = 0;
@@ -118,7 +123,7 @@ export class GameAudio {
     }
   }
 
-  /** Registers or replaces clean lifecycle callbacks for transition/UI foley wiring. */
+  /** Registers or replaces external lifecycle observers; they run alongside the built-in foley. */
   public setTransitionHooks(hooks: AudioTransitionHooks): void {
     this.transitionHooks = { ...this.transitionHooks, ...hooks };
   }
@@ -127,14 +132,18 @@ export class GameAudio {
     return this.transitionHooks;
   }
 
-  /** Fires a named transition callback safely without ever throwing into the frame loop. */
+  /** Plays a transition's built-in foley, then notifies any observer, without ever throwing into the frame loop. */
   public emitTransition<K extends AudioTransitionHookName>(
     hook: K,
-    detail: Parameters<NonNullable<AudioTransitionHooks[K]>>[0],
+    detail: AudioTransitionDetail<K>,
   ): void {
     this.transitionHooksFired.push(hook);
     if (this.transitionHooksFired.length > 32) {
       this.transitionHooksFired.shift();
+    }
+    if (this.audible) {
+      const cue = this.foley.cueFor(hook, detail, this.engines!.ctx.currentTime);
+      if (cue) this.play(cue.id, cue);
     }
     const fn = this.transitionHooks[hook] as ((arg: typeof detail) => void) | undefined;
     if (!fn) return;
@@ -180,7 +189,9 @@ export class GameAudio {
   public onFrame(state: SimState): void {
     if (!this.engines) return;
     this.guard(() => {
-      this.engines!.music.setDirective(this.resolveDirective(state));
+      const directive = this.resolveDirective(state);
+      this.engines!.music.setDirective(directive);
+      this.engines!.roomTone.setScene(directive.scene);
       if (this.status === 'running') {
         this.engines!.sfx.setHazards(HAZARD_OVERRIDES[this.hazardOverrideIdx]?.levels ?? deriveHazardLevels(state));
       }
@@ -248,6 +259,7 @@ export class GameAudio {
       status: this.status,
       settings: this.settings,
       music: this.engines?.music.getSnapshot() ?? null,
+      roomTone: this.engines?.roomTone.getLevel() ?? 0,
       hazardGains: this.engines?.sfx.getHazardGains() ?? { fire: 0, breach: 0 },
       lastSfx: this.lastSfx,
       sfxPlayed: this.sfxPlayed,
@@ -283,7 +295,7 @@ export class GameAudio {
       graph.sfxVolume.gain.value = channelGain(this.settings, 'sfx');
       const music = new MusicEngine(ctx, graph);
       music.start();
-      this.engines = { ctx, graph, music, sfx: new SfxEngine(ctx, graph) };
+      this.engines = { ctx, graph, music, sfx: new SfxEngine(ctx, graph), roomTone: new RoomTone(ctx, graph) };
       const startTimer = this.opts.startTimer ?? defaultTimer;
       startTimer(() => this.pump(), PUMP_INTERVAL_MS);
     } catch (err) {

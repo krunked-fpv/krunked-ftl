@@ -126,7 +126,7 @@ export class MockGainNode extends MockAudioNode {
   public readonly gain = new MockAudioParam(1);
 }
 
-class MockEffectNode extends MockAudioNode {
+export class MockEffectNode extends MockAudioNode {
   public readonly frequency = new MockAudioParam(350);
   public readonly detune = new MockAudioParam(0);
   public readonly Q = new MockAudioParam(1);

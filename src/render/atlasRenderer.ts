@@ -76,7 +76,7 @@ import {
   type VisualEffectState,
 } from '../sim';
 import type { AudioHudState } from '../audio/gameAudio';
-import { AUDIO_LEVEL_MAX, isChannelMuted, type AudioChannel } from '../audio/settings';
+import { channelPercent, isChannelMuted, type AudioChannel } from '../audio/settings';
 import {
   getActiveSystemColumnRects,
   getAirlockControlRects,
@@ -4339,7 +4339,7 @@ const AUDIO_ICONS: Readonly<Record<AudioChannel, { readonly w: number; readonly 
 function audioLevelLabel(audio: AudioHudState, channel: AudioChannel): string {
   if (audio.status === 'unavailable') return 'N/A';
   if (isChannelMuted(audio, channel)) return 'OFF';
-  return String(channel === 'music' ? audio.musicLevel : audio.sfxLevel);
+  return `${channelPercent(audio, channel)}%`;
 }
 
 function drawAudioControls(ctx: CanvasRenderingContext2D, state: SimState, ui: RenderUiOverlayState): void {
@@ -4364,16 +4364,16 @@ function drawAudioControls(ctx: CanvasRenderingContext2D, state: SimState, ui: R
       for (let i = 0; i < 6; i += 1) ctx.fillRect(x + 2 + i, y + 8 - i, 1, 1);
     }
     for (const pip of chip.pips) {
-      const barH = pip.level + 2;
+      const barH = pip.level + 1;
       ctx.fillStyle = PALETTE.ink;
-      ctx.fillRect(pip.rect.x, y + 2, 3, h - 4);
+      ctx.fillRect(pip.rect.x, y + 2, 2, h - 4);
       ctx.fillStyle = pip.level > level ? PALETTE.ironMid : off ? PALETTE.ironLight : accent;
-      ctx.fillRect(pip.rect.x, y + h - 2 - barH, 3, barH);
+      ctx.fillRect(pip.rect.x, y + h - 2 - barH, 2, barH);
     }
     if (hovered && ui.hoverTooltip === undefined) {
       const name = chip.channel === 'music' ? 'MUSIC' : 'SFX';
       const key = chip.channel === 'music' ? '[M] ALL [SHIFT+M] MUSIC' : '[M] ALL';
-      const tip = `${name} ${audioLevelLabel(audio, chip.channel)}${off ? '' : `/${AUDIO_LEVEL_MAX}`}  MUTE ${key}`;
+      const tip = `${name} ${audioLevelLabel(audio, chip.channel)}  MUTE ${key}`;
       const tw = measurePixelText(tip) + 8;
       const tx = Math.max(2, Math.min(DISPLAY_CONTRACT.logicalWidth - tw - 2, x + Math.floor(w / 2) - Math.floor(tw / 2)));
       const ty = state.mode === 'hangar' ? y + h + 3 : HUD_LAYOUT.topBar.h + 2;

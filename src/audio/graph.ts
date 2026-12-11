@@ -13,7 +13,7 @@
 import { createReverbImpulse } from './buffers';
 
 export const MUSIC_TONE_OPEN_HZ = 9500;
-export const MUSIC_TONE_MUFFLED_HZ = 750;
+export const MUSIC_TONE_MUFFLED_HZ = 400;
 
 export interface AudioGraph {
   readonly musicInput: GainNode;
