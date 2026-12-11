@@ -134,7 +134,7 @@ export function getCrewCardRects(state: SimState): readonly CrewCardRectEntry[] 
 export function getPrismLockdownBannerRect(state: SimState): PixelRect | null {
   const hasPrism = getAllOwnedPlayerCrew(state).some((c) => SPECIES_SPECS[c.species].hasStasisSealAbility);
   if (!hasPrism) return null;
-  const pane = HUD_LAYOUT.combatModes.standard.playerPane;
+  const pane = state.isBossEncounter ? HUD_LAYOUT.combatModes.boss.playerPane : HUD_LAYOUT.combatModes.standard.playerPane;
   return { x: pane.x + pane.w - 76, y: pane.y + 2, w: 72, h: 14 };
 }
 
@@ -336,10 +336,30 @@ export function getVictoryModalRects(): { readonly panel: PixelRect; readonly cl
   return { panel, claimButton };
 }
 
-export function getDefeatModalRects(): { readonly panel: PixelRect; readonly restartButton: PixelRect } {
-  const panel: PixelRect = { x: 204, y: 112, w: 232, h: 120 };
-  const restartButton: PixelRect = { x: panel.x + 42, y: panel.y + panel.h - 32, w: panel.w - 84, h: 20 };
-  return { panel, restartButton };
+export function getDefeatModalRects(): {
+  readonly panel: PixelRect;
+  readonly restartButton: PixelRect;
+  readonly hangarButton: PixelRect;
+} {
+  const panel: PixelRect = { x: 186, y: 108, w: 268, h: 126 };
+  const restartButton: PixelRect = { x: panel.x + 16, y: panel.y + panel.h - 32, w: 112, h: 20 };
+  const hangarButton: PixelRect = { x: panel.x + panel.w - 128, y: panel.y + panel.h - 32, w: 112, h: 20 };
+  return { panel, restartButton, hangarButton };
+}
+
+export function getRunVictoryLayout(): {
+  readonly panel: PixelRect;
+  readonly statsBox: PixelRect;
+  readonly crewBox: PixelRect;
+  readonly playAgainButton: PixelRect;
+  readonly hangarButton: PixelRect;
+} {
+  const panel: PixelRect = { x: 76, y: 46, w: 488, h: 242 };
+  const statsBox: PixelRect = { x: panel.x + 14, y: panel.y + 52, w: 224, h: 146 };
+  const crewBox: PixelRect = { x: panel.x + 248, y: panel.y + 52, w: 226, h: 146 };
+  const playAgainButton: PixelRect = { x: panel.x + 92, y: panel.y + panel.h - 32, w: 144, h: 22 };
+  const hangarButton: PixelRect = { x: panel.x + 252, y: panel.y + panel.h - 32, w: 144, h: 22 };
+  return { panel, statsBox, crewBox, playAgainButton, hangarButton };
 }
 
 export function getEventModalLayout(choiceCount: number): {
@@ -513,6 +533,14 @@ export function getStoreModalLayout(state: SimState): {
 
 export type PlaytestDrawerButtonId =
   | 'open_hangar'
+  | 'boss_sec8_map'
+  | 'boss_phase_1'
+  | 'boss_phase_2'
+  | 'boss_p2_surge'
+  | 'boss_phase_3'
+  | 'boss_p3_surge'
+  | 'boss_kill_crew'
+  | 'boss_victory'
   | 'grant_all_systems'
   | 'drone_test'
   | 'cloak_test'
@@ -552,6 +580,7 @@ export function getPlaytestDrawerLayout(): {
   readonly hangarButton: PixelRect;
   readonly shipButtons: readonly { readonly id: `ship:${string}`; readonly shipId: string; readonly label: string; readonly rect: PixelRect }[];
   readonly speciesButtons: readonly { readonly id: `species:${SpeciesId}`; readonly species: SpeciesId; readonly label: string; readonly rect: PixelRect }[];
+  readonly bossButtons: readonly LabeledButtonRect<PlaytestDrawerButtonId>[];
   readonly hazardButtons: readonly LabeledButtonRect<PlaytestDrawerButtonId>[];
   readonly eventButtons: readonly LabeledButtonRect<PlaytestDrawerButtonId>[];
   readonly tacticalButtons: readonly LabeledButtonRect<PlaytestDrawerButtonId>[];
@@ -559,8 +588,8 @@ export function getPlaytestDrawerLayout(): {
   readonly buttons: readonly LabeledButtonRect<PlaytestDrawerButtonId>[];
 } {
   const panel: PixelRect = { x: 354, y: 40, w: 282, h: 256 };
-  const closeButton: PixelRect = { x: panel.x + panel.w - 18, y: panel.y + 3, w: 13, h: 11 };
-  const hangarButton: PixelRect = { x: panel.x + panel.w - 64, y: panel.y + 19, w: 56, h: 10 };
+  const closeButton: PixelRect = { x: panel.x + panel.w - 18, y: panel.y + 3, w: 13, h: 10 };
+  const hangarButton: PixelRect = { x: panel.x + panel.w - 64, y: panel.y + 16, w: 56, h: 10 };
 
   // 7 live hangar cruiser switcher buttons
   const shipW = 36;
@@ -569,7 +598,7 @@ export function getPlaytestDrawerLayout(): {
     id: `ship:${bp.id}` as const,
     shipId: bp.id,
     label: getPlayerHullMeta(bp.id).shortLabel,
-    rect: { x: panel.x + 8 + i * (shipW + shipGap), y: panel.y + 39, w: shipW, h: 10 },
+    rect: { x: panel.x + 8 + i * (shipW + shipGap), y: panel.y + 34, w: shipW, h: 10 },
   }));
 
   // 8 clean-room species spawners (2x4 grid)
@@ -582,9 +611,31 @@ export function getPlaytestDrawerLayout(): {
       id: `species:${species}` as const,
       species,
       label: SPECIES_SPECS[species].displayName.toUpperCase(),
-      rect: { x: panel.x + 8 + col * (spW + spGap), y: panel.y + 60 + row * 12, w: spW, h: 10 },
+      rect: { x: panel.x + 8 + col * (spW + spGap), y: panel.y + 52 + row * 11, w: spW, h: 10 },
     };
   });
+
+  // Wave 2D: Sector 8 Citadel Map, 3-Phase Sovereign Dreadnought, Surges, AI Fallback & Victory (2x4 grid)
+  const bossSpecs: readonly { readonly id: PlaytestDrawerButtonId; readonly label: string }[] = [
+    { id: 'boss_sec8_map', label: 'SEC 8 MAP' },
+    { id: 'boss_phase_1', label: 'BOSS P1' },
+    { id: 'boss_phase_2', label: 'BOSS P2' },
+    { id: 'boss_p2_surge', label: 'P2+SURGE' },
+    { id: 'boss_phase_3', label: 'BOSS P3' },
+    { id: 'boss_p3_surge', label: 'P3+SURGE' },
+    { id: 'boss_kill_crew', label: '0 BOSS CRW' },
+    { id: 'boss_victory', label: 'VICTORY' },
+  ];
+  const bossButtons = bossSpecs.map((s, i) => ({
+    id: s.id,
+    label: s.label,
+    rect: {
+      x: panel.x + 8 + (i % 4) * (spW + spGap),
+      y: panel.y + 82 + Math.floor(i / 4) * 11,
+      w: spW,
+      h: 10,
+    },
+  }));
 
   // Wave 2C: All 5 Environmental Hazards + Clear (1x6 row)
   const hzSpecs: readonly { readonly id: PlaytestDrawerButtonId; readonly label: string }[] = [
@@ -600,7 +651,7 @@ export function getPlaytestDrawerLayout(): {
   const hazardButtons = hzSpecs.map((s, i) => ({
     id: s.id,
     label: s.label,
-    rect: { x: panel.x + 8 + i * (hzW + hzGap), y: panel.y + 95, w: hzW, h: 11 },
+    rect: { x: panel.x + 8 + i * (hzW + hzGap), y: panel.y + 112, w: hzW, h: 10 },
   }));
 
   // Wave 2C: Blue-Option Event, Long-Range Scanner, Surrender, Sector Tree, Advance Sector (1x5 row)
@@ -616,7 +667,7 @@ export function getPlaytestDrawerLayout(): {
   const eventButtons = evSpecs.map((s, i) => ({
     id: s.id,
     label: s.label,
-    rect: { x: panel.x + 8 + i * (evW + evGap), y: panel.y + 109, w: evW, h: 11 },
+    rect: { x: panel.x + 8 + i * (evW + evGap), y: panel.y + 123, w: evW, h: 10 },
   }));
 
   // Wave 2B tactical system & species ability test triggers (2x4 compact grid)
@@ -635,7 +686,7 @@ export function getPlaytestDrawerLayout(): {
     label: s.label,
     rect: {
       x: panel.x + 8 + (i % 4) * (spW + spGap),
-      y: panel.y + 132 + Math.floor(i / 4) * 12,
+      y: panel.y + 142 + Math.floor(i / 4) * 11,
       w: spW,
       h: 10,
     },
@@ -660,7 +711,7 @@ export function getPlaytestDrawerLayout(): {
     label: s.label,
     rect: {
       x: panel.x + 8 + (i % 2) * (halfW + 6),
-      y: panel.y + 168 + Math.floor(i / 2) * 14,
+      y: panel.y + 172 + Math.floor(i / 2) * 13,
       w: halfW,
       h: 11,
     },
@@ -670,6 +721,7 @@ export function getPlaytestDrawerLayout(): {
     { id: 'open_hangar', label: 'HANGAR', rect: hangarButton },
     ...shipButtons,
     ...speciesButtons,
+    ...bossButtons,
     ...hazardButtons,
     ...eventButtons,
     ...tacticalButtons,
@@ -681,6 +733,7 @@ export function getPlaytestDrawerLayout(): {
     hangarButton,
     shipButtons,
     speciesButtons,
+    bossButtons,
     hazardButtons,
     eventButtons,
     tacticalButtons,

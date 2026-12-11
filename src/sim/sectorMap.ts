@@ -406,7 +406,7 @@ export function generateSectorMap(
     const isStart = idx === 0;
     const isExit = idx === rawCoords.length - 1;
     const hasStore = idx === 1 || (idx === 7 && (!isSector8 || category === 'friendly'));
-    const hasRepairStation = isSector8 && (idx === 5 || idx === 10);
+    const hasRepairStation = isSector8 && (idx === 5 || idx === 7 || idx === 10);
     const hasDistress = !hasRepairStation && (idx === 5 || idx === 9);
     const hasQuest = !isSector8 && idx === 8;
 

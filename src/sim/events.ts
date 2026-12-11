@@ -242,20 +242,20 @@ export const EVENT_CATALOG: readonly EventNodeSpec[] = [
   {
     id: SECTOR_8_EXIT_HOOK_EVENT_ID,
     category: 'special',
-    title: 'CITADEL ANCHOR // EXIT GATE',
+    title: 'CITADEL ANCHOR // DEFENSE PERIMETER',
     body: [
-      'YOUR CRUISER LOCKS ONTO THE FINAL SECTOR 8 CITADEL PERIMETER.',
-      'LONG-RANGE TELEMETRY READS THE SOVEREIGN DREADNOUGHT STAGING AHEAD.',
-      'WAVE 2D WILL ENGAGE THE 3-PHASE FLAGSHIP BOSS BATTLE AT THIS NODE.',
+      'YOUR CRUISER LOCKS ONTO THE FINAL SECTOR 8 CITADEL HEADQUARTERS.',
+      'THE SOVEREIGN DREADNOUGHT BREAKS THROUGH THE OUTER RING ON AN ATTACK VECTOR.',
+      'DESTROY ALL THREE PHASES BEFORE THE CITADEL ANCHOR FALLS.',
     ],
     hasShipContact: true,
     choices: [
       {
-        id: 'claim_wave2c_clear',
-        label: 'TRANSMIT CONCORD CIPHER & LOG SECTOR 8 ARRIVAL [FINISH].',
+        id: 'engage_flagship_phase_1',
+        label: 'INTERCEPT THE SOVEREIGN DREADNOUGHT [ENGAGE PHASE 1].',
         outcome: {
-          resultText: 'DISPATCH CONFIRMED. READY FOR WAVE 2D SOVEREIGN DREADNOUGHT ENGAGEMENT.',
-          triggerVictoryPreview: true,
+          resultText: 'WEAPONS HOT. ALL BATTERIES LOCKING ONTO SOVEREIGN DREADNOUGHT PHASE 1.',
+          combat: { hullId: 'flagship_phase_1' },
         },
       },
       {

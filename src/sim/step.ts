@@ -13,6 +13,8 @@ import {
   CREW_SKILL_XP_THRESHOLDS,
   DISPLAY_CONTRACT,
   ENGINE_DODGE_PCT_BY_POWER,
+  FLAGSHIP_ARTILLERY_BAYS,
+  FLAGSHIP_SPEC,
   HAZARD_TIMING_SPECS,
   HIT_RESOLUTION_INVARIANTS,
   MANNED_STATION_BONUSES,
@@ -53,9 +55,14 @@ import {
 import {
   CORSAIR_RAIDER_BLUEPRINT,
   ENEMY_HULL_POOL,
+  FLAGSHIP_BAY_ROOM_ID,
+  FLAGSHIP_PHASE_IDS,
   computeHitBoundary,
   computeShipLayoutOrigin,
   getDroneBlueprint,
+  getFlagshipBayForRoomId,
+  getFlagshipBayForWeaponId,
+  getFlagshipPhaseFromBlueprintId,
   getHardpointMuzzlePx,
   getHullBlueprint,
   getPlayerHullMeta,
@@ -63,6 +70,7 @@ import {
   getRoomRectPx,
   getTileFootPointPx,
   getWeaponBlueprint,
+  isFlagshipBlueprintId,
 } from './blueprints';
 import {
   buildCrewWaypoints,
@@ -102,9 +110,14 @@ import type {
   ActiveDroneEntity,
   BombFuseEntity,
   CloneQueueEntry,
+  FallenBoarderHonor,
+  FlagshipCampaignState,
+  FlagshipSurgeKind,
   HackingLinkState,
   MindControlBonus,
   PendingVolleyShot,
+  PersistedBossCrewEntry,
+  RunStatsState,
   ShipRuntimeMeta,
   SimEvent,
   SimState,
@@ -385,15 +398,808 @@ function delayFleetPursuit(state: SimState, jumps: number): SimState {
   };
 }
 
+const BASELINE_CREW_REPAIR_RATE_PER_SEC = 0.18;
+const FLAGSHIP_BASE_SIEGE_JUMPS = 3;
+const FLAGSHIP_SURGE_DRONE_DURATION_SEC = 10.0;
+const FLAGSHIP_PHASE3_LASER_SURGE_SHOTS = 7;
+
+export function createInactiveFlagshipState(): FlagshipCampaignState {
+  return {
+    phase: 1,
+    defeatedPhases: [],
+    beaconId: null,
+    baseBeaconId: null,
+    routeBeaconIds: [],
+    jumpsToBase: 0,
+    baseAssaultCountdown: null,
+    crewInitialized: false,
+    survivingCrew: [],
+    aiFallbackActive: false,
+    surgeTimerSec: 0,
+    surgeIntervalSec: 0,
+    surgeWarningRatio: 0,
+    surgeFlashSec: 0,
+    pendingSurgeKind: 'none',
+    nextPhase3Surge: 'laser_volley',
+    activeSurgeLabel: '',
+    activeSurgeTimerSec: 0,
+    surgeDroneExpireSec: 0,
+    maxOvershieldHp: 0,
+  };
+}
+
+export function createInitialRunStats(startingScrap: number): RunStatsState {
+  return {
+    sectorsCleared: 0,
+    shipsDefeated: 0,
+    scrapCollected: startingScrap,
+    beaconsExplored: 1,
+    crewLost: 0,
+    fallenBoardersOnVictory: [],
+    victoryScore: 0,
+    defeatReason: null,
+  };
+}
+
+export function computeVictoryScore(stats: RunStatsState, difficulty: DifficultyId): number {
+  const diffMult = difficulty === 'veteran' ? 1.5 : difficulty === 'standard' ? 1.25 : 1.0;
+  const raw =
+    stats.scrapCollected +
+    stats.beaconsExplored * 10 +
+    stats.shipsDefeated * 25 +
+    stats.sectorsCleared * 100 +
+    500;
+  return Math.max(500, Math.round(raw * diffMult));
+}
+
+function findBeaconShortestPath(map: SectorMapState, startId: string, goalId: string): readonly string[] {
+  if (startId === goalId) return [startId];
+  const byId = new Map(map.nodes.map((n) => [n.id, n]));
+  const queue: string[] = [startId];
+  const parent = new Map<string, string | null>([[startId, null]]);
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    if (cur === goalId) break;
+    const node = byId.get(cur);
+    if (!node) continue;
+    for (const nb of node.neighborIds) {
+      if (!parent.has(nb)) {
+        parent.set(nb, cur);
+        queue.push(nb);
+      }
+    }
+  }
+  if (!parent.has(goalId)) return [startId, goalId];
+  const path: string[] = [];
+  let cursor: string | null = goalId;
+  while (cursor !== null) {
+    path.unshift(cursor);
+    cursor = parent.get(cursor) ?? null;
+  }
+  return path;
+}
+
+function initFlagshipForSector8(map: SectorMapState): FlagshipCampaignState {
+  const baseNode = map.nodes.find((n) => n.isExit) ?? map.nodes[map.nodes.length - 1]!;
+  const preferredStart =
+    map.nodes.find((n) => n.id.endsWith('_b4') && !n.hasRepairStation && !n.hasStore && !n.isStart && !n.isExit) ??
+    map.nodes.find((n) => n.x >= 240 && n.x <= 320 && !n.hasRepairStation && !n.hasStore) ??
+    map.nodes.find((n) => !n.isStart && !n.isExit) ??
+    baseNode;
+  const routeBeaconIds = findBeaconShortestPath(map, preferredStart.id, baseNode.id);
+  const startId = routeBeaconIds[0] ?? baseNode.id;
+  const jumpsToBase = Math.max(0, routeBeaconIds.length - 1);
+  return {
+    ...createInactiveFlagshipState(),
+    phase: 1,
+    beaconId: startId,
+    baseBeaconId: baseNode.id,
+    routeBeaconIds,
+    jumpsToBase,
+    baseAssaultCountdown: startId === baseNode.id ? FLAGSHIP_BASE_SIEGE_JUMPS : null,
+  };
+}
+
+function advanceFlagshipOnSector8Jump(
+  flagship: FlagshipCampaignState,
+): { readonly flagship: FlagshipCampaignState; readonly baseDestroyed: boolean } {
+  if (!flagship.beaconId || !flagship.baseBeaconId || flagship.defeatedPhases.includes(3)) {
+    return { flagship, baseDestroyed: false };
+  }
+  if (flagship.beaconId === flagship.baseBeaconId) {
+    const nextCd = (flagship.baseAssaultCountdown ?? FLAGSHIP_BASE_SIEGE_JUMPS) - 1;
+    if (nextCd <= 0) {
+      return {
+        flagship: { ...flagship, jumpsToBase: 0, baseAssaultCountdown: 0 },
+        baseDestroyed: true,
+      };
+    }
+    return {
+      flagship: { ...flagship, jumpsToBase: 0, baseAssaultCountdown: nextCd },
+      baseDestroyed: false,
+    };
+  }
+  const route = flagship.routeBeaconIds;
+  const curIdx = route.indexOf(flagship.beaconId);
+  const nextIdx = curIdx >= 0 ? Math.min(route.length - 1, curIdx + 1) : route.length - 1;
+  const nextBeaconId = route[nextIdx] ?? flagship.baseBeaconId;
+  const arrivedAtBase = nextBeaconId === flagship.baseBeaconId;
+  const jumpsToBase = arrivedAtBase ? 0 : Math.max(1, route.length - 1 - nextIdx);
+  return {
+    flagship: {
+      ...flagship,
+      beaconId: nextBeaconId,
+      jumpsToBase,
+      baseAssaultCountdown: arrivedAtBase ? FLAGSHIP_BASE_SIEGE_JUMPS : null,
+    },
+    baseDestroyed: false,
+  };
+}
+
+function relocateFlagshipAfterPhaseDefeat(
+  map: SectorMapState,
+  flagship: FlagshipCampaignState,
+  nextPhase: 2 | 3,
+): FlagshipCampaignState {
+  const baseId = flagship.baseBeaconId ?? map.nodes.find((n) => n.isExit)?.id ?? map.nodes[map.nodes.length - 1]!.id;
+  const curId = flagship.beaconId ?? map.currentBeaconId;
+  const baseNode = map.nodes.find((n) => n.id === baseId);
+  const curIdx = flagship.routeBeaconIds.indexOf(curId);
+  let targetId = baseId;
+  if (curId !== baseId && curIdx >= 0 && curIdx + 1 < flagship.routeBeaconIds.length) {
+    targetId = flagship.routeBeaconIds[curIdx + 1]!;
+  } else if (curId === baseId && baseNode) {
+    // Bounce 1 hop off the Citadel Base so the player gets a clean pursuit jump (or quick repair detour)
+    targetId =
+      baseNode.neighborIds.find((id) => !map.nodes.find((n) => n.id === id)?.hasRepairStation && id !== map.currentBeaconId) ??
+      baseNode.neighborIds[0] ??
+      baseId;
+  }
+  const routeBeaconIds = findBeaconShortestPath(map, targetId, baseId);
+  const atBase = targetId === baseId;
+  return {
+    ...flagship,
+    phase: nextPhase,
+    beaconId: targetId,
+    baseBeaconId: baseId,
+    routeBeaconIds,
+    jumpsToBase: atBase ? 0 : Math.max(1, routeBeaconIds.length - 1),
+    baseAssaultCountdown: atBase ? (flagship.baseAssaultCountdown ?? FLAGSHIP_BASE_SIEGE_JUMPS) : null,
+    surgeTimerSec: 0,
+    surgeIntervalSec: 0,
+    surgeWarningRatio: 0,
+    surgeFlashSec: 0,
+    pendingSurgeKind: 'none',
+    activeSurgeLabel: '',
+    activeSurgeTimerSec: 0,
+    surgeDroneExpireSec: 0,
+    maxOvershieldHp: FLAGSHIP_SPEC.phases[nextPhase - 1]!.overshieldHp,
+  };
+}
+
+function initFlagshipSurgeCycle(
+  phase: 1 | 2 | 3,
+  nextPhase3Surge: 'laser_volley' | 'super_shield',
+  initialRng: SimRngState,
+): {
+  readonly timerSec: number;
+  readonly intervalSec: number;
+  readonly warningRatio: number;
+  readonly pendingSurgeKind: FlagshipSurgeKind;
+  readonly rng: SimRngState;
+} {
+  const spec = FLAGSHIP_SPEC.phases[phase - 1]!;
+  if (spec.surgeKind === 'none' || !spec.surgeIntervalSec) {
+    return { timerSec: 0, intervalSec: 0, warningRatio: 0, pendingSurgeKind: 'none', rng: initialRng };
+  }
+  const [minS, maxS] = spec.surgeIntervalSec;
+  const rolled = nextInt(initialRng, Math.round(minS * 10), Math.round(maxS * 10));
+  const intervalSec = rolled.value / 10;
+  const pendingSurgeKind: FlagshipSurgeKind =
+    spec.surgeKind === 'drone_overload' ? 'drone_overload' : nextPhase3Surge;
+  return {
+    timerSec: intervalSec,
+    intervalSec,
+    warningRatio: 0,
+    pendingSurgeKind,
+    rng: rolled.rng,
+  };
+}
+
+function repositionShipForMode(ship: ShipRenderSnapshot, isBoss: boolean): ShipRenderSnapshot {
+  const bp = getHullBlueprint(ship.blueprintId);
+  const nextOrigin = computeShipLayoutOrigin(ship.side, bp, isBoss);
+  const dx = nextOrigin.x - ship.originX;
+  const dy = nextOrigin.y - ship.originY;
+  const boundary = computeHitBoundary(ship.side, bp, nextOrigin.x, nextOrigin.y, isBoss);
+  if (dx === 0 && dy === 0) {
+    return { ...ship, boundary };
+  }
+  return {
+    ...ship,
+    originX: nextOrigin.x,
+    originY: nextOrigin.y,
+    boundary,
+    crew: ship.crew.map((c) => ({
+      ...c,
+      pos: {
+        prevX: c.pos.prevX + dx,
+        prevY: c.pos.prevY + dy,
+        x: c.pos.x + dx,
+        y: c.pos.y + dy,
+      },
+      pathWaypoints: c.pathWaypoints.map((pt) => ({ x: pt.x + dx, y: pt.y + dy })),
+    })),
+  };
+}
+
+function snapshotSurvivingBossCrew(
+  state: SimState,
+  nextPhase: 2 | 3,
+): readonly PersistedBossCrewEntry[] {
+  const nextBp = getHullBlueprint(FLAGSHIP_PHASE_IDS[nextPhase]);
+  const validRoomIds = new Set(nextBp.rooms.map((r) => r.id));
+  const livingAboardEnemy = state.enemy
+    ? state.enemy.crew.filter((c) => c.owner === 'enemy' && c.hp > 0)
+    : [];
+  const livingBoardingPlayer = state.player.crew.filter((c) => c.owner === 'enemy' && c.hp > 0);
+  const combined: PersistedBossCrewEntry[] = [];
+  for (const c of livingAboardEnemy) {
+    // Crew isolated inside a sheared-off wing bay are lost with the detached section
+    if ((nextPhase === 2 && c.roomId === FLAGSHIP_BAY_ROOM_ID.tri_ion) || (nextPhase === 3 && c.roomId === FLAGSHIP_BAY_ROOM_ID.lance_beam)) {
+      continue;
+    }
+    const mappedRoom = nextPhase === 3 && c.roomId === 2 ? 1 : validRoomIds.has(c.roomId) ? c.roomId : 3;
+    combined.push({ id: c.id, callsign: c.callsign, species: c.species, roomId: mappedRoom });
+  }
+  for (const c of livingBoardingPlayer) {
+    combined.push({ id: c.id, callsign: c.callsign, species: c.species, roomId: validRoomIds.has(3) ? 3 : 0 });
+  }
+  return combined;
+}
+
+function getBossArtillerySystemForWeapon(
+  ship: ShipRenderSnapshot,
+  weaponBlueprintId: string,
+): SystemSlotState | undefined {
+  const bayId = getFlagshipBayForWeaponId(weaponBlueprintId);
+  if (!bayId) return undefined;
+  const roomId = FLAGSHIP_BAY_ROOM_ID[bayId];
+  return ship.systems.find((s) => s.roomId === roomId);
+}
+
+function countAliveEnemyCrew(state: SimState, enemy: ShipRenderSnapshot | null): number {
+  if (!enemy) return 0;
+  return (
+    enemy.crew.filter((c) => c.owner === 'enemy' && c.hp > 0).length +
+    state.player.crew.filter((c) => c.owner === 'enemy' && c.hp > 0).length +
+    state.cloneQueue.enemy.length
+  );
+}
+
+function syncFlagshipAiFallback(state: SimState, events: SimEvent[]): SimState {
+  const enemy = state.enemy;
+  if (!enemy || enemy.hull <= 0 || !isFlagshipBlueprintId(enemy.blueprintId)) return state;
+  const alive = countAliveEnemyCrew(state, enemy);
+  if (alive > 0 || enemy.aiFallbackActive) return state;
+  const updatedEnemy = reconcileShipDerived({ ...enemy, aiFallbackActive: true }, state.hazard, false);
+  const phase = getFlagshipPhaseFromBlueprintId(enemy.blueprintId) ?? state.flagship.phase;
+  const center = updatedEnemy.boundary.shieldEllipse;
+  let next: SimState = {
+    ...state,
+    enemy: updatedEnemy,
+    flagship: { ...state.flagship, aiFallbackActive: true, crewInitialized: true, survivingCrew: [] },
+  };
+  next = withEffect(next, 'ion_spark', center.cx, center.cy - 16, '', '#5aa9ff', 0.65);
+  next = withEffect(next, 'text', center.cx - 18, center.cy - 48, 'AI PROTOCOL ONLINE', '#6be3ff', 1.6);
+  events.push({ tick: next.tick, kind: 'flagship_ai_fallback', detail: `phase${phase}:engaged` });
+  return setBanner(next, 'BOSS CREW ELIMINATED — AUTOMATED AI MODE ENGAGED (AUTO-REPAIR + EVADE)', 4.2);
+}
+
+function finalizeRunVictory(state: SimState, events: SimEvent[], detail: string, bonusScrap: number = 100): SimState {
+  const fallenBoarders: FallenBoarderHonor[] = state.enemy
+    ? state.enemy.crew
+        .filter((c) => c.owner === 'player' && c.hp > 0)
+        .map((c) => ({ callsign: c.callsign, species: c.species }))
+    : [];
+  const nextScrap = state.scrap + bonusScrap;
+  const baseStats: RunStatsState = {
+    ...state.runStats,
+    sectorsCleared: SECTOR_ECONOMY_SPEC.totalSectors,
+    shipsDefeated: state.runStats.shipsDefeated + 1,
+    scrapCollected: state.runStats.scrapCollected + bonusScrap,
+    crewLost: state.runStats.crewLost + fallenBoarders.length,
+    fallenBoardersOnVictory: fallenBoarders,
+    defeatReason: null,
+  };
+  const runStats: RunStatsState = {
+    ...baseStats,
+    victoryScore: computeVictoryScore(baseStats, state.difficulty),
+  };
+  const defeatedPhases = Array.from(new Set([...state.flagship.defeatedPhases, 1, 2, 3] as const)).sort() as (1 | 2 | 3)[];
+  events.push({ tick: state.tick, kind: 'campaign_victory', detail: `${detail}:score=${runStats.victoryScore}:sacrifice=${fallenBoarders.length}` });
+  return setBanner(
+    {
+      ...state,
+      sectorIndex: SECTOR_ECONOMY_SPEC.totalSectors - 1,
+      mode: 'victory',
+      isBossEncounter: false,
+      paused: true,
+      speed: 0,
+      scrap: nextScrap,
+      enemy: null,
+      victoryReward: null,
+      surrenderOffer: null,
+      activeEvent: null,
+      activeDrones: [],
+      hackingState: { player: null, enemy: null },
+      projectiles: [],
+      bombs: [],
+      beams: [],
+      pendingVolleyShots: [],
+      selectedWeaponSlot: null,
+      activeTargetMode: 'none',
+      player: repositionShipForMode(state.player, false),
+      flagship: {
+        ...state.flagship,
+        phase: 3,
+        defeatedPhases,
+        surgeWarningRatio: 0,
+        surgeFlashSec: 0,
+        activeSurgeTimerSec: 0,
+        surgeDroneExpireSec: 0,
+      },
+      runStats,
+    },
+    'VICTORY — SOVEREIGN DREADNOUGHT DESTROYED!',
+    6.0,
+  );
+}
+
+export function spawnFlagshipPhase(
+  state: SimState,
+  phase: 1 | 2 | 3,
+  opts?: { readonly preserveCrew?: boolean; readonly applyCloneJumpHeal?: boolean },
+  events: SimEvent[] = [],
+): SimState {
+  const sec8Index = SECTOR_ECONOMY_SPEC.totalSectors - 1;
+  let working = state;
+  if (working.sectorIndex !== sec8Index || !working.flagship.baseBeaconId) {
+    const sec8Node = working.sectorTree.nodes.find((n) => n.col === sec8Index) ?? {
+      id: 'sec_7_0',
+      col: sec8Index,
+      row: 0,
+      x: 544,
+      y: 178,
+      category: 'hostile' as const,
+      faction: 'directorate' as const,
+      displayName: 'CITADEL CORE',
+      visited: true,
+      nextIds: [],
+    };
+    const gen = generateSectorMap(sec8Index, working.rng, sec8Node);
+    const updatedTree = working.sectorTree.nodes.map((n) => ({
+      ...n,
+      visited: n.visited || n.id === sec8Node.id,
+    }));
+    const initBoss = initFlagshipForSector8(gen.map);
+    working = {
+      ...working,
+      sectorIndex: sec8Index,
+      sectorCategory: gen.category,
+      sectorTree: { currentNodeId: sec8Node.id, nodes: updatedTree },
+      sectorMap: gen.map,
+      beaconIntelById: gen.intelById,
+      rng: gen.rng,
+      flagship: initBoss,
+    };
+  }
+
+  const base = resetPlayerForNewBeacon(
+    { ...working, sectorIndex: sec8Index, hazard: 'none', store: null, isBossEncounter: true },
+    opts?.applyCloneJumpHeal ?? false,
+  );
+  const player = repositionShipForMode(base.player, true);
+  const phaseSpec = FLAGSHIP_SPEC.phases[phase - 1]!;
+  const bossBp = getHullBlueprint(FLAGSHIP_PHASE_IDS[phase]);
+  const shieldLevel = base.difficulty === 'recruit' ? phaseSpec.shieldsRecruit : phaseSpec.shieldsStandard;
+  const rawBoss = buildShipFromBlueprint('enemy', bossBp, true);
+
+  // Override shield cap for Recruit difficulty and optionally restore persisted surviving crew across phases
+  const systems = rawBoss.systems.map((s) =>
+    s.id === 'shields'
+      ? { ...s, level: shieldLevel, reactorPower: shieldLevel }
+      : s,
+  );
+
+  let crew = rawBoss.crew;
+  let aiFallbackActive = false;
+  if (opts?.preserveCrew && working.flagship.crewInitialized) {
+    aiFallbackActive = working.flagship.aiFallbackActive || working.flagship.survivingCrew.length === 0;
+    const occupied = new Map<number, number[]>();
+    crew = working.flagship.survivingCrew.map((entry) => {
+      const room = bossBp.rooms.find((r) => r.id === entry.roomId) ?? bossBp.rooms[0]!;
+      const used = occupied.get(room.id) ?? [];
+      const tileIndex = pickFreeTileInRoom(room, used, true);
+      used.push(tileIndex);
+      occupied.set(room.id, used);
+      const pt = getTileFootPointPx(rawBoss.originX, rawBoss.originY, room, tileIndex);
+      const spec = SPECIES_SPECS[entry.species];
+      return {
+        id: entry.id,
+        callsign: entry.callsign,
+        species: entry.species,
+        owner: 'enemy',
+        aboardShip: 'enemy',
+        mindControlledSec: 0,
+        hp: spec.maxHp,
+        maxHp: spec.maxHp,
+        roomId: room.id,
+        tileIndex,
+        pos: { prevX: pt.x, prevY: pt.y, x: pt.x, y: pt.y },
+        facing: 'w',
+        action: 'idle',
+        pathWaypoints: [],
+        stunSec: 0,
+        abilityCooldownSec: 0,
+        xp: { piloting: 0, engines: 0, shields: 0, weapons: 0, repair: 0, combat: 0 },
+      };
+    });
+  }
+
+  const startBubbles = Math.floor(shieldLevel / ACTIVE_SYSTEM_TIMINGS.shields.barsPerBubble);
+  const boss = reconcileShipDerived(
+    {
+      ...rawBoss,
+      systems,
+      crew,
+      shieldBubbles: startBubbles,
+      maxShieldBubbles: startBubbles,
+      overshieldHp: phaseSpec.overshieldHp,
+      aiFallbackActive,
+    },
+    'none',
+    true,
+  );
+
+  const nextP3Surge: 'laser_volley' | 'super_shield' = 'laser_volley';
+  const surgeCycle = initFlagshipSurgeCycle(phase, nextP3Surge, base.rng);
+  const defeatedPhases = (phase === 1 ? [] : phase === 2 ? [1] : [1, 2]) as (1 | 2 | 3)[];
+
+  let next: SimState = {
+    ...base,
+    player,
+    enemy: boss,
+    isBossEncounter: true,
+    mode: 'combat',
+    paused: false,
+    speed: base.activeSpeed,
+    surrenderOffered: true, // Flagship never offers surrender
+    surrenderOffer: null,
+    rng: surgeCycle.rng,
+    flagship: {
+      ...working.flagship,
+      phase,
+      defeatedPhases: opts?.preserveCrew ? working.flagship.defeatedPhases : defeatedPhases,
+      crewInitialized: true,
+      survivingCrew: crew.map((c) => ({ id: c.id, callsign: c.callsign, species: c.species, roomId: c.roomId })),
+      aiFallbackActive,
+      surgeTimerSec: surgeCycle.timerSec,
+      surgeIntervalSec: surgeCycle.intervalSec,
+      surgeWarningRatio: 0,
+      surgeFlashSec: 0,
+      pendingSurgeKind: surgeCycle.pendingSurgeKind,
+      nextPhase3Surge: nextP3Surge,
+      activeSurgeLabel: '',
+      activeSurgeTimerSec: 0,
+      surgeDroneExpireSec: 0,
+      maxOvershieldHp: phaseSpec.overshieldHp,
+    },
+  };
+
+  // Phase 2 immediately deploys its Boarding + Combat + Defense drone suite
+  if (phase === 2 && next.enemy) {
+    for (const dSlot of next.enemy.drones) {
+      next = setDroneSlotPower(next, 'enemy', dSlot.slotIndex, true, events);
+    }
+  }
+
+  const phaseTag =
+    phase === 1
+      ? '4 ARTILLERY BAYS // CLOAK + HACK'
+      : phase === 2
+        ? 'UPPER WING SHEARED // DRONE OVERLOAD'
+        : 'CORE POD // 12HP SUPER-SHIELD + TELEPORT + MC';
+  events.push({ tick: next.tick, kind: 'flagship_engage', detail: `phase${phase}:crew=${crew.length}:ai=${aiFallbackActive ? 1 : 0}` });
+  return setBanner(
+    recomputeRoomVisibility(next),
+    `BOSS PHASE ${phase}/3: SOVEREIGN DREADNOUGHT — ${phaseTag}`,
+    4.5,
+  );
+}
+
+function triggerFlagshipSurgeNow(
+  state: SimState,
+  forcedKind?: 'drone_overload' | 'laser_volley' | 'super_shield',
+  events: SimEvent[] = [],
+): SimState {
+  const enemy = state.enemy;
+  if (!enemy || enemy.hull <= 0 || !isFlagshipBlueprintId(enemy.blueprintId)) return state;
+  const phase = getFlagshipPhaseFromBlueprintId(enemy.blueprintId);
+  if (!phase || phase === 1) return state;
+
+  const surgeKind: 'drone_overload' | 'laser_volley' | 'super_shield' =
+    forcedKind ?? (phase === 2 ? 'drone_overload' : state.flagship.nextPhase3Surge);
+  const center = enemy.boundary.shieldEllipse;
+  let cur = state;
+
+  if (surgeKind === 'drone_overload') {
+    const surgeLoadout = ['combat_1', 'beam_1', 'combat_2', 'beam_1'] as const;
+    const keptDrones = cur.activeDrones.filter((d) => !d.isSurgeDrone);
+    const spawned: ActiveDroneEntity[] = [];
+    let nextId = cur.nextEntityId;
+    const pe = cur.player.boundary.shieldEllipse;
+    surgeLoadout.forEach((bpId, idx) => {
+      const ang = (idx / surgeLoadout.length) * Math.PI * 2 + 0.45;
+      const rx = pe.rx + 12;
+      const ry = pe.ry + 10;
+      const x = pe.cx + Math.cos(ang) * rx;
+      const y = pe.cy + Math.sin(ang) * ry;
+      spawned.push({
+        id: nextId,
+        owner: 'enemy',
+        slotIndex: -1,
+        blueprintId: bpId,
+        kind: 'orbital',
+        orbitTargetShip: 'player',
+        angleRad: ang,
+        aboardShip: 'enemy',
+        roomId: 0,
+        tileIndex: 0,
+        pathWaypoints: [],
+        hp: 40,
+        maxHp: 40,
+        action: 'orbit',
+        pos: { prevX: x, prevY: y, x, y },
+        targetPoint: null,
+        vx: 0,
+        vy: 0,
+        cooldownSec: 0.45 + idx * 0.22,
+        fireFlashSec: 0.35,
+        hullRepairsRemaining: 0,
+        facing: Math.sin(ang) >= 0 ? 'w' : 'e',
+        isSurgeDrone: true,
+      });
+      nextId += 1;
+    });
+    const nextCycle = initFlagshipSurgeCycle(2, cur.flagship.nextPhase3Surge, cur.rng);
+    cur = {
+      ...cur,
+      rng: nextCycle.rng,
+      nextEntityId: nextId,
+      activeDrones: [...keptDrones, ...spawned],
+      screenShakeTimerSec: Math.max(cur.screenShakeTimerSec, 0.35),
+      flagship: {
+        ...cur.flagship,
+        surgeTimerSec: nextCycle.timerSec,
+        surgeIntervalSec: nextCycle.intervalSec,
+        surgeWarningRatio: 0,
+        surgeFlashSec: 0.72,
+        pendingSurgeKind: 'drone_overload',
+        activeSurgeLabel: 'DRONE POWER SURGE ACTIVE',
+        activeSurgeTimerSec: FLAGSHIP_SURGE_DRONE_DURATION_SEC,
+        surgeDroneExpireSec: FLAGSHIP_SURGE_DRONE_DURATION_SEC,
+      },
+    };
+    cur = withEffect(cur, 'text', center.cx - 18, center.cy - 68, 'DRONE SURGE!', '#ff7b3b', 1.4);
+    events.push({ tick: cur.tick, kind: 'flagship_surge', detail: `phase2:drone_overload:${spawned.length}` });
+    return setBanner(cur, 'POWER SURGE: 4 OVERLOAD DRONES DEPLOYED FOR 10S!', 3.6);
+  }
+
+  if (surgeKind === 'laser_volley') {
+    const playerBp = getHullBlueprint(cur.player.blueprintId);
+    const rooms = playerBp.rooms;
+    let rng = cur.rng;
+    let nextId = cur.nextEntityId;
+    const projectiles = [...cur.projectiles];
+    const pending = [...cur.pendingVolleyShots];
+    for (let i = 0; i < FLAGSHIP_PHASE3_LASER_SURGE_SHOTS; i += 1) {
+      const pick = nextInt(rng, 0, Math.max(0, rooms.length - 1));
+      rng = pick.rng;
+      const room = rooms[pick.value] ?? rooms[0]!;
+      const targetPt = getRoomCenterPx(cur.player.originX, cur.player.originY, room);
+      const originX = enemy.originX + 16 - (i % 3) * 14;
+      const originY = center.cy + (i - 3) * 16;
+      if (i < 3) {
+        const dx = targetPt.x - originX;
+        const dy = targetPt.y - originY;
+        const dist = Math.hypot(dx, dy) || 1;
+        const speed = 250;
+        projectiles.push({
+          id: nextId,
+          sourceSide: 'enemy',
+          targetSide: 'player',
+          family: 'laser',
+          spriteSlotId: 'proj_laser_bolt',
+          cosmeticOnly: false,
+          pos: { prevX: originX, prevY: originY, x: originX, y: originY },
+          vx: (dx / dist) * speed,
+          vy: (dy / dist) * speed,
+          targetRoomId: room.id,
+          targetPoint: targetPt,
+          shieldPierce: 0,
+          hullDamage: 1,
+          systemDamage: 1,
+          ionDamage: 0,
+          crewDamageHp: 15,
+          fireChancePct: 10,
+          breachChancePct: 0,
+          stunChancePct: 0,
+          stunSec: 0,
+          emptyRoomDoubleHull: false,
+          interceptable: false,
+          crossedHitPlane: false,
+          dodged: false,
+        });
+        nextId += 1;
+      } else {
+        pending.push({
+          fireAtTick: cur.tick + (i - 2) * 5,
+          sourceSide: 'enemy',
+          targetSide: 'player',
+          slotIndex: i % Math.max(1, enemy.weapons.length),
+          blueprintId: 'boss_tri_pulse',
+          targetRoomId: room.id,
+          targetPoint: targetPt,
+          cosmeticOnly: false,
+        });
+      }
+    }
+    const nextPhase3Surge: 'laser_volley' | 'super_shield' = 'super_shield';
+    const nextCycle = initFlagshipSurgeCycle(3, nextPhase3Surge, rng);
+    cur = {
+      ...cur,
+      rng: nextCycle.rng,
+      nextEntityId: nextId,
+      projectiles,
+      pendingVolleyShots: pending,
+      screenShakeTimerSec: Math.max(cur.screenShakeTimerSec, 0.35),
+      flagship: {
+        ...cur.flagship,
+        surgeTimerSec: nextCycle.timerSec,
+        surgeIntervalSec: nextCycle.intervalSec,
+        surgeWarningRatio: 0,
+        surgeFlashSec: 0.68,
+        pendingSurgeKind: nextCycle.pendingSurgeKind,
+        nextPhase3Surge,
+        activeSurgeLabel: `LASER VOLLEY SURGE (${FLAGSHIP_PHASE3_LASER_SURGE_SHOTS}X)!`,
+        activeSurgeTimerSec: 3.6,
+      },
+    };
+    cur = withEffect(cur, 'text', center.cx - 18, center.cy - 68, 'LASER SURGE 7X!', '#ff4f4f', 1.4);
+    events.push({ tick: cur.tick, kind: 'flagship_surge', detail: `phase3:laser_volley:${FLAGSHIP_PHASE3_LASER_SURGE_SHOTS}` });
+    return setBanner(cur, 'POWER SURGE: 7-BOLT LASER VOLLEY INBOUND — CLOAK OR BRACE!', 3.6);
+  }
+
+  // Phase 3 Super-Shield Barrier regeneration surge
+  const maxSs = FLAGSHIP_SPEC.phases[2]!.overshieldHp;
+  const restored = Math.max(0, maxSs - enemy.overshieldHp);
+  const nextPhase3Surge: 'laser_volley' | 'super_shield' = 'laser_volley';
+  const nextCycle = initFlagshipSurgeCycle(3, nextPhase3Surge, cur.rng);
+  cur = {
+    ...cur,
+    rng: nextCycle.rng,
+    enemy: { ...enemy, overshieldHp: maxSs },
+    screenShakeTimerSec: Math.max(cur.screenShakeTimerSec, 0.22),
+    flagship: {
+      ...cur.flagship,
+      surgeTimerSec: nextCycle.timerSec,
+      surgeIntervalSec: nextCycle.intervalSec,
+      surgeWarningRatio: 0,
+      surgeFlashSec: 0.7,
+      pendingSurgeKind: nextCycle.pendingSurgeKind,
+      nextPhase3Surge,
+      activeSurgeLabel: `SUPER-SHIELD RECHARGED (${maxSs}/${maxSs})`,
+      activeSurgeTimerSec: 3.6,
+      maxOvershieldHp: maxSs,
+    },
+  };
+  cur = withEffect(cur, 'shield_ripple', center.cx - 18, center.cy, '', '#7ae868', 0.55, { flipX: true });
+  cur = withEffect(cur, 'shield_ripple', center.cx + 18, center.cy, '', '#7ae868', 0.55, { flipX: false });
+  cur = withEffect(cur, 'text', center.cx - 18, center.cy - 68, restored > 0 ? `SUPER-SHIELD +${restored}` : 'SUPER-SHIELD FULL', '#7ae868', 1.4);
+  events.push({ tick: cur.tick, kind: 'flagship_surge', detail: `phase3:super_shield:${maxSs}` });
+  return setBanner(cur, `POWER SURGE: SOVEREIGN SUPER-SHIELD RESTORED (${maxSs}/${maxSs})!`, 3.6);
+}
+
+function tickFlagshipSurge(state: SimState, events: SimEvent[]): SimState {
+  const enemy = state.enemy;
+  if (!enemy || enemy.hull <= 0 || !isFlagshipBlueprintId(enemy.blueprintId)) {
+    return state;
+  }
+  const phase = getFlagshipPhaseFromBlueprintId(enemy.blueprintId);
+  if (!phase || phase === 1) return state;
+
+  const spec = FLAGSHIP_SPEC.phases[phase - 1]!;
+  let fg = state.flagship;
+  let activeDrones = state.activeDrones;
+
+  const surgeFlashSec = Math.max(0, fg.surgeFlashSec - DT);
+  const activeSurgeTimerSec = Math.max(0, fg.activeSurgeTimerSec - DT);
+  let activeSurgeLabel = activeSurgeTimerSec > 0 ? fg.activeSurgeLabel : '';
+  let surgeDroneExpireSec = fg.surgeDroneExpireSec;
+  if (surgeDroneExpireSec > 0) {
+    surgeDroneExpireSec = Math.max(0, surgeDroneExpireSec - DT);
+    if (surgeDroneExpireSec <= 0) {
+      activeDrones = activeDrones.filter((d) => !d.isSurgeDrone);
+      if (fg.pendingSurgeKind === 'drone_overload') activeSurgeLabel = '';
+    }
+  }
+
+  let rng = state.rng;
+  let surgeTimerSec = fg.surgeTimerSec;
+  let surgeIntervalSec = fg.surgeIntervalSec;
+  let pendingSurgeKind = fg.pendingSurgeKind;
+  if (surgeIntervalSec <= 0 || pendingSurgeKind === 'none') {
+    const cyc = initFlagshipSurgeCycle(phase, fg.nextPhase3Surge, rng);
+    rng = cyc.rng;
+    surgeTimerSec = cyc.timerSec;
+    surgeIntervalSec = cyc.intervalSec;
+    pendingSurgeKind = cyc.pendingSurgeKind;
+  }
+
+  surgeTimerSec -= DT;
+  if (surgeTimerSec <= 0) {
+    const pre: SimState = {
+      ...state,
+      rng,
+      activeDrones,
+      flagship: {
+        ...fg,
+        surgeTimerSec: 0,
+        surgeIntervalSec,
+        surgeWarningRatio: 1,
+        surgeFlashSec,
+        pendingSurgeKind,
+        activeSurgeLabel,
+        activeSurgeTimerSec,
+        surgeDroneExpireSec,
+      },
+    };
+    const kind = pendingSurgeKind === 'none' ? (phase === 2 ? 'drone_overload' : fg.nextPhase3Surge) : pendingSurgeKind;
+    return triggerFlagshipSurgeNow(pre, kind, events);
+  }
+
+  const surgeWarningRatio =
+    spec.surgeWarningSec > 0 && surgeTimerSec <= spec.surgeWarningSec
+      ? clamp((spec.surgeWarningSec - surgeTimerSec) / spec.surgeWarningSec, 0, 1)
+      : 0;
+  fg = {
+    ...fg,
+    surgeTimerSec,
+    surgeIntervalSec,
+    surgeWarningRatio,
+    surgeFlashSec,
+    pendingSurgeKind,
+    activeSurgeLabel,
+    activeSurgeTimerSec,
+    surgeDroneExpireSec,
+  };
+  return { ...state, rng, activeDrones, flagship: fg };
+}
+
 function enterSectorNode(state: SimState, targetNode: SectorTreeNode, fuelCost: number): SimState {
   const generated = generateSectorMap(targetNode.col, state.rng, targetNode);
   const updatedTreeNodes = state.sectorTree.nodes.map((n) => ({
     ...n,
     visited: n.visited || n.id === targetNode.id,
   }));
+  const isSector8 = targetNode.col >= SECTOR_ECONOMY_SPEC.totalSectors - 1;
+  const flagship = isSector8 ? initFlagshipForSector8(generated.map) : createInactiveFlagshipState();
+  const sectorsCleared = Math.max(state.runStats.sectorsCleared, targetNode.col);
   const clean = resetPlayerForNewBeacon(
     {
       ...state,
+      isBossEncounter: false,
       fuel: Math.max(0, state.fuel - fuelCost),
       sectorIndex: targetNode.col,
       sectorCategory: generated.category,
@@ -406,6 +1212,8 @@ function enterSectorNode(state: SimState, targetNode: SectorTreeNode, fuelCost: 
       sectorTree: { currentNodeId: targetNode.id, nodes: updatedTreeNodes },
       sectorMap: generated.map,
       beaconIntelById: generated.intelById,
+      flagship,
+      runStats: { ...state.runStats, sectorsCleared },
       rng: generated.rng,
     },
     true,
@@ -413,10 +1221,13 @@ function enterSectorNode(state: SimState, targetNode: SectorTreeNode, fuelCost: 
   return setBanner(
     {
       ...clean,
+      player: repositionShipForMode(clean.player, false),
       mode: 'sector_map',
     },
-    `ENTERED SECTOR ${targetNode.col + 1}: ${targetNode.displayName} [${targetNode.category.toUpperCase()}]`,
-    3.4,
+    isSector8
+      ? `SECTOR 8 CITADEL: INTERCEPT SOVEREIGN DREADNOUGHT (${flagship.jumpsToBase}J TO BASE)!`
+      : `ENTERED SECTOR ${targetNode.col + 1}: ${targetNode.displayName} [${targetNode.category.toUpperCase()}]`,
+    3.6,
   );
 }
 
@@ -911,6 +1722,11 @@ export function computeShipDodgePct(ship: ShipRenderSnapshot): number {
       if (engCrew && engPower > 0) {
         baseDodge += MANNED_STATION_BONUSES.dodgePctByRank[getSkillRank(engCrew, 'engines')];
       }
+    } else if (isFlagshipBlueprintId(ship.blueprintId)) {
+      const retention = ship.aiFallbackActive
+        ? FLAGSHIP_SPEC.aiAutoRepairWhenCrewZero.autopilotDodgeRetention
+        : 0;
+      baseDodge = Math.round(baseDodge * retention);
     } else {
       const retention = MANNED_STATION_BONUSES.autopilotRetentionByLevel[clamp(pilotCap, 0, 3)] ?? 0;
       baseDodge = Math.round(baseDodge * retention);
@@ -969,9 +1785,12 @@ function reconcileShipDerived(
       }
     }
 
+    const isBossHull = isFlagshipBlueprintId(ship.blueprintId);
     let reactorPower = spec.isSubsystem
       ? 0
-      : clamp(sys.reactorPower, 0, Math.min(Math.max(0, cap - batteryPower), Math.max(0, effectiveReactor - usedReactor)));
+      : isBossHull
+        ? clamp(Math.max(0, cap - sys.ionLockedBars), 0, Math.max(0, effectiveReactor - usedReactor))
+        : clamp(sys.reactorPower, 0, Math.min(Math.max(0, cap - batteryPower), Math.max(0, effectiveReactor - usedReactor)));
 
     const committedPower = batteryPower + reactorPower;
     let crewBonusPower = 0;
@@ -1038,11 +1857,18 @@ function reconcileShipDerived(
   const drnSys = systemsStep1.find((s) => s.id === 'drones');
   const drnPower = drnSys ? getEffectiveSystemPower(drnSys) : 0;
 
-  // 2. Reconcile weapon slots power budget
-  const weaponsMut = ship.weapons.map((w) => ({ ...w }));
+  // 2. Reconcile weapon slots power budget (Flagship binds each turret independently to its isolated artillery bay)
+  const isBossShip = isFlagshipBlueprintId(ship.blueprintId);
+  const weaponsMut = ship.weapons.map((w) => {
+    if (!isBossShip) return { ...w };
+    const bayId = getFlagshipBayForWeaponId(w.blueprintId);
+    const baySys = bayId ? systemsStep1.find((s) => s.roomId === FLAGSHIP_BAY_ROOM_ID[bayId]) : undefined;
+    const powered = Boolean(baySys && getEffectiveSystemPower(baySys) > 0);
+    return { ...w, powered };
+  });
   let usedWpn = weaponsMut.reduce((sum, w) => sum + (w.powered ? getWeaponBlueprint(w.blueprintId).power : 0), 0);
 
-  if (autoPowerWeapons && usedWpn < wpnPower) {
+  if (!isBossShip && autoPowerWeapons && usedWpn < wpnPower) {
     for (let i = 0; i < weaponsMut.length; i += 1) {
       const w = weaponsMut[i]!;
       const cost = getWeaponBlueprint(w.blueprintId).power;
@@ -1053,7 +1879,7 @@ function reconcileShipDerived(
     }
   }
   // Shed rightmost powered slots if exceeding effective Weapons power
-  for (let i = weaponsMut.length - 1; i >= 0 && usedWpn > wpnPower; i -= 1) {
+  for (let i = weaponsMut.length - 1; !isBossShip && i >= 0 && usedWpn > wpnPower; i -= 1) {
     const w = weaponsMut[i]!;
     if (w.powered) {
       const cost = getWeaponBlueprint(w.blueprintId).power;
@@ -1084,7 +1910,15 @@ function reconcileShipDerived(
   const reloadMult = getWeaponReloadMultiplier(intermediate);
   const weaponsFinal = weaponsMut.map((w) => {
     const bp = getWeaponBlueprint(w.blueprintId);
-    const effectiveCooldownSec = bp.cooldownSec / reloadMult;
+    const bayId = isBossShip ? getFlagshipBayForWeaponId(w.blueprintId) : null;
+    const baySys = bayId ? systemsStep1.find((s) => s.roomId === FLAGSHIP_BAY_ROOM_ID[bayId]) : undefined;
+    let effectiveCooldownSec = bp.cooldownSec / reloadMult;
+    if (isBossShip && bayId && baySys) {
+      const baySpec = FLAGSHIP_ARTILLERY_BAYS[bayId];
+      const effBars = getEffectiveSystemPower(baySys);
+      const damageSlowdown = effBars > 0 && effBars < baySpec.powerBars ? 1 + (baySpec.powerBars - effBars) * 0.15 : 1;
+      effectiveCooldownSec = baySpec.cooldownSec * damageSlowdown;
+    }
     const clampedCharge = Math.min(w.chargeSec, effectiveCooldownSec);
     const nextW: WeaponSlotState = {
       ...w,
@@ -1093,7 +1927,7 @@ function reconcileShipDerived(
     };
     return {
       ...nextW,
-      readyLight: computeReadyLight(nextW, wpnSys),
+      readyLight: computeReadyLight(nextW, isBossShip ? baySys : wpnSys),
     };
   });
 
@@ -1142,7 +1976,7 @@ export function buildShipFromBlueprint(
   initialReactorAlloc?: Partial<Readonly<Record<SystemId, number>>>,
 ): ShipRenderSnapshot {
   const origin = computeShipLayoutOrigin(side, blueprint, isBoss);
-  const boundary = computeHitBoundary(side, blueprint, origin.x, origin.y);
+  const boundary = computeHitBoundary(side, blueprint, origin.x, origin.y, isBoss);
 
   const rooms: RoomState[] = blueprint.rooms.map((rm) => {
     const tiles: TileHazardState[] = [];
@@ -1182,6 +2016,32 @@ export function buildShipFromBlueprint(
   ];
 
   for (const sysId of allocationOrder) {
+    if (sysId === 'artillery' && blueprint.role === 'boss') {
+      const artRooms = blueprint.rooms.filter((r) => r.systemId === 'artillery');
+      for (const artRoom of artRooms) {
+        const bayId = getFlagshipBayForRoomId(artRoom.id);
+        const bayLevel = bayId ? FLAGSHIP_ARTILLERY_BAYS[bayId].powerBars : (blueprint.startSystemLevels.artillery ?? 3);
+        const reactorPower = clamp(bayLevel, 0, remainingReactor);
+        remainingReactor -= reactorPower;
+        systems.push({
+          id: 'artillery',
+          roomId: artRoom.id,
+          level: bayLevel,
+          damage: 0,
+          reactorPower,
+          batteryPower: 0,
+          crewBonusPower: 0,
+          ionLockSec: 0,
+          ionLockedBars: 0,
+          activeTimerSec: 0,
+          cooldownTimerSec: 0,
+          mannedByCrewId: null,
+          hackedTimerSec: 0,
+          repairProgress: 0,
+        });
+      }
+      continue;
+    }
     const level = blueprint.startSystemLevels[sysId];
     if (!level || level <= 0) continue;
     const room = blueprint.rooms.find((r) => r.systemId === sysId);
@@ -1192,7 +2052,7 @@ export function buildShipFromBlueprint(
       const desired =
         initialReactorAlloc && initialReactorAlloc[sysId] !== undefined
           ? initialReactorAlloc[sysId]!
-          : sysId === 'medbay'
+          : sysId === 'medbay' && blueprint.role !== 'boss'
             ? 0
             : level;
       reactorPower = clamp(desired, 0, Math.min(level, remainingReactor));
@@ -1558,6 +2418,8 @@ export function createInitialSimState(
     shotsHitPlayer: 0,
     shotsDodgedPlayer: 0,
     shotsDodgedEnemy: 0,
+    flagship: createInactiveFlagshipState(),
+    runStats: createInitialRunStats(SECTOR_ECONOMY_SPEC.startingScrapByDifficulty[difficulty] + 25),
   };
   return recomputeRoomVisibility(raw);
 }
@@ -1910,6 +2772,8 @@ function processFallenCrew(
         enemyQueue.push(entry);
       }
       events.push({ tick: cur.tick, kind: 'clone_queued', detail: `${dead.owner}:${dead.id}:${reviveSec}s` });
+    } else if (dead.owner === 'player') {
+      cur = { ...cur, runStats: { ...cur.runStats, crewLost: cur.runStats.crewLost + 1 } };
     }
   }
 
@@ -2002,6 +2866,13 @@ export function executeTeleport(
     events.push({ tick: state.tick, kind: 'teleport_blocked_cloak', detail: `${side}:${mode}` });
     return side === 'player'
       ? setBanner({ ...state, activeTargetMode: 'none' }, 'TELEPORT BLOCKED - TARGET CLOAKED', 2.0)
+      : state;
+  }
+  // Phase 3 Sovereign Dreadnought Super-Shield blocks offensive teleporter sends (recall stays open)
+  if (mode === 'send' && isFlagshipBlueprintId(oppShip.blueprintId) && oppShip.overshieldHp > 0) {
+    events.push({ tick: state.tick, kind: 'teleport_blocked_supershield', detail: `${side}` });
+    return side === 'player'
+      ? setBanner({ ...state, activeTargetMode: 'none' }, 'TELEPORT BLOCKED - BREAK SUPER-SHIELD FIRST', 2.2)
       : state;
   }
 
@@ -2317,6 +3188,12 @@ function activateHackingForSide(
   const existing = state.hackingState[side];
   if (!existing) {
     if (targetRoomId === undefined) return state;
+    if (isFlagshipBlueprintId(oppShip.blueprintId) && oppShip.overshieldHp > 0) {
+      events.push({ tick: state.tick, kind: 'hack_blocked_supershield', detail: `${side}` });
+      return side === 'player'
+        ? setBanner({ ...state, activeTargetMode: 'none' }, 'HACK BLOCKED - BREAK SUPER-SHIELD FIRST', 2.2)
+        : state;
+    }
     const oppBp = getHullBlueprint(oppShip.blueprintId);
     const room = oppBp.rooms.find((r) => r.id === targetRoomId);
     if (!room) return state;
@@ -2431,6 +3308,14 @@ function activateMindControlForSide(
   const target = inPlayer ?? inEnemy;
   const hostSide: ShipSide | null = inPlayer ? 'player' : inEnemy ? 'enemy' : null;
   if (!target || !hostSide) return state;
+
+  const hostShip = hostSide === 'player' ? state.player : state.enemy;
+  if (target.owner !== side && hostShip && isFlagshipBlueprintId(hostShip.blueprintId) && hostShip.overshieldHp > 0) {
+    events.push({ tick: state.tick, kind: 'mind_control_blocked_supershield', detail: `${side}` });
+    return side === 'player'
+      ? setBanner({ ...state, activeTargetMode: 'none' }, 'MIND CTRL BLOCKED - BREAK SUPER-SHIELD FIRST', 2.2)
+      : state;
+  }
 
   const bonusesMut: Record<string, MindControlBonus> = { ...state.mindControlBonusByCrewId };
 
@@ -2870,7 +3755,15 @@ function spawnBattle(
     readonly primedHazard?: boolean;
   },
 ): SimState {
-  const base = resetPlayerForNewBeacon({ ...state, sectorIndex, hazard, store: null }, applyCloneJumpHeal);
+  const bossPhase = getFlagshipPhaseFromBlueprintId(hullId);
+  if (bossPhase !== null) {
+    return spawnFlagshipPhase(state, bossPhase, {
+      preserveCrew: state.flagship.crewInitialized,
+      applyCloneJumpHeal,
+    });
+  }
+  const base = resetPlayerForNewBeacon({ ...state, sectorIndex, hazard, store: null, isBossEncounter: false }, applyCloneJumpHeal);
+  const player = repositionShipForMode(base.player, false);
   const enemyBp = getHullBlueprint(hullId);
   const rawEnemy = buildShipFromBlueprint('enemy', enemyBp, false);
   const hullScale = Math.min(8, sectorIndex * 2);
@@ -2891,6 +3784,7 @@ function spawnBattle(
   return setBanner(
     recomputeRoomVisibility({
       ...base,
+      player,
       rng: cyc.rng,
       hazardTimerSec: cyc.timerSec,
       hazardIntervalSec: cyc.intervalSec,
@@ -2915,11 +3809,12 @@ function openStoreForBeacon(
   hazard: HazardKind = 'none',
   applyCloneJumpHeal: boolean = false,
 ): SimState {
-  const base = resetPlayerForNewBeacon({ ...state, hazard, enemy: null }, applyCloneJumpHeal);
+  const base = resetPlayerForNewBeacon({ ...state, hazard, enemy: null, isBossEncounter: false }, applyCloneJumpHeal);
   const inv = generateStoreInventory(beaconId, base.sectorIndex, base.rng);
   return setBanner(
     {
       ...base,
+      player: repositionShipForMode(base.player, false),
       mode: 'store',
       store: inv.store,
       storePage: 0,
@@ -3051,7 +3946,14 @@ function applyJumpToBeacon(state: SimState, beaconId: string): SimState {
   if (dest.id === current.id) {
     if (current.isExit && canPlayerOpenJumpMap(state)) {
       if (state.sectorIndex >= SECTOR_ECONOMY_SPEC.totalSectors - 1) {
-        return openEventModal(resetPlayerForNewBeacon({ ...state, enemy: null, hazard: 'none' }, false), SECTOR_8_EXIT_HOOK_EVENT_ID);
+        const clean = resetPlayerForNewBeacon({ ...state, enemy: null, hazard: 'none' }, false);
+        if (clean.flagship.defeatedPhases.length > 0 && !clean.flagship.defeatedPhases.includes(3)) {
+          if (clean.flagship.beaconId === current.id) {
+            return spawnFlagshipPhase(clean, clean.flagship.phase, { preserveCrew: clean.flagship.crewInitialized });
+          }
+          return setBanner(clean, `CITADEL HOLDING — INTERCEPT DREADNOUGHT PHASE ${clean.flagship.phase}!`, 3.2);
+        }
+        return openEventModal(clean, SECTOR_8_EXIT_HOOK_EVENT_ID);
       }
       return {
         ...resetPlayerForNewBeacon({ ...state, enemy: null, hazard: 'none' }, false),
@@ -3074,14 +3976,53 @@ function applyJumpToBeacon(state: SimState, beaconId: string): SimState {
   }
 
   const remainingFuel = state.fuel - 1;
+  const wasUnvisited = !dest.visited;
   const updatedMap = advanceSectorPursuit(map, dest.hazard, dest.id, remainingFuel <= 0 && !dest.hasStore);
   const updatedDest = updatedMap.nodes.find((n) => n.id === dest.id) ?? dest;
+  const isSector8 = state.sectorIndex >= SECTOR_ECONOMY_SPEC.totalSectors - 1;
+  const jumpingOntoBossBeforeMove = isSector8 && state.flagship.beaconId === dest.id && !state.flagship.defeatedPhases.includes(3);
+  const bossAdvance =
+    isSector8 && !jumpingOntoBossBeforeMove && state.flagship.beaconId !== null
+      ? advanceFlagshipOnSector8Jump(state.flagship)
+      : { flagship: state.flagship, baseDestroyed: false };
   const afterFuel: SimState = {
     ...state,
     fuel: remainingFuel,
     pursuitJumpCount: state.pursuitJumpCount + 1,
     sectorMap: updatedMap,
+    flagship: bossAdvance.flagship,
+    runStats: wasUnvisited
+      ? { ...state.runStats, beaconsExplored: state.runStats.beaconsExplored + 1 }
+      : state.runStats,
   };
+
+  if (bossAdvance.baseDestroyed && !state.playtest.godMode) {
+    return setBanner(
+      {
+        ...resetPlayerForNewBeacon({ ...afterFuel, hazard: 'none', enemy: null, store: null, isBossEncounter: false }, false),
+        player: repositionShipForMode(afterFuel.player, false),
+        mode: 'defeat',
+        paused: true,
+        speed: 0,
+        runStats: { ...afterFuel.runStats, defeatReason: 'citadel_destroyed' },
+      },
+      'CITADEL ANCHOR DESTROYED BY SOVEREIGN DREADNOUGHT!',
+      5.0,
+    );
+  }
+
+  // Intercepting the Sovereign Dreadnought in Sector 8 launches its active phase (1 -> 2 -> 3)
+  if (
+    isSector8 &&
+    !afterFuel.flagship.defeatedPhases.includes(3) &&
+    afterFuel.flagship.beaconId === dest.id &&
+    !(dest.isExit && afterFuel.flagship.defeatedPhases.length === 0)
+  ) {
+    return spawnFlagshipPhase(afterFuel, afterFuel.flagship.phase, {
+      preserveCrew: afterFuel.flagship.crewInitialized,
+      applyCloneJumpHeal: true,
+    });
+  }
 
   // Overtaken beacon / overtaken exit forces Directorate patrol under ASB Artillery lock
   if (dest.overtaken || (dest.isExit && updatedDest.overtaken)) {
@@ -3101,10 +4042,16 @@ function applyJumpToBeacon(state: SimState, beaconId: string): SimState {
     );
   }
 
-  // Exit beacon opens Sector 1-8 branching tree (or Sector 8 Wave 2D Flagship hook)
+  // Exit beacon opens Sector 1-8 branching tree (or Sector 8 Citadel Defense event / Flagship Phase 2-3)
   if (dest.isExit) {
     const clean = resetPlayerForNewBeacon({ ...afterFuel, hazard: 'none', enemy: null, store: null }, true);
     if (state.sectorIndex >= SECTOR_ECONOMY_SPEC.totalSectors - 1) {
+      if (clean.flagship.defeatedPhases.length > 0 && !clean.flagship.defeatedPhases.includes(3)) {
+        if (clean.flagship.beaconId === dest.id) {
+          return spawnFlagshipPhase(clean, clean.flagship.phase, { preserveCrew: clean.flagship.crewInitialized });
+        }
+        return setBanner({ ...clean, mode: 'combat' }, `CITADEL ANCHOR HOLDING — PURSUE DREADNOUGHT PHASE ${clean.flagship.phase}!`, 3.5);
+      }
       return openEventModal(clean, SECTOR_8_EXIT_HOOK_EVENT_ID);
     }
     return setBanner(
@@ -3845,7 +4792,7 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
       const homeRoom = playerBp.rooms.find((r) => r.id === tlpSys?.roomId) ?? playerBp.rooms[0]!;
       const used = state.player.crew.filter((c) => c.roomId === homeRoom.id).map((c) => c.tileIndex);
       const returnedBoarders: CrewEntityState[] =
-        reward.reason === 'crew_eliminated' && state.enemy
+        (reward.reason === 'crew_eliminated' || reward.reason === 'flagship_phase_cleared') && state.enemy
           ? state.enemy.crew
               .filter((c) => c.owner === 'player' && c.hp > 0)
               .map((c) => {
@@ -3895,13 +4842,23 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
           : state.player;
       const nextScrap = state.scrap + reward.scrap;
       const nextFuel = state.fuel + reward.fuel;
+      const countsAsKill =
+        reward.reason === 'hull_destroyed' ||
+        reward.reason === 'crew_eliminated' ||
+        reward.reason === 'surrender_accepted';
       const afterBase: SimState = {
         ...state,
-        player,
+        isBossEncounter: false,
+        player: repositionShipForMode(player, false),
         scrap: nextScrap,
         fuel: nextFuel,
         ordnance: state.ordnance + reward.ordnance,
         droneParts: state.droneParts + reward.droneParts,
+        runStats: {
+          ...state.runStats,
+          scrapCollected: state.runStats.scrapCollected + Math.max(0, reward.scrap),
+          shipsDefeated: state.runStats.shipsDefeated + (countsAsKill ? 1 : 0),
+        },
         victoryReward: null,
         enemy: null,
         activeDrones: [],
@@ -3951,11 +4908,23 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
       if (rw) {
         if (rw.scrapTier && rw.scrapTier !== 'none') {
           const rolled = computeScaledScrap(rw.scrapTier, cur.sectorIndex, cur.difficulty, cur.rng);
-          cur = { ...cur, rng: rolled.rng, scrap: cur.scrap + rolled.scrap };
+          cur = {
+            ...cur,
+            rng: rolled.rng,
+            scrap: cur.scrap + rolled.scrap,
+            runStats: { ...cur.runStats, scrapCollected: cur.runStats.scrapCollected + rolled.scrap },
+          };
           summaryParts.push(`+${rolled.scrap} SCRAP`);
         }
         if (rw.scrapDelta && rw.scrapDelta !== 0) {
-          cur = { ...cur, scrap: Math.max(0, cur.scrap + rw.scrapDelta) };
+          cur = {
+            ...cur,
+            scrap: Math.max(0, cur.scrap + rw.scrapDelta),
+            runStats:
+              rw.scrapDelta > 0
+                ? { ...cur.runStats, scrapCollected: cur.runStats.scrapCollected + rw.scrapDelta }
+                : cur.runStats,
+          };
           summaryParts.push(`${rw.scrapDelta > 0 ? '+' : ''}${rw.scrapDelta} SCRAP`);
         }
         if (rw.fuelDelta && rw.fuelDelta !== 0) {
@@ -4019,11 +4988,7 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
         return { ...cleared, mode: 'defeat', paused: true, speed: 0 };
       }
       if (ev.pendingVictoryPreview) {
-        return setBanner(
-          { ...cleared, mode: 'victory', paused: true, speed: 0 },
-          'SECTOR 8 CITADEL REACHED — READY FOR WAVE 2D FLAGSHIP',
-          5.0,
-        );
+        return finalizeRunVictory(cleared, events, 'citadel_event');
       }
       if (ev.pendingSectorTree) {
         return { ...cleared, mode: 'sector_tree', paused: true, speed: 0 };
@@ -4101,6 +5066,13 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
     }
     case 'open_sector_tree': {
       if (state.sectorIndex >= SECTOR_ECONOMY_SPEC.totalSectors - 1) {
+        if (state.flagship.defeatedPhases.length > 0 && !state.flagship.defeatedPhases.includes(3)) {
+          return setBanner(
+            { ...state, mode: 'sector_map', paused: true, speed: 0 },
+            `PURSUE SOVEREIGN DREADNOUGHT PHASE ${state.flagship.phase} ON THE CITADEL MAP!`,
+            3.2,
+          );
+        }
         return openEventModal(state, SECTOR_8_EXIT_HOOK_EVENT_ID);
       }
       return { ...state, mode: 'sector_tree', paused: true, speed: 0 };
@@ -4607,6 +5579,52 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
     case 'debug_jump_store': {
       return openStoreForBeacon(state, `debug_store_${state.tick}`, 'none');
     }
+    case 'debug_warp_sector8_citadel': {
+      const sec8Index = SECTOR_ECONOMY_SPEC.totalSectors - 1;
+      const sec8Node = state.sectorTree.nodes.find((n) => n.col === sec8Index) ?? state.sectorTree.nodes[state.sectorTree.nodes.length - 1]!;
+      return enterSectorNode(state, sec8Node, 0);
+    }
+    case 'debug_trigger_boss_surge': {
+      const targetPhase: 2 | 3 =
+        cmd.phase ??
+        (state.enemy && getFlagshipPhaseFromBlueprintId(state.enemy.blueprintId) === 3 ? 3 : 2);
+      const alreadyInPhase =
+        state.mode === 'combat' &&
+        state.enemy !== null &&
+        state.enemy.hull > 0 &&
+        getFlagshipPhaseFromBlueprintId(state.enemy.blueprintId) === targetPhase;
+      const base = alreadyInPhase ? state : spawnFlagshipPhase(state, targetPhase, { preserveCrew: false }, events);
+      return triggerFlagshipSurgeNow(base, cmd.surgeKind, events);
+    }
+    case 'debug_kill_all_boss_crew': {
+      const base =
+        state.enemy && isFlagshipBlueprintId(state.enemy.blueprintId)
+          ? state
+          : spawnFlagshipPhase(state, 1, { preserveCrew: false }, events);
+      if (!base.enemy) return base;
+      const strippedEnemy = reconcileShipDerived(
+        { ...base.enemy, crew: base.enemy.crew.filter((c) => c.owner === 'player') },
+        base.hazard,
+        false,
+      );
+      const strippedPlayer = reconcileShipDerived(
+        { ...base.player, crew: base.player.crew.filter((c) => c.owner === 'player') },
+        base.hazard,
+        false,
+      );
+      return syncFlagshipAiFallback(
+        {
+          ...base,
+          player: strippedPlayer,
+          enemy: strippedEnemy,
+          cloneQueue: { ...base.cloneQueue, enemy: [] },
+        },
+        events,
+      );
+    }
+    case 'debug_instant_victory': {
+      return finalizeRunVictory(state, events, 'debug_instant_victory');
+    }
     case 'restart_run':
       return createInitialSimState(
         cmd.seed ?? state.rng.seed,
@@ -4646,6 +5664,8 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
         }
         case 'spawn_enemy':
           return spawnBattle(state, action.hullId, action.sectorIndex, state.hazard);
+        case 'jump_flagship_phase':
+          return spawnFlagshipPhase(state, action.phase, { preserveCrew: false }, events);
         case 'set_hazard': {
           const cyc = initHazardCycle(action.hazard, state.rng, state.player, false);
           return recomputeRoomVisibility({
@@ -4758,7 +5778,26 @@ function tickShipSystemsAndShields(
     } else if (cooldownTimerSec > 0) {
       cooldownTimerSec = Math.max(0, cooldownTimerSec - DT);
     }
-    return { ...sys, ionLockSec, ionLockedBars, hackedTimerSec, activeTimerSec, cooldownTimerSec };
+    let damage = sys.damage;
+    let repairProgress = sys.repairProgress;
+    // Automated AI fallback (when 100% of Sovereign Dreadnought crew are killed): slow auto-repair
+    // of damaged, unbreached, uncontested systems at 0.45x baseline crew repair rate.
+    if (ship.aiFallbackActive && FLAGSHIP_SPEC.aiAutoRepairWhenCrewZero.enabled && damage > 0) {
+      const room = ship.rooms.find((r) => r.id === sys.roomId);
+      const breached =
+        FLAGSHIP_SPEC.aiAutoRepairWhenCrewZero.cannotRepairBreachedRooms &&
+        Boolean(room?.tiles.some((t) => t.breach > 0));
+      const contested = ship.crew.some((c) => c.hp > 0 && c.roomId === sys.roomId && isCrewHostileToShip(c, ship.side));
+      if (!breached && !contested) {
+        const aiRate = BASELINE_CREW_REPAIR_RATE_PER_SEC * FLAGSHIP_SPEC.aiAutoRepairWhenCrewZero.repairRateMultiplier;
+        repairProgress = Math.max(0, repairProgress) + aiRate * DT;
+        if (repairProgress >= 1 - EPS) {
+          repairProgress = 0;
+          damage = Math.max(0, damage - 1);
+        }
+      }
+    }
+    return { ...sys, damage, repairProgress, ionLockSec, ionLockedBars, hackedTimerSec, activeTimerSec, cooldownTimerSec };
   });
   const drones = ship.drones.map((d) =>
     d.destroyedCooldownSec > 0 ? { ...d, destroyedCooldownSec: Math.max(0, d.destroyedCooldownSec - DT) } : d,
@@ -5423,7 +6462,9 @@ function tickDrones(state: SimState, events: SimEvent[]): SimState {
   for (const raw of state.activeDrones) {
     if (removedPodIds.has(raw.id)) continue;
     if (raw.hp <= 0) {
-      destroyedSlots.push({ side: raw.owner, slotIndex: raw.slotIndex, cooldown: 10 });
+      if (!raw.isSurgeDrone && raw.slotIndex >= 0) {
+        destroyedSlots.push({ side: raw.owner, slotIndex: raw.slotIndex, cooldown: 10 });
+      }
       continue;
     }
     const ownerShip = raw.owner === 'player' ? cur.player : cur.enemy;
@@ -5431,9 +6472,10 @@ function tickDrones(state: SimState, events: SimEvent[]): SimState {
     const oppShip = oppSide === 'player' ? cur.player : cur.enemy;
     if (!ownerShip) continue;
     const drnSys = findSystem(ownerShip, 'drones');
-    const slot = ownerShip.drones[raw.slotIndex];
+    const slot = raw.slotIndex >= 0 ? ownerShip.drones[raw.slotIndex] : undefined;
     const powered = Boolean(
-      slot && slot.powered && drnSys && getEffectiveSystemPower(drnSys) > 0 && drnSys.hackedTimerSec <= 0,
+      raw.isSurgeDrone ||
+        (slot && slot.powered && drnSys && getEffectiveSystemPower(drnSys) > 0 && drnSys.hackedTimerSec <= 0),
     );
     const dbp = getDroneBlueprint(raw.blueprintId);
     let d: ActiveDroneEntity = {
@@ -5876,15 +6918,20 @@ function tickWeaponsAndLaunch(
   const wpnSys = findSystem(attacker, 'weapons');
   const weaponsHacked = Boolean(wpnSys && wpnSys.hackedTimerSec > 0);
   const attackerBp = getHullBlueprint(attacker.blueprintId);
+  const isBossAttacker = attackerBp.role === 'boss';
+  const sysForWeapon = (w: WeaponSlotState): SystemSlotState | undefined =>
+    isBossAttacker ? getBossArtillerySystemForWeapon(attacker!, w.blueprintId) : wpnSys;
 
-  // Advance charge & recoil (drains while Weapons system is actively hacked; pauses while target is cloaked)
+  // Advance charge & recoil (drains while weapon/artillery bay is actively hacked; pauses while target is cloaked)
   const charged = attacker.weapons.map((w) => {
     const recoilFrame = w.recoilFrame > 0 ? Math.max(0, w.recoilFrame - 1) : 0;
+    const linkedSys = sysForWeapon(w);
+    const slotHacked = Boolean(linkedSys && linkedSys.hackedTimerSec > 0) || (!isBossAttacker && weaponsHacked);
     if (!w.powered) {
       const decayed = Math.max(0, w.chargeSec - DT * 2.0);
       return { ...w, chargeSec: decayed, recoilFrame };
     }
-    if (weaponsHacked) {
+    if (slotHacked) {
       return { ...w, chargeSec: Math.max(0, w.chargeSec - DT), recoilFrame };
     }
     const nextCharge = pauseChargeForCloak
@@ -5894,7 +6941,7 @@ function tickWeaponsAndLaunch(
   });
 
   if (!defender || defender.hull <= 0) {
-    const finalized = charged.map((w) => ({ ...w, readyLight: computeReadyLight(w, wpnSys) }));
+    const finalized = charged.map((w) => ({ ...w, readyLight: computeReadyLight(w, sysForWeapon(w)) }));
     const nextAttacker = { ...attacker, weapons: finalized };
     return side === 'player' ? { ...state, player: nextAttacker } : { ...state, enemy: nextAttacker };
   }
@@ -5910,7 +6957,9 @@ function tickWeaponsAndLaunch(
 
   // Evaluate launch readiness BEFORE mutating any chargeSec so synced peers launch on the exact same tick!
   const readyToFireMask = charged.map((w) => {
-    if (weaponsHacked || pauseChargeForCloak) return false;
+    const linkedSys = sysForWeapon(w);
+    const slotHacked = Boolean(linkedSys && linkedSys.hackedTimerSec > 0) || (!isBossAttacker && weaponsHacked);
+    if (slotHacked || pauseChargeForCloak) return false;
     if (!w.powered || w.targetRoomId === null || !w.targetPoint) return false;
     if (w.chargeSec < w.effectiveCooldownSec - EPS) return false;
     if (w.volleySyncGroup !== null && !areSyncedPeersReady(charged, w.volleySyncGroup)) return false;
@@ -5921,12 +6970,13 @@ function tickWeaponsAndLaunch(
   const targetSide: ShipSide = side === 'player' ? 'enemy' : 'player';
 
   const afterLaunch = charged.map((w, idx) => {
+    const linkedSys = sysForWeapon(w);
     if (!readyToFireMask[idx] || w.targetRoomId === null || !w.targetPoint) {
-      return { ...w, readyLight: computeReadyLight(w, wpnSys) };
+      return { ...w, readyLight: computeReadyLight(w, linkedSys) };
     }
     const bp = getWeaponBlueprint(w.blueprintId);
     if (bp.ordnanceCost > ordnance) {
-      return { ...w, readyLight: computeReadyLight(w, wpnSys) };
+      return { ...w, readyLight: computeReadyLight(w, linkedSys) };
     }
     ordnance -= bp.ordnanceCost;
     firedAny = true;
@@ -6017,7 +7067,7 @@ function tickWeaponsAndLaunch(
       targetPoint: keepTarget ? w.targetPoint : null,
       beamEndPoint: keepTarget ? w.beamEndPoint : null,
     };
-    return { ...resetW, readyLight: computeReadyLight(resetW, wpnSys) };
+    return { ...resetW, readyLight: computeReadyLight(resetW, linkedSys) };
   });
 
   // Deduct 1s cloak penalty when firing while cloaked (transitioning cleanly into cooldown if depleted)
@@ -6476,6 +7526,18 @@ function tickBombs(state: SimState, events: SimEvent[]): SimState {
       cur = withEffect(cur, 'miss', bomb.x, bomb.y - 6, 'MISS', '#e6edf5', 0.85);
       continue;
     }
+    if (isFlagshipBlueprintId(defender.blueprintId) && defender.overshieldHp > 0) {
+      const absorbDmg = Math.max(1, bomb.systemDamage + bomb.ionDamage);
+      const nextDef = { ...defender, overshieldHp: Math.max(0, defender.overshieldHp - absorbDmg) };
+      cur = {
+        ...cur,
+        player: bomb.targetSide === 'player' ? nextDef : cur.player,
+        enemy: bomb.targetSide === 'enemy' ? nextDef : cur.enemy,
+      };
+      cur = withEffect(cur, 'shield_ripple', bomb.x, bomb.y, '', '#7ae868', 0.34, { flipX: bomb.targetSide === 'enemy' });
+      cur = withEffect(cur, 'text', bomb.x, bomb.y - 10, 'OVSHLD', '#7ae868', 0.75);
+      continue;
+    }
     cur = applyRoomImpact(cur, bomb.targetSide, bomb.targetRoomId, bomb.x, bomb.y, {
       hullDamage: 0,
       systemDamage: bomb.systemDamage,
@@ -6647,7 +7709,10 @@ function tickEnemyAi(state: SimState, events: SimEvent[]): SimState {
   }
   const eCloak = findSystem(updatedEnemy, 'cloaking');
   const incomingToEnemy = next.projectiles.some((p) => p.targetSide === 'enemy' && !p.dodged && !p.crossedHitPlane);
-  if (eCloak && incomingToEnemy && getEffectiveSystemPower(eCloak) > 0 && eCloak.activeTimerSec <= 0 && eCloak.cooldownTimerSec <= 0) {
+  const playerNearlyReady =
+    enemyBp.role === 'boss' &&
+    next.player.weapons.some((w) => w.powered && w.effectiveCooldownSec > 0 && w.chargeSec / w.effectiveCooldownSec >= 0.8);
+  if (eCloak && (incomingToEnemy || playerNearlyReady) && getEffectiveSystemPower(eCloak) > 0 && eCloak.activeTimerSec <= 0 && eCloak.cooldownTimerSec <= 0) {
     next = activateCloakForSide(next, 'enemy', events);
   }
   const eHck = findSystem(updatedEnemy, 'hacking');
@@ -6801,37 +7866,102 @@ function tickEffectsAndOutcome(state: SimState, events: SimEvent[]): SimState {
 
   if (next.mode === 'combat' && !next.victoryReward) {
     const enemy = next.enemy;
+    const bossPhase = enemy ? getFlagshipPhaseFromBlueprintId(enemy.blueprintId) : null;
+
+    // Sovereign Dreadnought Phase 3 destruction ALWAYS secures Campaign Victory — even if the player's
+    // final boarders perish aboard the exploding Flagship on the decisive volley.
+    if (enemy && bossPhase === 3 && enemy.hull <= 0) {
+      return finalizeRunVictory(next, events, 'flagship_phase_3_destroyed');
+    }
+
     const playerAliveCrew =
       next.player.crew.filter((c) => c.owner === 'player' && c.hp > 0).length +
       (enemy ? enemy.crew.filter((c) => c.owner === 'player' && c.hp > 0).length : 0) +
       next.cloneQueue.player.length;
     if ((next.player.hull <= 0 || playerAliveCrew === 0) && !next.playtest.godMode) {
-      events.push({ tick: next.tick, kind: 'defeat', detail: next.player.hull <= 0 ? 'hull' : 'crew' });
-      return { ...next, mode: 'defeat', paused: true, speed: 0 };
+      const defeatReason: 'hull' | 'crew' = next.player.hull <= 0 ? 'hull' : 'crew';
+      events.push({ tick: next.tick, kind: 'defeat', detail: defeatReason });
+      return {
+        ...next,
+        mode: 'defeat',
+        paused: true,
+        speed: 0,
+        runStats: { ...next.runStats, defeatReason },
+      };
     }
-    const enemyAliveCrew = enemy
-      ? enemy.crew.filter((c) => c.owner === 'enemy' && c.hp > 0).length +
-        next.player.crew.filter((c) => c.owner === 'enemy' && c.hp > 0).length +
-        next.cloneQueue.enemy.length
-      : 0;
-    // Trigger mid-fight surrender / slaver dilemma once when hostile hull drops <= 32%
+
+    // Authentic Flagship rule: killing 100% of boss crew enables Automated AI Mode instead of crew-kill victory
+    if (enemy && bossPhase !== null && enemy.hull > 0) {
+      next = syncFlagshipAiFallback(next, events);
+    }
+
+    const currentEnemy = next.enemy;
+    const enemyAliveCrew = countAliveEnemyCrew(next, currentEnemy);
+
+    // Sovereign Dreadnought Phase 1 -> 2 and Phase 2 -> 3 retreat jumps inside Sector 8 Citadel chase
+    if (currentEnemy && bossPhase !== null && bossPhase < 3 && currentEnemy.hull <= 0) {
+      const nextPhase = (bossPhase + 1) as 2 | 3;
+      const survivingCrew = snapshotSurvivingBossCrew(next, nextPhase);
+      const aiActive = currentEnemy.aiFallbackActive || survivingCrew.length === 0;
+      const defeatedPhases = Array.from(new Set([...next.flagship.defeatedPhases, bossPhase])).sort() as (1 | 2 | 3)[];
+      const relocated = relocateFlagshipAfterPhaseDefeat(
+        next.sectorMap,
+        {
+          ...next.flagship,
+          defeatedPhases,
+          crewInitialized: true,
+          survivingCrew,
+          aiFallbackActive: aiActive,
+        },
+        nextPhase,
+      );
+      const scrap = bossPhase === 1 ? 68 : 84;
+      events.push({ tick: next.tick, kind: 'flagship_phase_cleared', detail: `phase${bossPhase}->phase${nextPhase}:crew=${survivingCrew.length}:ai=${aiActive ? 1 : 0}` });
+      return {
+        ...next,
+        paused: true,
+        speed: 0,
+        flagship: relocated,
+        activeDrones: [],
+        projectiles: [],
+        bombs: [],
+        beams: [],
+        pendingVolleyShots: [],
+        victoryReward: {
+          enemyName: `${FLAGSHIP_SPEC.name.toUpperCase()} — PHASE ${bossPhase} BROKEN`,
+          reason: 'flagship_phase_cleared',
+          nextFlagshipPhase: nextPhase,
+          scrap,
+          fuel: 3,
+          ordnance: 4,
+          droneParts: 3,
+          bonusNote:
+            nextPhase === 2
+              ? `UPPER WING SHEARED! PURSUE PHASE 2 (${relocated.baseAssaultCountdown !== null ? `BASE SIEGE ${relocated.baseAssaultCountdown}J` : `${relocated.jumpsToBase}J TO BASE`})`
+              : `BOTH WINGS SHEARED! INTERCEPT PHASE 3 CORE POD (${relocated.baseAssaultCountdown !== null ? `BASE SIEGE ${relocated.baseAssaultCountdown}J` : `${relocated.jumpsToBase}J TO BASE`})`,
+        },
+      };
+    }
+
+    // Trigger mid-fight surrender / slaver dilemma once when standard hostile hull drops <= 32%
     if (
-      enemy &&
-      enemy.hull > 0 &&
+      currentEnemy &&
+      bossPhase === null &&
+      currentEnemy.hull > 0 &&
       enemyAliveCrew > 0 &&
-      !enemy.aiFallbackActive &&
+      !currentEnemy.aiFallbackActive &&
       !next.surrenderOffered &&
       !next.surrenderOffer &&
-      enemy.hull <= Math.max(2, Math.floor(enemy.maxHull * 0.32))
+      currentEnemy.hull <= Math.max(2, Math.floor(currentEnemy.maxHull * 0.32))
     ) {
       const gen = generateSurrenderOffer(
-        enemy.displayName,
+        currentEnemy.displayName,
         next.sectorIndex,
         next.difficulty,
         next.enemyIsSlaver,
         next.rng,
       );
-      events.push({ tick: next.tick, kind: 'surrender_offer', detail: `${enemy.displayName}:slaver=${next.enemyIsSlaver ? 1 : 0}` });
+      events.push({ tick: next.tick, kind: 'surrender_offer', detail: `${currentEnemy.displayName}:slaver=${next.enemyIsSlaver ? 1 : 0}` });
       return {
         ...next,
         rng: gen.rng,
@@ -6841,8 +7971,8 @@ function tickEffectsAndOutcome(state: SimState, events: SimEvent[]): SimState {
         surrenderOffer: gen.offer,
       };
     }
-    if (enemy && (enemy.hull <= 0 || enemyAliveCrew === 0)) {
-      const reason = enemy.hull <= 0 ? 'hull_destroyed' : 'crew_eliminated';
+    if (currentEnemy && bossPhase === null && (currentEnemy.hull <= 0 || enemyAliveCrew === 0)) {
+      const reason = currentEnemy.hull <= 0 ? 'hull_destroyed' : 'crew_eliminated';
       const tier = reason === 'crew_eliminated' ? 'high' : 'medium';
       const baseScrap = SECTOR_ECONOMY_SPEC.scrapMidBySector[tier][Math.min(7, next.sectorIndex)] ?? 18;
       const mult =
@@ -6894,14 +8024,14 @@ function tickEffectsAndOutcome(state: SimState, events: SimEvent[]): SimState {
       }
 
       const scrap = Math.max(10, Math.round((baseScrap + jitter.value) * mult));
-      events.push({ tick: next.tick, kind: 'victory', detail: `${enemy.displayName}:${reason}:${scrap}` });
+      events.push({ tick: next.tick, kind: 'victory', detail: `${currentEnemy.displayName}:${reason}:${scrap}` });
       next = {
         ...next,
         rng: rngAfter,
         paused: true,
         speed: 0,
         victoryReward: {
-          enemyName: enemy.displayName.toUpperCase(),
+          enemyName: currentEnemy.displayName.toUpperCase(),
           reason,
           scrap,
           fuel: fuelRoll.value,
@@ -6979,8 +8109,9 @@ function advanceOneTick(state: SimState, events: SimEvent[]): SimState {
   cur = tickBombs(cur, events);
   cur = tickBeams(cur, events);
 
-  // 6B. Active environmental hazards (Asteroids, Solar Flare, Pulsar, Anti-Ship Battery)
+  // 6B. Active environmental hazards & Sovereign Dreadnought Phase 2/3 Power Surges
   cur = tickEnvironmentalHazard(cur, events);
+  cur = tickFlagshipSurge(cur, events);
 
   // 7. Timed VFX, shake & victory/defeat check
   cur = tickEffectsAndOutcome(cur, events);

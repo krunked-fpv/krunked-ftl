@@ -41,6 +41,7 @@ import {
   getJumpButtonRect,
   getPlaytestDrawerLayout,
   getPrismLockdownBannerRect,
+  getRunVictoryLayout,
   getSectorMapModalRects,
   getSectorTreeModalLayout,
   getSpeedChipRects,
@@ -309,6 +310,30 @@ function bootstrap(): void {
       case 'open_hangar':
         dispatchImmediate({ type: 'open_hangar' });
         break;
+      case 'boss_sec8_map':
+        dispatchImmediate({ type: 'debug_warp_sector8_citadel' });
+        break;
+      case 'boss_phase_1':
+        dispatchImmediate({ type: 'debug', action: { type: 'jump_flagship_phase', phase: 1 } });
+        break;
+      case 'boss_phase_2':
+        dispatchImmediate({ type: 'debug', action: { type: 'jump_flagship_phase', phase: 2 } });
+        break;
+      case 'boss_p2_surge':
+        dispatchImmediate({ type: 'debug_trigger_boss_surge', phase: 2, surgeKind: 'drone_overload' });
+        break;
+      case 'boss_phase_3':
+        dispatchImmediate({ type: 'debug', action: { type: 'jump_flagship_phase', phase: 3 } });
+        break;
+      case 'boss_p3_surge':
+        dispatchImmediate({ type: 'debug_trigger_boss_surge', phase: 3 });
+        break;
+      case 'boss_kill_crew':
+        dispatchImmediate({ type: 'debug_kill_all_boss_crew' });
+        break;
+      case 'boss_victory':
+        dispatchImmediate({ type: 'debug_instant_victory' });
+        break;
       case 'grant_all_systems':
         dispatchImmediate({ type: 'debug_grant_all_systems' });
         break;
@@ -570,11 +595,24 @@ function bootstrap(): void {
       return;
     }
 
-    if (state.mode === 'defeat' || state.mode === 'victory') {
-      const defBtn = getDefeatModalRects().restartButton;
-      const vicBtn = { x: 240, y: defBtn.y + 8, w: 160, h: 20 };
-      if (!isRight && (pointInRect(pt.x, pt.y, defBtn) || (state.mode === 'victory' && pointInRect(pt.x, pt.y, vicBtn)))) {
-        dispatchImmediate({ type: 'restart_run' });
+    if (state.mode === 'victory') {
+      if (isRight) return;
+      const vic = getRunVictoryLayout();
+      if (pointInRect(pt.x, pt.y, vic.playAgainButton)) {
+        dispatchImmediate({ type: 'restart_run', startMode: 'combat' });
+      } else if (pointInRect(pt.x, pt.y, vic.hangarButton)) {
+        dispatchImmediate({ type: 'restart_run', startMode: 'hangar' });
+      }
+      return;
+    }
+
+    if (state.mode === 'defeat') {
+      if (isRight) return;
+      const def = getDefeatModalRects();
+      if (pointInRect(pt.x, pt.y, def.restartButton)) {
+        dispatchImmediate({ type: 'restart_run', startMode: 'combat' });
+      } else if (pointInRect(pt.x, pt.y, def.hangarButton)) {
+        dispatchImmediate({ type: 'restart_run', startMode: 'hangar' });
       }
       return;
     }

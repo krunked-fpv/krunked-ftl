@@ -18,6 +18,9 @@ describe('Wave 2B — Renderer Matting & HUD Layout Bounds', () => {
     expect(keys).not.toContain('hull_player_carrier_a');
     expect(keys).not.toContain('hull_player_cutter_a');
     expect(keys).not.toContain('hull_player_psion_a');
+    expect(keys).not.toContain('hull_boss_phase_1');
+    expect(keys).not.toContain('hull_boss_phase_2');
+    expect(keys).not.toContain('hull_boss_phase_3');
   });
 
   it('keeps 7-ship Hangar tabs, F9 drawer controls, and all 10 active system columns inside 640x360 bounds', () => {
@@ -31,6 +34,12 @@ describe('Wave 2B — Renderer Matting & HUD Layout Bounds', () => {
     const drawer = getPlaytestDrawerLayout();
     expect(drawer.shipButtons).toHaveLength(7);
     expect(drawer.speciesButtons).toHaveLength(SPECIES_IDS.length);
+    expect(drawer.bossButtons).toHaveLength(8);
+    for (const btn of drawer.buttons) {
+      expect(btn.rect.x).toBeGreaterThanOrEqual(drawer.panel.x + 2);
+      expect(btn.rect.x + btn.rect.w).toBeLessThanOrEqual(drawer.panel.x + drawer.panel.w - 2);
+      expect(btn.rect.y + btn.rect.h).toBeLessThanOrEqual(drawer.panel.y + drawer.panel.h - 2);
+    }
     expect(drawer.panel.x + drawer.panel.w).toBeLessThanOrEqual(DISPLAY_CONTRACT.logicalWidth);
     expect(drawer.panel.y + drawer.panel.h).toBeLessThanOrEqual(HUD_LAYOUT.bottomBar.y);
 

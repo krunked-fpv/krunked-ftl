@@ -82,6 +82,56 @@ export interface ActiveDroneEntity {
   readonly fireFlashSec: number;
   readonly hullRepairsRemaining: number;
   readonly facing: 'e' | 'w';
+  /** Temporary overload drone launched by Sovereign Dreadnought Phase 2 Power Surge. */
+  readonly isSurgeDrone?: boolean;
+}
+
+export type FlagshipSurgeKind = 'none' | 'drone_overload' | 'laser_volley' | 'super_shield';
+
+export interface PersistedBossCrewEntry {
+  readonly id: string;
+  readonly callsign: string;
+  readonly species: SpeciesId;
+  readonly roomId: number;
+}
+
+export interface FlagshipCampaignState {
+  readonly phase: 1 | 2 | 3;
+  readonly defeatedPhases: readonly (1 | 2 | 3)[];
+  readonly beaconId: string | null;
+  readonly baseBeaconId: string | null;
+  readonly routeBeaconIds: readonly string[];
+  readonly jumpsToBase: number;
+  readonly baseAssaultCountdown: number | null;
+  readonly crewInitialized: boolean;
+  readonly survivingCrew: readonly PersistedBossCrewEntry[];
+  readonly aiFallbackActive: boolean;
+  readonly surgeTimerSec: number;
+  readonly surgeIntervalSec: number;
+  readonly surgeWarningRatio: number;
+  readonly surgeFlashSec: number;
+  readonly pendingSurgeKind: FlagshipSurgeKind;
+  readonly nextPhase3Surge: 'laser_volley' | 'super_shield';
+  readonly activeSurgeLabel: string;
+  readonly activeSurgeTimerSec: number;
+  readonly surgeDroneExpireSec: number;
+  readonly maxOvershieldHp: number;
+}
+
+export interface FallenBoarderHonor {
+  readonly callsign: string;
+  readonly species: SpeciesId;
+}
+
+export interface RunStatsState {
+  readonly sectorsCleared: number;
+  readonly shipsDefeated: number;
+  readonly scrapCollected: number;
+  readonly beaconsExplored: number;
+  readonly crewLost: number;
+  readonly fallenBoardersOnVictory: readonly FallenBoarderHonor[];
+  readonly victoryScore: number;
+  readonly defeatReason: 'hull' | 'crew' | 'citadel_destroyed' | null;
 }
 
 export interface HackingLinkState {
@@ -132,12 +182,13 @@ export interface VisualEffectState {
 
 export interface VictoryRewardModal {
   readonly enemyName: string;
-  readonly reason: 'hull_destroyed' | 'crew_eliminated' | 'distress_salvage' | 'surrender_accepted';
+  readonly reason: 'hull_destroyed' | 'crew_eliminated' | 'distress_salvage' | 'surrender_accepted' | 'flagship_phase_cleared';
   readonly scrap: number;
   readonly fuel: number;
   readonly ordnance: number;
   readonly droneParts: number;
   readonly bonusNote?: string;
+  readonly nextFlagshipPhase?: 2 | 3 | null;
   readonly grantWeaponId?: string | null;
   readonly grantDroneId?: string | null;
   readonly grantAugmentId?: string | null;
@@ -208,6 +259,10 @@ export type Wave1Command =
   | { readonly type: 'debug_instant_charge' }
   | { readonly type: 'debug_jump_next_battle' }
   | { readonly type: 'debug_jump_store' }
+  | { readonly type: 'debug_warp_sector8_citadel' }
+  | { readonly type: 'debug_trigger_boss_surge'; readonly phase?: 2 | 3; readonly surgeKind?: 'drone_overload' | 'laser_volley' | 'super_shield' }
+  | { readonly type: 'debug_kill_all_boss_crew' }
+  | { readonly type: 'debug_instant_victory' }
   | { readonly type: 'restart_run'; readonly seed?: number; readonly shipId?: string; readonly startMode?: 'combat' | 'hangar' };
 
 export interface SimEvent {
@@ -285,6 +340,8 @@ export interface SimState {
   readonly shotsHitPlayer: number;
   readonly shotsDodgedPlayer: number;
   readonly shotsDodgedEnemy: number;
+  readonly flagship: FlagshipCampaignState;
+  readonly runStats: RunStatsState;
 }
 
 export function toRenderSnapshot(state: SimState, alpha: number): CombatRenderSnapshot {
@@ -354,6 +411,7 @@ export function hashSimState(state: SimState): string {
     `dp=${state.droneParts}`,
     `hz=${hz}`,
     `ev=${ev}`,
+    `boss=${state.flagship.phase}:${state.flagship.beaconId ?? 'none'}:${state.flagship.baseAssaultCountdown ?? -1}:${state.flagship.aiFallbackActive ? 1 : 0}:${state.flagship.pendingSurgeKind}:${state.flagship.surgeTimerSec.toFixed(2)}`,
     `rng=${state.rng.state}/${state.rng.calls}`,
     `P[${summarizeShip(state.player)}]`,
     `E[${summarizeShip(state.enemy)}]`,

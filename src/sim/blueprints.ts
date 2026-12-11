@@ -8,12 +8,15 @@
 import {
   CORE_WEAPON_ARCHETYPES,
   DISPLAY_CONTRACT,
+  FLAGSHIP_ARTILLERY_BAYS,
+  FLAGSHIP_SPEC,
   HUD_LAYOUT,
   ORACLE_DRONES,
   ORACLE_WEAPONS,
   VANGUARD_A_BLUEPRINT,
   type DoorBlueprint,
   type DroneBlueprint,
+  type FlagshipArtilleryBaySpec,
   type HitResolutionBoundary,
   type OracleDroneEntry,
   type OracleWeaponEntry,
@@ -140,6 +143,131 @@ export const WEAPON_CATALOG: readonly WeaponBlueprint[] = [
     chainBoost: null,
     scrapCost: 42,
     rarity: 1,
+  },
+  // Sovereign Dreadnought isolated artillery turret blueprints (bound strictly to FLAGSHIP_ARTILLERY_BAYS)
+  {
+    id: 'boss_tri_pulse',
+    displayName: 'Tri-Pulse Artillery',
+    family: 'laser',
+    tags: ['laser'],
+    spriteSlotId: 'wpn_boss_artillery',
+    projectileSlotId: 'proj_laser_bolt',
+    power: FLAGSHIP_ARTILLERY_BAYS.tri_pulse.powerBars,
+    cooldownSec: FLAGSHIP_ARTILLERY_BAYS.tri_pulse.cooldownSec,
+    shots: FLAGSHIP_ARTILLERY_BAYS.tri_pulse.shots,
+    cosmeticDebrisShots: 0,
+    hullDamage: FLAGSHIP_ARTILLERY_BAYS.tri_pulse.hullDamage,
+    systemDamage: FLAGSHIP_ARTILLERY_BAYS.tri_pulse.hullDamage,
+    ionDamage: FLAGSHIP_ARTILLERY_BAYS.tri_pulse.ionDamage,
+    crewDamageHp: 15,
+    shieldPierce: FLAGSHIP_ARTILLERY_BAYS.tri_pulse.shieldPierce,
+    fireChancePct: FLAGSHIP_ARTILLERY_BAYS.tri_pulse.fireChancePct,
+    breachChancePct: FLAGSHIP_ARTILLERY_BAYS.tri_pulse.breachChancePct,
+    stunChancePct: 0,
+    stunSec: 0,
+    emptyRoomDoubleHull: false,
+    ordnanceCost: 0,
+    projectileSpeedPxPerSec: 250,
+    beamLengthPx: 0,
+    scatterRadiusPx: 0,
+    interceptableByDefenseDrone: false,
+    maxChargeLevels: 1,
+    chainBoost: null,
+    scrapCost: 0,
+    rarity: 0,
+  },
+  {
+    id: 'boss_salvo_torpedo',
+    displayName: 'Salvo Torpedo Pod',
+    family: 'missile',
+    tags: ['missile'],
+    spriteSlotId: 'wpn_boss_artillery',
+    projectileSlotId: 'proj_missile',
+    power: FLAGSHIP_ARTILLERY_BAYS.salvo_torpedo.powerBars,
+    cooldownSec: FLAGSHIP_ARTILLERY_BAYS.salvo_torpedo.cooldownSec,
+    shots: FLAGSHIP_ARTILLERY_BAYS.salvo_torpedo.shots,
+    cosmeticDebrisShots: 0,
+    hullDamage: FLAGSHIP_ARTILLERY_BAYS.salvo_torpedo.hullDamage,
+    systemDamage: FLAGSHIP_ARTILLERY_BAYS.salvo_torpedo.hullDamage,
+    ionDamage: FLAGSHIP_ARTILLERY_BAYS.salvo_torpedo.ionDamage,
+    crewDamageHp: 15,
+    shieldPierce: FLAGSHIP_ARTILLERY_BAYS.salvo_torpedo.shieldPierce,
+    fireChancePct: FLAGSHIP_ARTILLERY_BAYS.salvo_torpedo.fireChancePct,
+    breachChancePct: FLAGSHIP_ARTILLERY_BAYS.salvo_torpedo.breachChancePct,
+    stunChancePct: 0,
+    stunSec: 0,
+    emptyRoomDoubleHull: false,
+    ordnanceCost: 0,
+    projectileSpeedPxPerSec: 180,
+    beamLengthPx: 0,
+    scatterRadiusPx: 0,
+    interceptableByDefenseDrone: true,
+    maxChargeLevels: 1,
+    chainBoost: null,
+    scrapCost: 0,
+    rarity: 0,
+  },
+  {
+    id: 'boss_tri_ion',
+    displayName: 'Tri-Ion Cannon',
+    family: 'ion',
+    tags: ['ion'],
+    spriteSlotId: 'wpn_boss_artillery',
+    projectileSlotId: 'proj_ion_orb',
+    power: FLAGSHIP_ARTILLERY_BAYS.tri_ion.powerBars,
+    cooldownSec: FLAGSHIP_ARTILLERY_BAYS.tri_ion.cooldownSec,
+    shots: FLAGSHIP_ARTILLERY_BAYS.tri_ion.shots,
+    cosmeticDebrisShots: 0,
+    hullDamage: FLAGSHIP_ARTILLERY_BAYS.tri_ion.hullDamage,
+    systemDamage: 0,
+    ionDamage: FLAGSHIP_ARTILLERY_BAYS.tri_ion.ionDamage,
+    crewDamageHp: 0,
+    shieldPierce: FLAGSHIP_ARTILLERY_BAYS.tri_ion.shieldPierce,
+    fireChancePct: 0,
+    breachChancePct: 0,
+    stunChancePct: 0,
+    stunSec: 0,
+    emptyRoomDoubleHull: false,
+    ordnanceCost: 0,
+    projectileSpeedPxPerSec: 160,
+    beamLengthPx: 0,
+    scatterRadiusPx: 0,
+    interceptableByDefenseDrone: false,
+    maxChargeLevels: 1,
+    chainBoost: null,
+    scrapCost: 0,
+    rarity: 0,
+  },
+  {
+    id: 'boss_lance_beam',
+    displayName: 'Lance Beam Array',
+    family: 'beam',
+    tags: ['beam'],
+    spriteSlotId: 'wpn_boss_artillery',
+    projectileSlotId: null,
+    power: FLAGSHIP_ARTILLERY_BAYS.lance_beam.powerBars,
+    cooldownSec: FLAGSHIP_ARTILLERY_BAYS.lance_beam.cooldownSec,
+    shots: 1,
+    cosmeticDebrisShots: 0,
+    hullDamage: FLAGSHIP_ARTILLERY_BAYS.lance_beam.hullDamage,
+    systemDamage: FLAGSHIP_ARTILLERY_BAYS.lance_beam.hullDamage,
+    ionDamage: 0,
+    crewDamageHp: 30,
+    shieldPierce: FLAGSHIP_ARTILLERY_BAYS.lance_beam.shieldPierce,
+    fireChancePct: 0,
+    breachChancePct: 0,
+    stunChancePct: 0,
+    stunSec: 0,
+    emptyRoomDoubleHull: false,
+    ordnanceCost: 0,
+    projectileSpeedPxPerSec: 120,
+    beamLengthPx: FLAGSHIP_ARTILLERY_BAYS.lance_beam.beamLengthPx,
+    scatterRadiusPx: 0,
+    interceptableByDefenseDrone: false,
+    maxChargeLevels: 1,
+    chainBoost: null,
+    scrapCost: 0,
+    rarity: 0,
   },
 ];
 
@@ -1050,6 +1178,299 @@ export const CORSAIR_CRUISER_BLUEPRINT: ShipHullBlueprint = {
   ],
 };
 
+export type FlagshipBayId = FlagshipArtilleryBaySpec['id'];
+
+export const FLAGSHIP_PHASE_IDS: Readonly<Record<1 | 2 | 3, string>> = {
+  1: 'flagship_phase_1',
+  2: 'flagship_phase_2',
+  3: 'flagship_phase_3',
+};
+
+export const FLAGSHIP_BAY_ROOM_ID: Readonly<Record<FlagshipBayId, number>> = {
+  tri_pulse: 9,
+  salvo_torpedo: 10,
+  tri_ion: 11,
+  lance_beam: 12,
+};
+
+export const FLAGSHIP_BAY_WEAPON_ID: Readonly<Record<FlagshipBayId, string>> = {
+  tri_pulse: 'boss_tri_pulse',
+  salvo_torpedo: 'boss_salvo_torpedo',
+  tri_ion: 'boss_tri_ion',
+  lance_beam: 'boss_lance_beam',
+};
+
+export const FLAGSHIP_BAY_SHORT_LABEL: Readonly<Record<FlagshipBayId, string>> = {
+  tri_pulse: 'LSR',
+  salvo_torpedo: 'MSL',
+  tri_ion: 'ION',
+  lance_beam: 'BEM',
+};
+
+export function getFlagshipBayForWeaponId(weaponId: string): FlagshipBayId | null {
+  if (weaponId === 'boss_tri_pulse') return 'tri_pulse';
+  if (weaponId === 'boss_salvo_torpedo') return 'salvo_torpedo';
+  if (weaponId === 'boss_tri_ion') return 'tri_ion';
+  if (weaponId === 'boss_lance_beam') return 'lance_beam';
+  return null;
+}
+
+export function getFlagshipBayForRoomId(roomId: number): FlagshipBayId | null {
+  if (roomId === 9) return 'tri_pulse';
+  if (roomId === 10) return 'salvo_torpedo';
+  if (roomId === 11) return 'tri_ion';
+  if (roomId === 12) return 'lance_beam';
+  return null;
+}
+
+export function isFlagshipBlueprintId(blueprintId: string): boolean {
+  return (
+    blueprintId === 'flagship_phase_1' ||
+    blueprintId === 'flagship_phase_2' ||
+    blueprintId === 'flagship_phase_3'
+  );
+}
+
+export function getFlagshipPhaseFromBlueprintId(blueprintId: string): 1 | 2 | 3 | null {
+  if (blueprintId === 'flagship_phase_1') return 1;
+  if (blueprintId === 'flagship_phase_2') return 2;
+  if (blueprintId === 'flagship_phase_3') return 3;
+  return null;
+}
+
+const FLAGSHIP_PHASE_1_SPEC = FLAGSHIP_SPEC.phases[0]!;
+const FLAGSHIP_PHASE_2_SPEC = FLAGSHIP_SPEC.phases[1]!;
+const FLAGSHIP_PHASE_3_SPEC = FLAGSHIP_SPEC.phases[2]!;
+
+const FLAGSHIP_CORE_DOORS_SPLIT: readonly DoorBlueprint[] = [
+  { id: 0, gridX: 2, gridY: 3, orientation: 'vertical', roomA: 0, roomB: 1, isAirlock: false },
+  { id: 1, gridX: 2, gridY: 4, orientation: 'vertical', roomA: 0, roomB: 2, isAirlock: false },
+  { id: 2, gridX: 2, gridY: 4, orientation: 'horizontal', roomA: 1, roomB: 2, isAirlock: false },
+  { id: 3, gridX: 3, gridY: 3, orientation: 'vertical', roomA: 1, roomB: 3, isAirlock: false },
+  { id: 4, gridX: 3, gridY: 4, orientation: 'vertical', roomA: 2, roomB: 3, isAirlock: false },
+  { id: 5, gridX: 4, gridY: 3, orientation: 'vertical', roomA: 3, roomB: 4, isAirlock: false },
+  { id: 6, gridX: 4, gridY: 4, orientation: 'vertical', roomA: 3, roomB: 5, isAirlock: false },
+  { id: 7, gridX: 4, gridY: 4, orientation: 'horizontal', roomA: 4, roomB: 5, isAirlock: false },
+  { id: 8, gridX: 5, gridY: 3, orientation: 'vertical', roomA: 4, roomB: 6, isAirlock: false },
+  { id: 9, gridX: 5, gridY: 4, orientation: 'vertical', roomA: 5, roomB: 8, isAirlock: false },
+  { id: 10, gridX: 5, gridY: 4, orientation: 'horizontal', roomA: 6, roomB: 8, isAirlock: false },
+];
+
+const FLAGSHIP_CORE_DOORS_PHASE3: readonly DoorBlueprint[] = [
+  { id: 0, gridX: 2, gridY: 3, orientation: 'vertical', roomA: 0, roomB: 1, isAirlock: false },
+  { id: 1, gridX: 2, gridY: 4, orientation: 'vertical', roomA: 0, roomB: 1, isAirlock: false },
+  { id: 3, gridX: 3, gridY: 3, orientation: 'vertical', roomA: 1, roomB: 3, isAirlock: false },
+  { id: 4, gridX: 3, gridY: 4, orientation: 'vertical', roomA: 1, roomB: 3, isAirlock: false },
+  { id: 5, gridX: 4, gridY: 3, orientation: 'vertical', roomA: 3, roomB: 4, isAirlock: false },
+  { id: 6, gridX: 4, gridY: 4, orientation: 'vertical', roomA: 3, roomB: 5, isAirlock: false },
+  { id: 7, gridX: 4, gridY: 4, orientation: 'horizontal', roomA: 4, roomB: 5, isAirlock: false },
+  { id: 8, gridX: 5, gridY: 3, orientation: 'vertical', roomA: 4, roomB: 6, isAirlock: false },
+  { id: 9, gridX: 5, gridY: 4, orientation: 'vertical', roomA: 5, roomB: 8, isAirlock: false },
+  { id: 10, gridX: 5, gridY: 4, orientation: 'horizontal', roomA: 6, roomB: 8, isAirlock: false },
+];
+
+const FLAGSHIP_CORE_CREW: ShipHullBlueprint['startCrew'] = [
+  { species: 'terran', callsign: 'Vark', roomId: 0 },
+  { species: 'terran', callsign: 'Renn', roomId: 3 },
+  { species: 'terran', callsign: 'Malk', roomId: 3 },
+  { species: 'terran', callsign: 'Thal', roomId: 4 },
+  { species: 'terran', callsign: 'Kov', roomId: 5 },
+  { species: 'terran', callsign: 'Benn', roomId: 6 },
+  { species: 'terran', callsign: 'Sera', roomId: 8 },
+];
+
+/**
+ * Sovereign Dreadnought — Phase 1 (`hull_boss_phase_1`, 184x220 flipped left-facing).
+ * 7x8 deck (168x192) centered zero-offset over spine anchor (92, 110); core rooms span gx=1..5 inside
+ * the baked ribbed deck bed and isolated artillery bays mount along wing column gx=4 so every single
+ * active room pixel sits 100% inside opaque armor with generous nose/tail/wingtip margin.
+ */
+export const FLAGSHIP_PHASE_1_BLUEPRINT: ShipHullBlueprint = {
+  id: 'flagship_phase_1',
+  displayName: `${FLAGSHIP_SPEC.name} I`,
+  faction: 'directorate',
+  role: 'boss',
+  spriteSlotId: 'hull_boss_phase_1',
+  facing: -1,
+  gridCols: 7,
+  gridRows: 8,
+  maxHull: FLAGSHIP_PHASE_1_SPEC.hull,
+  startReactor: 42,
+  weaponSlots: 4,
+  droneSlots: 0,
+  startOrdnance: 99,
+  startDroneParts: 99,
+  startFuel: 0,
+  startWeaponIds: ['boss_tri_ion', 'boss_tri_pulse', 'boss_salvo_torpedo', 'boss_lance_beam'],
+  startDroneIds: [],
+  startAugmentIds: [],
+  startCrew: [
+    ...FLAGSHIP_CORE_CREW,
+    { species: 'terran', callsign: 'Sorn', roomId: FLAGSHIP_BAY_ROOM_ID.tri_ion },
+    { species: 'terran', callsign: 'Kael', roomId: FLAGSHIP_BAY_ROOM_ID.tri_pulse },
+    { species: 'terran', callsign: 'Drax', roomId: FLAGSHIP_BAY_ROOM_ID.salvo_torpedo },
+    { species: 'terran', callsign: 'Tarn', roomId: FLAGSHIP_BAY_ROOM_ID.lance_beam },
+  ],
+  startSystemLevels: {
+    piloting: 3,
+    shields: FLAGSHIP_PHASE_1_SPEC.shieldsStandard,
+    engines: FLAGSHIP_PHASE_1_SPEC.engines,
+    oxygen: 2,
+    cloaking: 2,
+    hacking: 3,
+    medbay: 3,
+    doors: 3,
+    artillery: 4,
+  },
+  rooms: [
+    { id: 0, gridX: 1, gridY: 3, cols: 1, rows: 2, sizeClass: '1x2', systemId: 'piloting', consoleTileIndex: 0 },
+    { id: 1, gridX: 2, gridY: 3, cols: 1, rows: 1, sizeClass: '1x1', systemId: 'cloaking', consoleTileIndex: 0 },
+    { id: 2, gridX: 2, gridY: 4, cols: 1, rows: 1, sizeClass: '1x1', systemId: 'hacking', consoleTileIndex: 0 },
+    { id: 3, gridX: 3, gridY: 3, cols: 1, rows: 2, sizeClass: '1x2', systemId: 'shields', consoleTileIndex: 0 },
+    { id: 4, gridX: 4, gridY: 3, cols: 1, rows: 1, sizeClass: '1x1', systemId: 'medbay', consoleTileIndex: 0 },
+    { id: 5, gridX: 4, gridY: 4, cols: 1, rows: 1, sizeClass: '1x1', systemId: 'doors', consoleTileIndex: 0 },
+    { id: 6, gridX: 5, gridY: 3, cols: 1, rows: 1, sizeClass: '1x1', systemId: 'oxygen', consoleTileIndex: 0 },
+    { id: 8, gridX: 5, gridY: 4, cols: 1, rows: 1, sizeClass: '1x1', systemId: 'engines', consoleTileIndex: 0 },
+    // 4 isolated wing-pod & inner-shoulder artillery weapon bays (no doors connecting to core deck)
+    { id: 11, gridX: 4, gridY: 0, cols: 1, rows: 1, sizeClass: '1x1', systemId: 'artillery', consoleTileIndex: 0 },
+    { id: 9, gridX: 4, gridY: 2, cols: 1, rows: 1, sizeClass: '1x1', systemId: 'artillery', consoleTileIndex: 0 },
+    { id: 10, gridX: 4, gridY: 5, cols: 1, rows: 1, sizeClass: '1x1', systemId: 'artillery', consoleTileIndex: 0 },
+    { id: 12, gridX: 4, gridY: 7, cols: 1, rows: 1, sizeClass: '1x1', systemId: 'artillery', consoleTileIndex: 0 },
+  ],
+  doors: FLAGSHIP_CORE_DOORS_SPLIT,
+  hardpoints: [
+    { slotIndex: 0, offsetX: 98, offsetY: 12, mirrorY: false },
+    { slotIndex: 1, offsetX: 98, offsetY: 60, mirrorY: false },
+    { slotIndex: 2, offsetX: 98, offsetY: 132, mirrorY: true },
+    { slotIndex: 3, offsetX: 98, offsetY: 180, mirrorY: true },
+  ],
+};
+
+/**
+ * Sovereign Dreadnought — Phase 2 (`hull_boss_phase_2`, upper outer wing sheared off).
+ * Upper outer Tri-Ion bay (room 11) is detached/disabled; Drone Control L8 deploys Boarding,
+ * Combat, and Defense drones alongside periodic Drone Overload Power Surges.
+ */
+export const FLAGSHIP_PHASE_2_BLUEPRINT: ShipHullBlueprint = {
+  id: 'flagship_phase_2',
+  displayName: `${FLAGSHIP_SPEC.name} II`,
+  faction: 'directorate',
+  role: 'boss',
+  spriteSlotId: 'hull_boss_phase_2',
+  facing: -1,
+  gridCols: 7,
+  gridRows: 8,
+  maxHull: FLAGSHIP_PHASE_2_SPEC.hull,
+  startReactor: 44,
+  weaponSlots: 3,
+  droneSlots: 3,
+  startOrdnance: 99,
+  startDroneParts: 99,
+  startFuel: 0,
+  startWeaponIds: ['boss_tri_pulse', 'boss_salvo_torpedo', 'boss_lance_beam'],
+  startDroneIds: ['boarding', 'combat_1', 'defense_1'],
+  startAugmentIds: [],
+  startCrew: [
+    ...FLAGSHIP_CORE_CREW,
+    { species: 'terran', callsign: 'Kael', roomId: FLAGSHIP_BAY_ROOM_ID.tri_pulse },
+    { species: 'terran', callsign: 'Drax', roomId: FLAGSHIP_BAY_ROOM_ID.salvo_torpedo },
+    { species: 'terran', callsign: 'Tarn', roomId: FLAGSHIP_BAY_ROOM_ID.lance_beam },
+  ],
+  startSystemLevels: {
+    piloting: 3,
+    shields: FLAGSHIP_PHASE_2_SPEC.shieldsStandard,
+    engines: FLAGSHIP_PHASE_2_SPEC.engines,
+    oxygen: 2,
+    drones: 8,
+    medbay: 3,
+    artillery: 4,
+  },
+  rooms: [
+    { id: 0, gridX: 1, gridY: 3, cols: 1, rows: 2, sizeClass: '1x2', systemId: 'piloting', consoleTileIndex: 0 },
+    { id: 1, gridX: 2, gridY: 3, cols: 1, rows: 1, sizeClass: '1x1', systemId: null, consoleTileIndex: null },
+    { id: 2, gridX: 2, gridY: 4, cols: 1, rows: 1, sizeClass: '1x1', systemId: 'drones', consoleTileIndex: 0 },
+    { id: 3, gridX: 3, gridY: 3, cols: 1, rows: 2, sizeClass: '1x2', systemId: 'shields', consoleTileIndex: 0 },
+    { id: 4, gridX: 4, gridY: 3, cols: 1, rows: 1, sizeClass: '1x1', systemId: 'medbay', consoleTileIndex: 0 },
+    { id: 5, gridX: 4, gridY: 4, cols: 1, rows: 1, sizeClass: '1x1', systemId: null, consoleTileIndex: null },
+    { id: 6, gridX: 5, gridY: 3, cols: 1, rows: 1, sizeClass: '1x1', systemId: 'oxygen', consoleTileIndex: 0 },
+    { id: 8, gridX: 5, gridY: 4, cols: 1, rows: 1, sizeClass: '1x1', systemId: 'engines', consoleTileIndex: 0 },
+    // 3 surviving isolated artillery bays (upper outer Tri-Ion bay sheared off)
+    { id: 9, gridX: 4, gridY: 2, cols: 1, rows: 1, sizeClass: '1x1', systemId: 'artillery', consoleTileIndex: 0 },
+    { id: 10, gridX: 4, gridY: 5, cols: 1, rows: 1, sizeClass: '1x1', systemId: 'artillery', consoleTileIndex: 0 },
+    { id: 12, gridX: 4, gridY: 7, cols: 1, rows: 1, sizeClass: '1x1', systemId: 'artillery', consoleTileIndex: 0 },
+  ],
+  doors: FLAGSHIP_CORE_DOORS_SPLIT,
+  hardpoints: [
+    { slotIndex: 0, offsetX: 98, offsetY: 60, mirrorY: false },
+    { slotIndex: 1, offsetX: 98, offsetY: 132, mirrorY: true },
+    { slotIndex: 2, offsetX: 98, offsetY: 180, mirrorY: true },
+  ],
+};
+
+/**
+ * Sovereign Dreadnought — Phase 3 (`hull_boss_phase_3`, both outer wings sheared off).
+ * Central command core pod with 2 surviving inner artillery bays (Tri-Pulse & Salvo Torpedo),
+ * 12 HP regenerating Super-Shield, Teleporter L2, Mind Control L3, and alternating surges.
+ */
+export const FLAGSHIP_PHASE_3_BLUEPRINT: ShipHullBlueprint = {
+  id: 'flagship_phase_3',
+  displayName: `${FLAGSHIP_SPEC.name} III`,
+  faction: 'directorate',
+  role: 'boss',
+  spriteSlotId: 'hull_boss_phase_3',
+  facing: -1,
+  gridCols: 7,
+  gridRows: 8,
+  maxHull: FLAGSHIP_PHASE_3_SPEC.hull,
+  startReactor: 32,
+  weaponSlots: 2,
+  droneSlots: 0,
+  startOrdnance: 99,
+  startDroneParts: 99,
+  startFuel: 0,
+  startWeaponIds: ['boss_tri_pulse', 'boss_salvo_torpedo'],
+  startDroneIds: [],
+  startAugmentIds: [],
+  startCrew: [
+    ...FLAGSHIP_CORE_CREW,
+    { species: 'terran', callsign: 'Kael', roomId: FLAGSHIP_BAY_ROOM_ID.tri_pulse },
+    { species: 'terran', callsign: 'Drax', roomId: FLAGSHIP_BAY_ROOM_ID.salvo_torpedo },
+  ],
+  startSystemLevels: {
+    piloting: 3,
+    shields: FLAGSHIP_PHASE_3_SPEC.shieldsStandard,
+    engines: FLAGSHIP_PHASE_3_SPEC.engines,
+    oxygen: 2,
+    teleporter: 2,
+    mind_control: 3,
+    medbay: 3,
+    artillery: 4,
+  },
+  rooms: [
+    { id: 0, gridX: 1, gridY: 3, cols: 1, rows: 2, sizeClass: '1x2', systemId: 'piloting', consoleTileIndex: 0 },
+    { id: 1, gridX: 2, gridY: 3, cols: 1, rows: 2, sizeClass: '1x2', systemId: 'teleporter', consoleTileIndex: 0 },
+    { id: 3, gridX: 3, gridY: 3, cols: 1, rows: 2, sizeClass: '1x2', systemId: 'shields', consoleTileIndex: 0 },
+    { id: 4, gridX: 4, gridY: 3, cols: 1, rows: 1, sizeClass: '1x1', systemId: 'medbay', consoleTileIndex: 0 },
+    { id: 5, gridX: 4, gridY: 4, cols: 1, rows: 1, sizeClass: '1x1', systemId: 'mind_control', consoleTileIndex: 0 },
+    { id: 6, gridX: 5, gridY: 3, cols: 1, rows: 1, sizeClass: '1x1', systemId: 'oxygen', consoleTileIndex: 0 },
+    { id: 8, gridX: 5, gridY: 4, cols: 1, rows: 1, sizeClass: '1x1', systemId: 'engines', consoleTileIndex: 0 },
+    // 2 surviving inner isolated artillery bays (both outer wing bays sheared off)
+    { id: 9, gridX: 4, gridY: 2, cols: 1, rows: 1, sizeClass: '1x1', systemId: 'artillery', consoleTileIndex: 0 },
+    { id: 10, gridX: 4, gridY: 5, cols: 1, rows: 1, sizeClass: '1x1', systemId: 'artillery', consoleTileIndex: 0 },
+  ],
+  doors: FLAGSHIP_CORE_DOORS_PHASE3,
+  hardpoints: [
+    { slotIndex: 0, offsetX: 98, offsetY: 60, mirrorY: false },
+    { slotIndex: 1, offsetX: 98, offsetY: 132, mirrorY: true },
+  ],
+};
+
+export const FLAGSHIP_HULL_POOL: readonly ShipHullBlueprint[] = [
+  FLAGSHIP_PHASE_1_BLUEPRINT,
+  FLAGSHIP_PHASE_2_BLUEPRINT,
+  FLAGSHIP_PHASE_3_BLUEPRINT,
+];
+
 export const ENEMY_HULL_POOL: readonly ShipHullBlueprint[] = [
   CORSAIR_RAIDER_BLUEPRINT,
   DIRECTORATE_SCOUT_BLUEPRINT,
@@ -1058,6 +1479,7 @@ export const ENEMY_HULL_POOL: readonly ShipHullBlueprint[] = [
 
 const HULL_BY_ID: ReadonlyMap<string, ShipHullBlueprint> = new Map([
   ...PLAYER_HULL_POOL.map((bp) => [bp.id, bp] as const),
+  ...FLAGSHIP_HULL_POOL.map((bp) => [bp.id, bp] as const),
   [CORSAIR_RAIDER_BLUEPRINT.id, CORSAIR_RAIDER_BLUEPRINT],
   [DIRECTORATE_SCOUT_BLUEPRINT.id, DIRECTORATE_SCOUT_BLUEPRINT],
   [CORSAIR_CRUISER_BLUEPRINT.id, CORSAIR_CRUISER_BLUEPRINT],
@@ -1077,7 +1499,7 @@ export function computeShipLayoutOrigin(
   const deckW = blueprint.gridCols * DISPLAY_CONTRACT.deckTilePx;
   const deckH = blueprint.gridRows * DISPLAY_CONTRACT.deckTilePx;
   const x = pane.x + Math.floor((pane.w - deckW) / 2) + (side === 'enemy' ? 2 : 0);
-  const y = pane.y + Math.floor((pane.h - deckH) / 2) + (side === 'enemy' ? 2 : 0);
+  const y = pane.y + Math.floor((pane.h - deckH) / 2) + (side === 'enemy' && blueprint.role !== 'boss' ? 2 : 0);
   return { x, y };
 }
 
@@ -1086,14 +1508,20 @@ export function computeHitBoundary(
   blueprint: ShipHullBlueprint,
   originX: number,
   originY: number,
+  isBoss: boolean = blueprint.role === 'boss',
 ): HitResolutionBoundary {
   const deckW = blueprint.gridCols * DISPLAY_CONTRACT.deckTilePx;
   const deckH = blueprint.gridRows * DISPLAY_CONTRACT.deckTilePx;
   const cx = originX + Math.floor(deckW / 2);
   const cy = originY + Math.floor(deckH / 2);
-  const rx = Math.floor(deckW / 2) + 27;
-  const ry = Math.floor(deckH / 2) + 25;
-  const mode = HUD_LAYOUT.combatModes.standard;
+  const isBossHull = blueprint.role === 'boss';
+  const rx = isBossHull ? 98 : Math.floor(deckW / 2) + 27;
+  const ry = isBossHull
+    ? blueprint.id === 'flagship_phase_3'
+      ? 84
+      : 108
+    : Math.floor(deckH / 2) + 25;
+  const mode = isBoss ? HUD_LAYOUT.combatModes.boss : HUD_LAYOUT.combatModes.standard;
   return {
     side,
     facing: blueprint.facing,
@@ -1175,8 +1603,9 @@ export function getHardpointMuzzlePx(
   slotIndex: number,
 ): Point2 {
   const m = getHardpointMountPx(blueprint, originX, originY, slotIndex);
+  const barrelLen = blueprint.role === 'boss' ? 28 : 20;
   return {
-    x: m.x + blueprint.facing * 20,
+    x: m.x + blueprint.facing * barrelLen,
     y: m.y,
   };
 }
