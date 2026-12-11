@@ -4234,11 +4234,12 @@ function drawStoreModal(ctx: CanvasRenderingContext2D, state: SimState, ui: Rend
   });
 
   // Weapon offers
+  const playerHullBp = getHullBlueprint(state.player.blueprintId);
   layout.weapons.forEach((btn, i) => {
     const offer = store.weapons[i];
     if (!offer) return;
     const wbp = getWeaponBlueprint(offer.weaponId);
-    const canBuy = !offer.sold && state.scrap >= offer.cost && state.player.weapons.length < 4;
+    const canBuy = !offer.sold && state.scrap >= offer.cost && state.player.weapons.length < playerHullBp.weaponSlots;
     drawRetroButton(ctx, btn.rect, {
       fill: '#283344',
       hovered: pointInRect(ui.pointerX, ui.pointerY, btn.rect),
@@ -4247,20 +4248,20 @@ function drawStoreModal(ctx: CanvasRenderingContext2D, state: SimState, ui: Rend
       outlinePx: 1,
     });
     if (hasSprite(wbp.spriteSlotId)) {
-      drawSprite1x(ctx, wbp.spriteSlotId, btn.rect.x + 4, btn.rect.y + 10, { frame: 5, useAnchor: false });
+      drawSprite1x(ctx, wbp.spriteSlotId, btn.rect.x + 4, btn.rect.y + 9, { frame: 5, useAnchor: false });
     }
-    drawPixelText(ctx, wbp.displayName.slice(0, 16), btn.rect.x + 42, btn.rect.y + 7, canBuy ? PALETTE.textPrimary : PALETTE.textMuted, false);
+    drawPixelText(ctx, wbp.displayName.slice(0, 16), btn.rect.x + 42, btn.rect.y + 6, canBuy ? PALETTE.textPrimary : PALETTE.textMuted, false);
     const dmgStat = wbp.ionDamage > 0 && wbp.hullDamage === 0 ? `ION ${wbp.ionDamage}` : `DMG ${wbp.hullDamage}`;
     drawPixelText(
       ctx,
       `PWR ${wbp.power}  ${dmgStat}  CD ${wbp.cooldownSec}S`,
       btn.rect.x + 42,
-      btn.rect.y + 16,
+      btn.rect.y + 15,
       PALETTE.textMuted,
       false,
     );
     const rightTag = offer.sold ? 'SOLD' : `${offer.cost} SCRAP`;
-    drawPixelText(ctx, rightTag, btn.rect.x + 42, btn.rect.y + 25, offer.sold ? PALETTE.reactorGreen : canBuy ? PALETTE.autoFireGold : PALETTE.damageRed, false);
+    drawPixelText(ctx, rightTag, btn.rect.x + 42, btn.rect.y + 24, offer.sold ? PALETTE.reactorGreen : canBuy ? PALETTE.autoFireGold : PALETTE.damageRed, false);
   });
 
   // System offers
@@ -4269,7 +4270,10 @@ function drawStoreModal(ctx: CanvasRenderingContext2D, state: SimState, ui: Rend
     if (!offer) return;
     const spec = SYSTEM_PARITY_TABLE[offer.systemId];
     const owned = state.player.systems.some((s) => s.id === offer.systemId);
-    const canBuy = !offer.sold && !owned && state.scrap >= offer.cost;
+    const exclOwned = Boolean(
+      spec.mutuallyExclusiveWith && state.player.systems.some((s) => s.id === spec.mutuallyExclusiveWith),
+    );
+    const canBuy = !offer.sold && !owned && !exclOwned && state.scrap >= offer.cost;
     drawRetroButton(ctx, btn.rect, {
       fill: '#213646',
       hovered: pointInRect(ui.pointerX, ui.pointerY, btn.rect),
@@ -4278,10 +4282,10 @@ function drawStoreModal(ctx: CanvasRenderingContext2D, state: SimState, ui: Rend
       outlinePx: 1,
     });
     if (hasSprite('icons_hud_micro')) {
-      drawSprite1x(ctx, 'icons_hud_micro', btn.rect.x + 14, btn.rect.y + 16, { frame: SYSTEM_INDEX_MAP[offer.systemId] });
+      drawSprite1x(ctx, 'icons_hud_micro', btn.rect.x + 14, btn.rect.y + 15, { frame: SYSTEM_INDEX_MAP[offer.systemId] });
     }
-    drawPixelText(ctx, `${spec.label.toUpperCase()} SYS`, btn.rect.x + 28, btn.rect.y + 8, canBuy ? PALETTE.textBlueOption : PALETTE.textMuted, false);
-    const tag = owned || offer.sold ? 'INSTALLED' : `${offer.cost} SCRAP`;
+    drawPixelText(ctx, `${spec.label.toUpperCase()} SYS`, btn.rect.x + 28, btn.rect.y + 7, canBuy ? PALETTE.textBlueOption : PALETTE.textMuted, false);
+    const tag = owned || offer.sold ? 'INSTALLED' : exclOwned ? 'LOCKED' : `${offer.cost} SCRAP`;
     drawPixelText(ctx, tag, btn.rect.x + 28, btn.rect.y + 18, owned || offer.sold ? PALETTE.reactorGreen : canBuy ? PALETTE.autoFireGold : PALETTE.damageRed, false);
   });
 
@@ -4289,6 +4293,7 @@ function drawStoreModal(ctx: CanvasRenderingContext2D, state: SimState, ui: Rend
   for (const btn of layout.upgrades) {
     let label = '';
     let cost: number | null = null;
+    let missingSys = false;
     if (btn.item.kind === 'upgrade_reactor') {
       cost = REACTOR_SPEC.costForNextBar(state.player.reactorTotal);
       label = `REACTOR ${state.player.reactorTotal}->${state.player.reactorTotal + 1}`;
@@ -4296,7 +4301,10 @@ function drawStoreModal(ctx: CanvasRenderingContext2D, state: SimState, ui: Rend
       const targetSysId = btn.item.systemId;
       const sys = state.player.systems.find((s) => s.id === targetSysId);
       const spec = SYSTEM_PARITY_TABLE[targetSysId];
-      if (sys && sys.level < spec.maxPower) {
+      if (!sys) {
+        missingSys = true;
+        label = `${spec.shortCode} NOT INST`;
+      } else if (sys.level < spec.maxPower) {
         cost = spec.stepUpgradeCosts[sys.level - 1] ?? null;
         label = `${spec.shortCode} L${sys.level}->L${sys.level + 1}`;
       } else {
@@ -4312,7 +4320,7 @@ function drawStoreModal(ctx: CanvasRenderingContext2D, state: SimState, ui: Rend
       outlinePx: 1,
     });
     drawPixelText(ctx, label, btn.rect.x + 6, btn.rect.y + 7, enabled ? PALETTE.textPrimary : PALETTE.textMuted, false);
-    const price = cost !== null ? `${cost}` : 'MAX';
+    const price = cost !== null ? `${cost}` : missingSys ? '---' : 'MAX';
     drawPixelText(ctx, price, btn.rect.x + btn.rect.w - measurePixelText(price) - 6, btn.rect.y + 7, enabled ? PALETTE.autoFireGold : PALETTE.textMuted, false);
   }
 }

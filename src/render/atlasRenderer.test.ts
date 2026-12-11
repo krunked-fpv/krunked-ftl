@@ -25,6 +25,7 @@ import {
   getHangarScreenLayout,
   getPlaytestDrawerLayout,
   getSpeedChipRects,
+  getStoreModalLayout,
   hitTestAudioControl,
 } from './hitTest';
 import { resolveHoverTooltip } from './tooltips';
@@ -751,5 +752,33 @@ describe('Wave 4 — HUD Audio Controls & F9 Audio Triggers', () => {
       expect(on.length).toBeGreaterThan(8);
       expect(muted).not.toEqual(on);
     }
+  });
+
+  it('exposes both Store P1 system offers inside panel bounds with zero weapon-card overlap (Wraith A Shields + second system)', () => {
+    let s = createInitialSimState(202601, 'standard', 'wraith_a', 'combat', true);
+    s = stepSim(s, [{ type: 'open_sector_map' }, { type: 'jump_to_beacon', beaconId: 's0_b1' }], false).state;
+    expect(s.mode).toBe('store');
+    expect(s.store?.systems).toHaveLength(2);
+    expect(s.store?.systems[0]?.systemId).toBe('shields');
+
+    const layout = getStoreModalLayout(s);
+    expect(layout.systems).toHaveLength(2);
+    const p = layout.panel;
+    const allCenter = [...layout.weapons, ...layout.systems];
+    for (const entry of allCenter) {
+      expect(entry.rect.x).toBeGreaterThanOrEqual(p.x + 2);
+      expect(entry.rect.x + entry.rect.w).toBeLessThanOrEqual(p.x + p.w - 2);
+      expect(entry.rect.y).toBeGreaterThanOrEqual(p.y + 40);
+      expect(entry.rect.y + entry.rect.h).toBeLessThanOrEqual(p.y + p.h - 4);
+    }
+    for (let i = 0; i < allCenter.length - 1; i += 1) {
+      const a = allCenter[i]!.rect;
+      const b = allCenter[i + 1]!.rect;
+      expect(a.y + a.h).toBeLessThan(b.y);
+    }
+    // Render Store P1 cleanly without throwing
+    const rec = createRecordingCtx();
+    renderGameFrame(rec.ctx, s, makeBaseUi(), 1);
+    expect(rec.rects.length).toBeGreaterThan(20);
   });
 });

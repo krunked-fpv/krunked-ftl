@@ -324,6 +324,7 @@ export function generateSectorMap(
   const jumpRadius = SECTOR_MAP_BOUNDS.jumpRadiusPx;
 
   // Deterministic 5-column tactical web guaranteed reachable from start to exit
+  // with every col c -> col c+1 edge strictly inside jumpRadiusPx (112px) even under max jitter (±8, ±7).
   const anchors: readonly { readonly x: number; readonly y: number; readonly col: number }[] = [
     { x: 108, y: 176, col: 0 }, // b0 start
     { x: 186, y: 118, col: 1 }, // b1 store (always adjacent to start)
@@ -332,11 +333,11 @@ export function generateSectorMap(
     { x: 274, y: 108, col: 2 }, // b4 solar_flare / contact
     { x: 282, y: 168, col: 2 }, // b5 distress
     { x: 270, y: 234, col: 2 }, // b6 pulsar / contact
-    { x: 364, y: 118, col: 3 }, // b7 store / nebula
-    { x: 372, y: 184, col: 3 }, // b8 quest / contact
-    { x: 358, y: 244, col: 3 }, // b9 distress
-    { x: 454, y: 146, col: 4 }, // b10 repair (sec8) / hostile hazard
-    { x: 450, y: 218, col: 4 }, // b11 contact / nebula
+    { x: 362, y: 118, col: 3 }, // b7 store / nebula
+    { x: 370, y: 182, col: 3 }, // b8 quest / contact
+    { x: 362, y: 240, col: 3 }, // b9 distress
+    { x: 448, y: 144, col: 4 }, // b10 repair (sec8) / hostile hazard
+    { x: 446, y: 214, col: 4 }, // b11 contact / nebula
     { x: 532, y: 178, col: 5 }, // b12 exit
   ];
 
@@ -346,9 +347,9 @@ export function generateSectorMap(
     let jitterX = 0;
     let jitterY = 0;
     if (i > 0 && i < anchors.length - 1) {
-      const jx = nextInt(rng, -10, 10);
+      const jx = nextInt(rng, -8, 8);
       rng = jx.rng;
-      const jy = nextInt(rng, -9, 9);
+      const jy = nextInt(rng, -7, 7);
       rng = jy.rng;
       jitterX = jx.value;
       jitterY = jy.value;
@@ -504,10 +505,23 @@ export function generateSectorMap(
   };
 }
 
+const STORE_SYSTEM_POOL: readonly SystemId[] = [
+  'shields',
+  'cloaking',
+  'drones',
+  'teleporter',
+  'hacking',
+  'mind_control',
+  'backup_battery',
+  'sensors',
+  'doors',
+];
+
 export function generateStoreInventory(
   beaconId: string,
   sectorIndex: number,
   initialRng: SimRngState,
+  ownedSystemIds?: readonly SystemId[],
 ): { readonly store: StoreState; readonly rng: SimRngState } {
   let rng = initialRng;
   const pool = ['cleaver_beam', 'anvil_cannon_1', 'shrapnel_flak_1', 'arc_disruptor_2', 'pulse_repeater_1', 'phase_charge_1'];
@@ -530,13 +544,32 @@ export function generateStoreInventory(
   rng = aPick.rng;
   const augPicks = [LONG_RANGE_SCANNER_ID, otherAugs[aPick.value]!.id];
 
-  const sysPool: readonly SystemId[] = ['cloaking', 'drones', 'teleporter', 'hacking', 'mind_control', 'backup_battery'];
-  const sOff = nextInt(rng, 0, sysPool.length - 1);
+  const ownedSet = ownedSystemIds ? new Set<SystemId>(ownedSystemIds) : null;
+  const eligibleSysPool = ownedSet
+    ? STORE_SYSTEM_POOL.filter((id) => {
+        if (ownedSet.has(id)) return false;
+        const excl = SYSTEM_PARITY_TABLE[id].mutuallyExclusiveWith;
+        return !excl || !ownedSet.has(excl);
+      })
+    : [...STORE_SYSTEM_POOL];
+  const candidateSys = eligibleSysPool.length > 0 ? eligibleSysPool : [...STORE_SYSTEM_POOL];
+  const sOff = nextInt(rng, 0, candidateSys.length - 1);
   rng = sOff.rng;
-  const sysPicks: SystemId[] = ['cloaking'];
-  const altSys = sysPool[sOff.value]!;
-  if (altSys !== 'cloaking') sysPicks.push(altSys);
-  else sysPicks.push('backup_battery');
+  const sStep = nextInt(rng, 1, Math.max(1, candidateSys.length - 1));
+  rng = sStep.rng;
+  const sysPicks: SystemId[] = [];
+  // Hulls starting without Shields (e.g. Wraith Needle) reliably see Shields at stores alongside a rotating system.
+  if (ownedSet && !ownedSet.has('shields') && candidateSys.includes('shields')) {
+    sysPicks.push('shields');
+  }
+  for (let attempt = 0; attempt < candidateSys.length && sysPicks.length < 2; attempt += 1) {
+    const idx =
+      attempt === 0
+        ? sOff.value
+        : (sOff.value + sStep.value + attempt - 1) % candidateSys.length;
+    const pick = candidateSys[idx]!;
+    if (!sysPicks.includes(pick)) sysPicks.push(pick);
+  }
 
   const speciesPool: readonly SpeciesId[] = ['vexil', 'chitin', 'basalt', 'aether', 'mycel', 'ferric', 'terran', 'prism'];
   const cOff = nextInt(rng, 0, speciesPool.length - 1);

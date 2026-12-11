@@ -166,7 +166,34 @@ function isTerminalScreenMode(mode: GameScreenMode): boolean {
 }
 
 function isPlayerDefeatedState(state: SimState): boolean {
-  return !state.playtest.godMode && state.player.hull <= 0;
+  return !state.playtest.godMode && (state.player.hull <= 0 || state.runStats.defeatReason !== null);
+}
+
+function hasStoreAtCurrentBeacon(state: SimState): boolean {
+  return (
+    state.store !== null &&
+    (state.store.beaconId === state.sectorMap.currentBeaconId ||
+      state.store.beaconId.startsWith('debug_store_'))
+  );
+}
+
+function allocateUniqueCrewId(
+  state: SimState,
+  prefix: 'player_crew' | 'boarder',
+): { readonly id: string; readonly nextEntityId: number } {
+  const used = new Set<string>();
+  for (const c of state.player.crew) used.add(c.id);
+  if (state.enemy) {
+    for (const c of state.enemy.crew) used.add(c.id);
+  }
+  for (const entry of state.cloneQueue.player) used.add(entry.crew.id);
+  for (const entry of state.cloneQueue.enemy) used.add(entry.crew.id);
+  for (const b of state.battleStations.bindings) used.add(b.crewId);
+  let candidate = Math.max(1, state.nextEntityId);
+  while (used.has(`${prefix}_${candidate}`)) {
+    candidate += 1;
+  }
+  return { id: `${prefix}_${candidate}`, nextEntityId: candidate + 1 };
 }
 
 export function canPlayerOpenJumpMap(state: SimState): boolean {
@@ -334,8 +361,9 @@ function grantItemToPlayer(
       const used = cur.player.crew.filter((c) => c.roomId === room.id).map((c) => c.tileIndex);
       const tileIndex = pickFreeTileInRoom(room, used, false);
       const pt = getTileFootPointPx(cur.player.originX, cur.player.originY, room, tileIndex);
+      const alloc = allocateUniqueCrewId(cur, 'player_crew');
       const recruit: CrewEntityState = {
-        id: `player_crew_${cur.nextEntityId}`,
+        id: alloc.id,
         callsign,
         species: item.crewSpecies,
         owner: 'player',
@@ -355,7 +383,7 @@ function grantItemToPlayer(
       };
       cur = {
         ...cur,
-        nextEntityId: cur.nextEntityId + 1,
+        nextEntityId: alloc.nextEntityId,
         player: reconcileShipDerived({ ...cur.player, crew: [...cur.player.crew, recruit] }, cur.hazard, false),
       };
       notes.push(`CREW: ${callsign.toUpperCase()} (${spec.displayName.toUpperCase()})`);
@@ -2487,7 +2515,7 @@ export function createInitialSimState(
     statusBanner: `CONTACT: CORSAIR RAIDER - SELECT WEAPON [1-${Math.max(1, player.weapons.length)}] TO TARGET`,
     statusBannerTimerSec: 4.5,
     rng: rng1,
-    nextEntityId: 1,
+    nextEntityId: Math.max(1, player.crew.length),
     shotsFiredPlayer: 0,
     shotsHitPlayer: 0,
     shotsDodgedPlayer: 0,
@@ -2796,13 +2824,38 @@ function processFallenCrew(
         }
       }
       survivors = nextSurvivors;
+      const killedDroneSlots: { readonly side: ShipSide; readonly slotIndex: number }[] = [];
       activeDrones = activeDrones.filter((d) => {
         if (d.kind === 'interior' && d.aboardShip === shipSide && d.roomId === dead.roomId && d.owner !== deadEffOwner) {
           d.hp -= burst;
-          return d.hp > 0;
+          if (d.hp <= 0) {
+            if (!d.isSurgeDrone && d.slotIndex >= 0) {
+              killedDroneSlots.push({ side: d.owner, slotIndex: d.slotIndex });
+            }
+            return false;
+          }
+          return true;
         }
         return true;
       });
+      for (const ks of killedDroneSlots) {
+        const clearSlot = (ship: ShipRenderSnapshot): ShipRenderSnapshot =>
+          reconcileShipDerived(
+            {
+              ...ship,
+              drones: ship.drones.map((sl, idx) =>
+                idx === ks.slotIndex ? { ...sl, powered: false, deployed: false, destroyedCooldownSec: 10 } : sl,
+              ),
+            },
+            cur.hazard,
+            false,
+          );
+        if (ks.side === 'player') {
+          cur = { ...cur, player: clearSlot(cur.player) };
+        } else if (cur.enemy) {
+          cur = { ...cur, enemy: clearSlot(cur.enemy) };
+        }
+      }
       events.push({ tick: cur.tick, kind: 'aether_death_burst', detail: `${dead.id}:r${dead.roomId}:${burst}` });
       cur = withEffect(cur, 'ion_spark', dead.pos.x, dead.pos.y - 10, '', '#b8f25c', 0.45);
       cur = withEffect(cur, 'text', dead.pos.x, dead.pos.y - 18, `BURST -${burst}`, '#b8f25c', 1.0);
@@ -3641,8 +3694,9 @@ function spawnPlayerSpecies(state: SimState, species: SpeciesId, roomId?: number
   const tileIndex = pickFreeTileInRoom(room, used, false);
   const pt = getTileFootPointPx(state.player.originX, state.player.originY, room, tileIndex);
   const spec = SPECIES_SPECS[species];
+  const alloc = allocateUniqueCrewId(state, 'player_crew');
   const member: CrewEntityState = {
-    id: `player_crew_${state.nextEntityId}`,
+    id: alloc.id,
     callsign: spec.displayName.slice(0, 6).toUpperCase(),
     species,
     owner: 'player',
@@ -3662,7 +3716,7 @@ function spawnPlayerSpecies(state: SimState, species: SpeciesId, roomId?: number
   };
   const next: SimState = {
     ...state,
-    nextEntityId: state.nextEntityId + 1,
+    nextEntityId: alloc.nextEntityId,
     selectedCrewIds: [member.id],
     player: reconcileShipDerived({ ...state.player, crew: [...baseCrew, member] }, state.hazard, false),
   };
@@ -3893,7 +3947,8 @@ function openStoreForBeacon(
   applyCloneJumpHeal: boolean = false,
 ): SimState {
   const base = resetPlayerForNewBeacon({ ...state, hazard, enemy: null, isBossEncounter: false }, applyCloneJumpHeal);
-  const inv = generateStoreInventory(beaconId, base.sectorIndex, base.rng);
+  const ownedSystemIds = base.player.systems.map((s) => s.id);
+  const inv = generateStoreInventory(beaconId, base.sectorIndex, base.rng, ownedSystemIds);
   return setBanner(
     {
       ...base,
@@ -4053,18 +4108,21 @@ function applyJumpToBeacon(state: SimState, beaconId: string): SimState {
   const dest = map.nodes.find((n) => n.id === beaconId);
   if (!current || !dest) return state;
 
-  // Clicking the current exit beacon once clear (or with full warp charge) launches the sector transition
+  // Clicking the current exit beacon once clear (or with full warp charge) launches the sector transition.
+  // Keep active encounter/hazard intact until the player actually commits to the next sector so pressing Esc
+  // from sector_tree cannot despawn an active overtaken-exit ASB encounter for free.
   if (dest.id === current.id) {
     if (current.isExit && canPlayerOpenJumpMap(state)) {
       if (state.sectorIndex >= SECTOR_ECONOMY_SPEC.totalSectors - 1) {
-        const clean = resetPlayerForNewBeacon({ ...state, enemy: null, hazard: 'none' }, false);
-        return resolveSector8ExitInteraction(clean, current.id, 'keep', false);
+        return resolveSector8ExitInteraction(state, current.id, 'keep', false);
       }
       return {
-        ...resetPlayerForNewBeacon({ ...state, enemy: null, hazard: 'none' }, false),
+        ...state,
         mode: 'sector_tree',
         paused: true,
         speed: 0,
+        selectedWeaponSlot: null,
+        activeTargetMode: 'none',
       };
     }
     return state;
@@ -4094,6 +4152,7 @@ function applyJumpToBeacon(state: SimState, beaconId: string): SimState {
     ...state,
     fuel: remainingFuel,
     pursuitJumpCount: state.pursuitJumpCount + 1,
+    store: null,
     sectorMap: updatedMap,
     flagship: bossAdvance.flagship,
     runStats: wasUnvisited
@@ -4288,7 +4347,7 @@ function applyStorePurchase(state: SimState, item: StorePurchaseKind): SimState 
       const hullBp = getHullBlueprint(state.player.blueprintId);
       if (!offer || offer.sold || state.scrap < offer.cost) return state;
       if (state.player.weapons.length >= hullBp.weaponSlots) {
-        return setBanner(state, 'WEAPON BAYS FULL [4/4]', 2.0);
+        return setBanner(state, `WEAPON BAYS FULL [${hullBp.weaponSlots}/${hullBp.weaponSlots}]`, 2.0);
       }
       const wbp = getWeaponBlueprint(offer.weaponId);
       const newSlot: WeaponSlotState = {
@@ -4399,11 +4458,12 @@ function applyStorePurchase(state: SimState, item: StorePurchaseKind): SimState 
       const offer = store.systems[item.index];
       if (!offer || offer.sold || state.scrap < offer.cost) return state;
       if (findSystem(state.player, offer.systemId)) return state;
+      const spec = SYSTEM_PARITY_TABLE[offer.systemId];
+      if (spec.mutuallyExclusiveWith && findSystem(state.player, spec.mutuallyExclusiveWith)) return state;
       const hullBp = getHullBlueprint(state.player.blueprintId);
       const usedRooms = new Set(state.player.systems.map((s) => s.roomId));
       const emptyRoom = hullBp.rooms.find((r) => !usedRooms.has(r.id) && r.id === 6) ?? hullBp.rooms.find((r) => !usedRooms.has(r.id));
       if (!emptyRoom) return state;
-      const spec = SYSTEM_PARITY_TABLE[offer.systemId];
       const added: SystemSlotState = {
         id: offer.systemId,
         roomId: emptyRoom.id,
@@ -4556,8 +4616,9 @@ function spawnBoarderInRoom(state: SimState, species: SpeciesId, roomId: number)
   const tileIndex = pickFreeTileInRoom(room, used, false);
   const pt = getTileFootPointPx(state.player.originX, state.player.originY, room, tileIndex);
   const spec = SPECIES_SPECS[species];
+  const alloc = allocateUniqueCrewId(state, 'boarder');
   const boarder: CrewEntityState = {
-    id: `boarder_${state.nextEntityId}`,
+    id: alloc.id,
     callsign: 'RAIDER',
     species,
     owner: 'enemy',
@@ -4581,7 +4642,7 @@ function spawnBoarderInRoom(state: SimState, species: SpeciesId, roomId: number)
     false,
   );
   return setBanner(
-    { ...state, nextEntityId: state.nextEntityId + 1, player },
+    { ...state, nextEntityId: alloc.nextEntityId, player },
     `ALERT: ${spec.displayName.toUpperCase()} BOARDER DETECTED`,
     2.8,
   );
@@ -4755,7 +4816,7 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
         return state;
       }
       if (state.mode === 'ship_upgrade') {
-        return { ...state, mode: state.store ? 'store' : 'combat' };
+        return { ...state, mode: hasStoreAtCurrentBeacon(state) ? 'store' : 'combat' };
       }
       return {
         ...state,
@@ -5065,31 +5126,76 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
               })
           : [];
       const cloneSysClaim = findSystem(state.player, 'clone_bay');
+      const cloneOperational = Boolean(
+        cloneSysClaim && getOperationalCap(cloneSysClaim) > 0 && cloneSysClaim.hackedTimerSec <= 0,
+      );
       const cloneRoomClaim =
         (cloneSysClaim ? playerBp.rooms.find((r) => r.id === cloneSysClaim.roomId) : undefined) ?? homeRoom;
       const usedClone = state.player.crew.filter((c) => c.roomId === cloneRoomClaim.id).map((c) => c.tileIndex);
-      const revivedOnVictory: CrewEntityState[] =
-        cloneSysClaim && getOperationalCap(cloneSysClaim) > 0
-          ? state.cloneQueue.player.map((entry) => {
+      const decayXp = (v: number): number => Math.max(0, Math.round(v * 0.8 * 100) / 100);
+      const boardersLostOnHullBreakup: CrewEntityState[] =
+        reward.reason === 'hull_destroyed' && state.enemy
+          ? state.enemy.crew.filter((c) => c.owner === 'player' && c.hp > 0)
+          : [];
+      const clonedFromHullBreakup: CrewEntityState[] =
+        cloneOperational && boardersLostOnHullBreakup.length > 0
+          ? boardersLostOnHullBreakup.map((c) => {
               const tileIndex = pickFreeTileInRoom(cloneRoomClaim, usedClone, false);
               usedClone.push(tileIndex);
               const pt = getTileFootPointPx(state.player.originX, state.player.originY, cloneRoomClaim, tileIndex);
+              const baseMaxHp = SPECIES_SPECS[c.species].maxHp;
+              events.push({ tick: state.tick, kind: 'clone_revived', detail: `player:${c.id}` });
               return {
-                ...entry.crew,
+                ...c,
                 aboardShip: 'player' as ShipSide,
                 roomId: cloneRoomClaim.id,
                 tileIndex,
-                hp: entry.crew.maxHp,
+                hp: baseMaxHp,
+                maxHp: baseMaxHp,
+                mindControlledSec: 0,
+                stunSec: 0,
+                abilityCooldownSec: 0,
                 pos: { prevX: pt.x, prevY: pt.y, x: pt.x, y: pt.y },
                 pathWaypoints: [],
                 action: 'idle' as CrewActionState,
+                xp: {
+                  piloting: decayXp(c.xp.piloting),
+                  engines: decayXp(c.xp.engines),
+                  shields: decayXp(c.xp.shields),
+                  weapons: decayXp(c.xp.weapons),
+                  repair: decayXp(c.xp.repair),
+                  combat: decayXp(c.xp.combat),
+                },
               };
             })
           : [];
+      const revivedOnVictory: CrewEntityState[] = cloneOperational
+        ? state.cloneQueue.player.map((entry) => {
+            const tileIndex = pickFreeTileInRoom(cloneRoomClaim, usedClone, false);
+            usedClone.push(tileIndex);
+            const pt = getTileFootPointPx(state.player.originX, state.player.originY, cloneRoomClaim, tileIndex);
+            return {
+              ...entry.crew,
+              aboardShip: 'player' as ShipSide,
+              roomId: cloneRoomClaim.id,
+              tileIndex,
+              hp: entry.crew.maxHp,
+              pos: { prevX: pt.x, prevY: pt.y, x: pt.x, y: pt.y },
+              pathWaypoints: [],
+              action: 'idle' as CrewActionState,
+            };
+          })
+        : [];
+      const extraCrewLost =
+        (cloneOperational ? 0 : boardersLostOnHullBreakup.length) +
+        (cloneOperational ? 0 : state.cloneQueue.player.length);
       const player =
-        returnedBoarders.length > 0 || revivedOnVictory.length > 0
+        returnedBoarders.length > 0 || clonedFromHullBreakup.length > 0 || revivedOnVictory.length > 0
           ? reconcileShipDerived(
-              { ...state.player, crew: [...state.player.crew, ...returnedBoarders, ...revivedOnVictory] },
+              {
+                ...state.player,
+                crew: [...state.player.crew, ...returnedBoarders, ...clonedFromHullBreakup, ...revivedOnVictory],
+              },
               state.hazard,
               false,
             )
@@ -5100,6 +5206,42 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
         reward.reason === 'hull_destroyed' ||
         reward.reason === 'crew_eliminated' ||
         reward.reason === 'surrender_accepted';
+      const nextRunStats: RunStatsState = {
+        ...state.runStats,
+        scrapCollected: state.runStats.scrapCollected + Math.max(0, reward.scrap),
+        shipsDefeated: state.runStats.shipsDefeated + (countsAsKill ? 1 : 0),
+        crewLost: state.runStats.crewLost + extraCrewLost,
+      };
+      const survivingPlayerCrew = player.crew.filter((c) => c.owner === 'player' && c.hp > 0);
+      if (survivingPlayerCrew.length === 0 && !state.playtest.godMode) {
+        events.push({ tick: state.tick, kind: 'defeat', detail: 'crew' });
+        return setBanner(
+          {
+            ...state,
+            isBossEncounter: false,
+            player: repositionShipForMode(player, false),
+            mode: 'defeat',
+            paused: true,
+            speed: 0,
+            victoryReward: null,
+            enemy: null,
+            activeDrones: [],
+            hackingState: { player: null, enemy: null },
+            cloneQueue: { player: [], enemy: [] },
+            clonePowerLossSec: { player: 0, enemy: 0 },
+            activeTargetMode: 'none',
+            selectedCrewIds: [],
+            selectedWeaponSlot: null,
+            projectiles: [],
+            bombs: [],
+            beams: [],
+            pendingVolleyShots: [],
+            runStats: { ...nextRunStats, defeatReason: 'crew' },
+          },
+          'ALL CREW LOST — SHIP ADRIFT',
+          4.0,
+        );
+      }
       const afterBase: SimState = {
         ...state,
         isBossEncounter: false,
@@ -5108,11 +5250,7 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
         fuel: nextFuel,
         ordnance: state.ordnance + reward.ordnance,
         droneParts: state.droneParts + reward.droneParts,
-        runStats: {
-          ...state.runStats,
-          scrapCollected: state.runStats.scrapCollected + Math.max(0, reward.scrap),
-          shipsDefeated: state.runStats.shipsDefeated + (countsAsKill ? 1 : 0),
-        },
+        runStats: nextRunStats,
         victoryReward: null,
         enemy: null,
         activeDrones: [],
@@ -5120,6 +5258,12 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
         cloneQueue: { player: [], enemy: [] },
         clonePowerLossSec: { player: 0, enemy: 0 },
         activeTargetMode: 'none',
+        selectedCrewIds:
+          state.selectedCrewIds.filter((id) => survivingPlayerCrew.some((c) => c.id === id)).length > 0
+            ? state.selectedCrewIds.filter((id) => survivingPlayerCrew.some((c) => c.id === id))
+            : survivingPlayerCrew[0]
+              ? [survivingPlayerCrew[0].id]
+              : [],
         mode: 'sector_map',
         sectorMap: syncSectorPursuitPreview(
           state.sectorMap,
@@ -5377,8 +5521,8 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
       ) {
         return state;
       }
-      if (state.mode === 'sector_map' || state.mode === 'ship_upgrade') {
-        return { ...state, mode: state.store ? 'store' : 'combat' };
+      if (state.mode === 'sector_map') {
+        return { ...state, mode: hasStoreAtCurrentBeacon(state) ? 'store' : 'combat' };
       }
       if (state.victoryReward) {
         return applySingleCommand(state, { type: 'claim_victory_reward' }, events);
@@ -5402,7 +5546,7 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
         return state;
       }
       if (state.mode === 'sector_map' || state.mode === 'ship_upgrade') {
-        return { ...state, mode: state.store ? 'store' : 'combat' };
+        return { ...state, mode: hasStoreAtCurrentBeacon(state) ? 'store' : 'combat' };
       }
       if (state.mode === 'sector_tree') {
         return { ...state, mode: 'sector_map' };
@@ -6563,8 +6707,9 @@ function tickCrewForSide(
   const resolved = processFallenCrew(nextState, shipSide, initialSurvivors, initialFallen, events);
   nextState = resolved.state;
 
+  const latestSideShip = shipSide === 'player' ? nextState.player : nextState.enemy;
   const updatedShip = reconcileShipDerived(
-    { ...ship, doors, rooms, systems, crew: resolved.survivors },
+    { ...ship, drones: latestSideShip?.drones ?? ship.drones, doors, rooms, systems, crew: resolved.survivors },
     nextState.hazard,
     false,
   );
@@ -6771,6 +6916,10 @@ function tickCloneBay(state: SimState, events: SimEvent[]): SimState {
           ...cur,
           cloneQueue: { ...cur.cloneQueue, [side]: queue.slice(1) },
           clonePowerLossSec: { ...cur.clonePowerLossSec, [side]: 0 },
+          runStats:
+            side === 'player'
+              ? { ...cur.runStats, crewLost: cur.runStats.crewLost + 1 }
+              : cur.runStats,
         };
         events.push({ tick: cur.tick, kind: 'clone_dna_lost', detail: `${side}:${head.crew.id}` });
         if (side === 'player') {
@@ -6795,8 +6944,11 @@ function tickDrones(state: SimState, events: SimEvent[]): SimState {
   const destroyedSlots: { readonly side: ShipSide; readonly slotIndex: number; readonly cooldown: number }[] = [];
   const removedPodIds = new Set<number>();
 
-  for (const raw of state.activeDrones) {
-    if (removedPodIds.has(raw.id)) continue;
+  for (const origRaw of state.activeDrones) {
+    if (removedPodIds.has(origRaw.id)) continue;
+    const liveRaw = cur.activeDrones.find((x) => x.id === origRaw.id);
+    if (!liveRaw) continue;
+    const raw = liveRaw.hp !== origRaw.hp ? { ...origRaw, hp: liveRaw.hp } : origRaw;
     if (raw.hp <= 0) {
       if (!raw.isSurgeDrone && raw.slotIndex >= 0) {
         destroyedSlots.push({ side: raw.owner, slotIndex: raw.slotIndex, cooldown: 10 });
@@ -7197,14 +7349,38 @@ function tickDrones(state: SimState, events: SimEvent[]): SimState {
     const deadCrew = crew.filter((c) => c.hp <= 0);
     const resolved = processFallenCrew(cur, hostShip.side, aliveCrew, deadCrew, events);
     cur = resolved.state;
-    const updatedHost = reconcileShipDerived({ ...hostShip, rooms, systems, doors, crew: resolved.survivors }, cur.hazard, false);
+    const latestHost = hostShip.side === 'player' ? cur.player : cur.enemy;
+    const updatedHost = reconcileShipDerived(
+      { ...hostShip, drones: latestHost?.drones ?? hostShip.drones, rooms, systems, doors, crew: resolved.survivors },
+      cur.hazard,
+      false,
+    );
     cur = {
       ...cur,
       player: hostShip.side === 'player' ? updatedHost : cur.player,
       enemy: hostShip.side === 'enemy' ? updatedHost : cur.enemy,
     };
+    let nextSelfHp = d.hp;
+    if (deadCrew.length > 0) {
+      const postBurstById = new Map(cur.activeDrones.map((x) => [x.id, x]));
+      for (let si = survivors.length - 1; si >= 0; si -= 1) {
+        const surv = survivors[si]!;
+        const postSurv = postBurstById.get(surv.id);
+        if (!postSurv || postSurv.hp <= 0) {
+          survivors.splice(si, 1);
+        } else if (postSurv.hp !== surv.hp) {
+          survivors[si] = { ...surv, hp: postSurv.hp };
+        }
+      }
+      const postSelf = postBurstById.get(d.id);
+      if (!postSelf || postSelf.hp <= 0) {
+        continue;
+      }
+      nextSelfHp = postSelf.hp;
+    }
     survivors.push({
       ...d,
+      hp: nextSelfHp,
       roomId,
       pathWaypoints: waypoints,
       pos: { prevX: d.pos.x, prevY: d.pos.y, x: nx, y: ny },
@@ -7663,7 +7839,12 @@ function applyRoomImpact(
   const resolvedCrew = processFallenCrew({ ...next, rng }, targetSide, aliveCrew, fallenCrew, events);
   next = resolvedCrew.state;
 
-  ship = reconcileShipDerived({ ...ship, hull, systems, rooms, crew: resolvedCrew.survivors }, state.hazard, false);
+  const latestTargetShip = targetSide === 'player' ? next.player : next.enemy;
+  ship = reconcileShipDerived(
+    { ...ship, drones: latestTargetShip?.drones ?? ship.drones, hull, systems, rooms, crew: resolvedCrew.survivors },
+    state.hazard,
+    false,
+  );
   const prevImpactRecoil = next.hullRecoil ?? { player: { prevX: 0, x: 0 }, enemy: { prevX: 0, x: 0 } };
   const targetFacing = getHullBlueprint(ship.blueprintId).facing;
   const targetRecoil = prevImpactRecoil[targetSide];

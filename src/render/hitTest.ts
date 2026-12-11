@@ -753,13 +753,13 @@ export function getStoreModalLayout(state: SimState): {
   for (let i = 0; i < weaponCount; i += 1) {
     weapons.push({
       item: { kind: 'weapon', index: i },
-      rect: { x: panel.x + 186, y: panel.y + 52 + i * 44, w: 168, h: 36 },
+      rect: { x: panel.x + 186, y: panel.y + 49 + i * 39, w: 168, h: 35 },
     });
   }
 
-  const systems: StoreButtonEntry[] = (state.store?.systems ?? []).slice(0, 1).map((_, i) => ({
+  const systems: StoreButtonEntry[] = (state.store?.systems ?? []).slice(0, 2).map((_, i) => ({
     item: { kind: 'system', index: i },
-    rect: { x: panel.x + 186, y: panel.y + 196 + i * 36, w: 168, h: 32 },
+    rect: { x: panel.x + 186, y: panel.y + 170 + i * 35, w: 168, h: 31 },
   }));
 
   const drones: StoreButtonEntry[] = (state.store?.drones ?? []).map((_, i) => ({
