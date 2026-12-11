@@ -1,4 +1,5 @@
 export * from './blueprints';
+export * from './events';
 export * from './pathfinding';
 export * from './rng';
 export * from './sectorMap';

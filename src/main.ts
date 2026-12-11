@@ -36,13 +36,16 @@ import {
   getCrewStationButtonRects,
   getDefeatModalRects,
   getDroneTrayRects,
+  getEventModalLayout,
   getHangarScreenLayout,
   getJumpButtonRect,
   getPlaytestDrawerLayout,
   getPrismLockdownBannerRect,
   getSectorMapModalRects,
+  getSectorTreeModalLayout,
   getSpeedChipRects,
   getStoreModalLayout,
+  getSurrenderModalLayout,
   getVictoryModalRects,
   getWeaponTrayRects,
   hitTestDoor,
@@ -50,11 +53,13 @@ import {
   hitTestPlayerCrewOnDeck,
   hitTestRoom,
   hitTestSectorBeacon,
+  hitTestSectorTreeNode,
   pointInRect,
   type PlaytestDrawerButtonId,
 } from './render/hitTest';
 import {
   PLAYER_HULL_POOL,
+  canPlayerOpenJumpMap,
   createInitialSimState,
   getWeaponBlueprint,
   hashSimState,
@@ -328,6 +333,39 @@ function bootstrap(): void {
       case 'battery_test':
         dispatchImmediate({ type: 'debug_trigger_battery_test' });
         break;
+      case 'hazard_asteroids':
+        dispatchImmediate({ type: 'debug_trigger_hazard', hazard: 'asteroids', primed: true });
+        break;
+      case 'hazard_solar_flare':
+        dispatchImmediate({ type: 'debug_trigger_hazard', hazard: 'solar_flare', primed: true });
+        break;
+      case 'hazard_pulsar':
+        dispatchImmediate({ type: 'debug_trigger_hazard', hazard: 'pulsar', primed: true });
+        break;
+      case 'hazard_ion_storm':
+        dispatchImmediate({ type: 'debug_trigger_hazard', hazard: 'ion_storm', primed: true });
+        break;
+      case 'hazard_asb':
+        dispatchImmediate({ type: 'debug_trigger_hazard', hazard: 'anti_ship_battery', primed: true });
+        break;
+      case 'hazard_clear':
+        dispatchImmediate({ type: 'debug', action: { type: 'set_hazard', hazard: 'none' } });
+        break;
+      case 'open_blue_event':
+        dispatchImmediate({ type: 'debug_open_blue_event' });
+        break;
+      case 'grant_scanner':
+        dispatchImmediate({ type: 'debug_grant_scanner', toggle: true });
+        break;
+      case 'trigger_surrender':
+        dispatchImmediate({ type: 'debug_trigger_surrender', isSlaver: true });
+        break;
+      case 'open_sector_tree':
+        dispatchImmediate({ type: 'open_sector_tree' });
+        break;
+      case 'advance_sector':
+        dispatchImmediate({ type: 'debug_advance_sector' });
+        break;
       case 'god_mode':
         dispatchImmediate({ type: 'debug', action: { type: 'toggle_flag', flag: 'godMode' } });
         break;
@@ -451,12 +489,17 @@ function bootstrap(): void {
       }
     }
 
-    // 3. Overlay screens (Sector Map, Store, Victory Reward, Defeat)
+    // 3. Overlay screens (Sector Map, Sector Tree, Event, Surrender, Store, Victory Reward, Victory, Defeat)
     if (state.mode === 'sector_map') {
       if (isRight) return;
       const modal = getSectorMapModalRects();
       if (pointInRect(pt.x, pt.y, modal.closeButton)) {
         dispatchImmediate({ type: 'close_overlay_screen' });
+        return;
+      }
+      const curBeacon = state.sectorMap.nodes.find((n) => n.id === state.sectorMap.currentBeaconId);
+      if (curBeacon?.isExit && canPlayerOpenJumpMap(state) && pointInRect(pt.x, pt.y, modal.nextSectorButton)) {
+        dispatchImmediate({ type: 'jump_to_beacon', beaconId: curBeacon.id });
         return;
       }
       if (state.fuel <= 0 && !hasUsableFuelStore(state) && pointInRect(pt.x, pt.y, modal.distressButton)) {
@@ -470,6 +513,56 @@ function bootstrap(): void {
       return;
     }
 
+    if (state.mode === 'sector_tree') {
+      if (isRight) return;
+      const layout = getSectorTreeModalLayout();
+      if (pointInRect(pt.x, pt.y, layout.backButton)) {
+        dispatchImmediate({ type: 'close_overlay_screen' });
+        return;
+      }
+      const nodeId = hitTestSectorTreeNode(state, pt.x, pt.y);
+      if (nodeId) {
+        dispatchImmediate({ type: 'select_next_sector', nodeId });
+      }
+      return;
+    }
+
+    if (state.mode === 'event' && state.activeEvent) {
+      if (isRight) return;
+      const layout = getEventModalLayout(state.activeEvent.choices.length);
+      if (state.activeEvent.resolvedText !== null) {
+        if (pointInRect(pt.x, pt.y, layout.continueButton)) {
+          dispatchImmediate({ type: 'continue_event' });
+        }
+        return;
+      }
+      for (let i = 0; i < layout.choiceRects.length; i += 1) {
+        if (pointInRect(pt.x, pt.y, layout.choiceRects[i]!)) {
+          dispatchImmediate({ type: 'select_event_choice', choiceIndex: i });
+          return;
+        }
+      }
+      return;
+    }
+
+    if (state.surrenderOffer) {
+      if (isRight) return;
+      const layout = getSurrenderModalLayout(state.surrenderOffer.isSlaver);
+      if (pointInRect(pt.x, pt.y, layout.acceptButton)) {
+        dispatchImmediate({ type: 'respond_surrender', choice: 'accept' });
+        return;
+      }
+      if (layout.ransomButton && pointInRect(pt.x, pt.y, layout.ransomButton)) {
+        dispatchImmediate({ type: 'respond_surrender', choice: 'ransom' });
+        return;
+      }
+      if (pointInRect(pt.x, pt.y, layout.refuseButton)) {
+        dispatchImmediate({ type: 'respond_surrender', choice: 'refuse' });
+        return;
+      }
+      return;
+    }
+
     if (state.victoryReward) {
       if (!isRight && pointInRect(pt.x, pt.y, getVictoryModalRects().claimButton)) {
         dispatchImmediate({ type: 'claim_victory_reward' });
@@ -477,8 +570,10 @@ function bootstrap(): void {
       return;
     }
 
-    if (state.mode === 'defeat') {
-      if (!isRight && pointInRect(pt.x, pt.y, getDefeatModalRects().restartButton)) {
+    if (state.mode === 'defeat' || state.mode === 'victory') {
+      const defBtn = getDefeatModalRects().restartButton;
+      const vicBtn = { x: 240, y: defBtn.y + 8, w: 160, h: 20 };
+      if (!isRight && (pointInRect(pt.x, pt.y, defBtn) || (state.mode === 'victory' && pointInRect(pt.x, pt.y, vicBtn)))) {
         dispatchImmediate({ type: 'restart_run' });
       }
       return;
@@ -491,12 +586,17 @@ function bootstrap(): void {
         dispatchImmediate({ type: 'open_sector_map' });
         return;
       }
-      for (const entry of [
-        ...storeLayout.supplies,
-        ...storeLayout.weapons,
-        ...storeLayout.systems,
-        ...storeLayout.upgrades,
-      ]) {
+      for (const tab of storeLayout.pageTabs) {
+        if (pointInRect(pt.x, pt.y, tab.rect)) {
+          dispatchImmediate({ type: 'set_store_page', page: tab.page });
+          return;
+        }
+      }
+      const activeEntries =
+        state.storePage === 1
+          ? [...storeLayout.drones, ...storeLayout.augments, ...storeLayout.crew]
+          : [...storeLayout.supplies, ...storeLayout.weapons, ...storeLayout.systems, ...storeLayout.upgrades];
+      for (const entry of activeEntries) {
         if (pointInRect(pt.x, pt.y, entry.rect)) {
           dispatchImmediate({ type: 'buy_store_item', item: entry.item });
           return;
@@ -780,6 +880,35 @@ function bootstrap(): void {
       if (ev.key === 'Enter' || ev.code === 'Space') {
         ev.preventDefault();
         dispatchImmediate({ type: 'launch_hangar_ship' });
+        return;
+      }
+    }
+    if (state.mode === 'event' && state.activeEvent && !state.playtest.visible) {
+      if (state.activeEvent.resolvedText !== null && (ev.key === 'Enter' || ev.code === 'Space')) {
+        ev.preventDefault();
+        dispatchImmediate({ type: 'continue_event' });
+        return;
+      }
+      if (state.activeEvent.resolvedText === null && ev.key >= '1' && ev.key <= '6') {
+        ev.preventDefault();
+        dispatchImmediate({ type: 'select_event_choice', choiceIndex: Number(ev.key) - 1 });
+        return;
+      }
+    }
+    if (state.surrenderOffer && !state.playtest.visible) {
+      if (ev.key === '1') {
+        ev.preventDefault();
+        dispatchImmediate({ type: 'respond_surrender', choice: 'accept' });
+        return;
+      }
+      if (ev.key === '2') {
+        ev.preventDefault();
+        dispatchImmediate({ type: 'respond_surrender', choice: state.surrenderOffer.isSlaver ? 'ransom' : 'refuse' });
+        return;
+      }
+      if (ev.key === '3' && state.surrenderOffer.isSlaver) {
+        ev.preventDefault();
+        dispatchImmediate({ type: 'respond_surrender', choice: 'refuse' });
         return;
       }
     }

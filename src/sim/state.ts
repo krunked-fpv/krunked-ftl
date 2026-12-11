@@ -24,8 +24,9 @@ import type {
   SpeciesId,
   SystemId,
 } from '../contracts';
+import type { ActiveEventState, SurrenderOfferState } from './events';
 import { fnv1a32 } from './rng';
-import type { StoreState } from './sectorMap';
+import type { BeaconIntel, SectorCategory, SectorTreeState, StoreState } from './sectorMap';
 
 export interface PendingVolleyShot {
   readonly fireAtTick: number;
@@ -131,11 +132,17 @@ export interface VisualEffectState {
 
 export interface VictoryRewardModal {
   readonly enemyName: string;
-  readonly reason: 'hull_destroyed' | 'crew_eliminated' | 'distress_salvage';
+  readonly reason: 'hull_destroyed' | 'crew_eliminated' | 'distress_salvage' | 'surrender_accepted';
   readonly scrap: number;
   readonly fuel: number;
   readonly ordnance: number;
   readonly droneParts: number;
+  readonly bonusNote?: string;
+  readonly grantWeaponId?: string | null;
+  readonly grantDroneId?: string | null;
+  readonly grantAugmentId?: string | null;
+  readonly grantCrewSpecies?: SpeciesId | null;
+  readonly grantCrewCallsign?: string | null;
 }
 
 export interface ShipRuntimeMeta {
@@ -151,6 +158,9 @@ export type StorePurchaseKind =
   | { readonly kind: 'ordnance' }
   | { readonly kind: 'drone_part' }
   | { readonly kind: 'weapon'; readonly index: number }
+  | { readonly kind: 'drone'; readonly index: number }
+  | { readonly kind: 'augment'; readonly index: number }
+  | { readonly kind: 'crew'; readonly index: number }
   | { readonly kind: 'system'; readonly index: number }
   | { readonly kind: 'upgrade_reactor' }
   | { readonly kind: 'upgrade_system'; readonly systemId: SystemId };
@@ -166,7 +176,12 @@ export type Wave1Command =
   | { readonly type: 'select_weapon'; readonly slotIndex: number | null }
   | { readonly type: 'cycle_weapon_volley_sync'; readonly slotIndex: number }
   | { readonly type: 'claim_victory_reward' }
+  | { readonly type: 'continue_event' }
+  | { readonly type: 'respond_surrender'; readonly choice: 'accept' | 'ransom' | 'refuse' }
   | { readonly type: 'open_sector_map' }
+  | { readonly type: 'open_sector_tree' }
+  | { readonly type: 'select_next_sector'; readonly nodeId: string }
+  | { readonly type: 'set_store_page'; readonly page: 0 | 1 }
   | { readonly type: 'close_overlay_screen' }
   | { readonly type: 'hover_beacon'; readonly beaconId: string | null }
   | { readonly type: 'wait_distress_fuel' }
@@ -183,6 +198,12 @@ export type Wave1Command =
   | { readonly type: 'debug_trigger_battery_test' }
   | { readonly type: 'debug_grant_drone'; readonly droneId: string }
   | { readonly type: 'debug_spawn_asteroid'; readonly targetSide?: ShipSide }
+  | { readonly type: 'debug_trigger_hazard'; readonly hazard: HazardKind; readonly primed?: boolean }
+  | { readonly type: 'debug_open_blue_event'; readonly eventId?: string }
+  | { readonly type: 'debug_grant_scanner'; readonly toggle?: boolean }
+  | { readonly type: 'debug_advance_sector'; readonly targetSectorIndex?: number }
+  | { readonly type: 'debug_trigger_surrender'; readonly isSlaver?: boolean }
+  | { readonly type: 'debug_add_cargo'; readonly weaponId?: string; readonly droneId?: string }
   | { readonly type: 'debug_max_ship' }
   | { readonly type: 'debug_instant_charge' }
   | { readonly type: 'debug_jump_next_battle' }
@@ -204,7 +225,9 @@ export interface SimState {
   readonly speed: SimSpeed;
   readonly activeSpeed: ActiveSimSpeed;
   readonly sectorIndex: number;
+  readonly sectorCategory: SectorCategory;
   readonly encounterIndex: number;
+  readonly pursuitJumpCount: number;
   readonly scrap: number;
   readonly fuel: number;
   readonly ordnance: number;
@@ -212,6 +235,16 @@ export interface SimState {
   readonly globalAutoFire: boolean;
   readonly hazard: HazardKind;
   readonly hazardWarningRatio: number;
+  readonly hazardTimerSec: number;
+  readonly hazardIntervalSec: number;
+  readonly hazardFlashSec: number;
+  readonly hazardNextTargetSide: ShipSide;
+  readonly asbTargetRoomId: number | null;
+  readonly warpChargeSec: number;
+  readonly warpChargeRequiredSec: number;
+  readonly installedAugmentIds: readonly string[];
+  readonly cargoWeaponIds: readonly string[];
+  readonly cargoDroneIds: readonly string[];
   readonly player: ShipRenderSnapshot;
   readonly enemy: ShipRenderSnapshot | null;
   readonly playerMeta: ShipRuntimeMeta;
@@ -235,8 +268,15 @@ export interface SimState {
   readonly clonePowerLossSec: Readonly<Record<ShipSide, number>>;
   readonly mindControlBonusByCrewId: Readonly<Record<string, MindControlBonus>>;
   readonly victoryReward: VictoryRewardModal | null;
+  readonly activeEvent: ActiveEventState | null;
+  readonly surrenderOffer: SurrenderOfferState | null;
+  readonly surrenderOffered: boolean;
+  readonly enemyIsSlaver: boolean;
+  readonly sectorTree: SectorTreeState;
   readonly sectorMap: SectorMapState;
+  readonly beaconIntelById: Readonly<Record<string, BeaconIntel>>;
   readonly store: StoreState | null;
+  readonly storePage: 0 | 1;
   readonly statusBanner: string;
   readonly statusBannerTimerSec: number;
   readonly rng: SimRngState;
@@ -301,14 +341,19 @@ export function hashSimState(state: SimState): string {
     .join(',');
   const hck = `${state.hackingState.player?.phase ?? 'none'}:${state.hackingState.player?.targetRoomId ?? -1}/${state.hackingState.enemy?.phase ?? 'none'}:${state.hackingState.enemy?.targetRoomId ?? -1}`;
   const cln = `${state.cloneQueue.player.map((c) => `${c.crew.id}:${c.progressSec.toFixed(2)}`).join(',')}|${state.clonePowerLossSec.player.toFixed(2)}`;
+  const hz = `${state.hazard}:${state.hazardTimerSec.toFixed(2)}:${state.asbTargetRoomId ?? -1}:${state.warpChargeSec.toFixed(2)}`;
+  const ev = `${state.activeEvent?.eventId ?? 'none'}:${state.activeEvent?.resolvedText ? 1 : 0}|${state.surrenderOffer ? 1 : 0}|${state.installedAugmentIds.join(',')}`;
   const payload = [
     `t=${state.tick}`,
     `m=${state.mode}`,
+    `s=${state.sectorIndex}`,
     `hs=${state.hangarShipId}`,
     `sc=${state.scrap}`,
     `f=${state.fuel}`,
     `o=${state.ordnance}`,
     `dp=${state.droneParts}`,
+    `hz=${hz}`,
+    `ev=${ev}`,
     `rng=${state.rng.state}/${state.rng.calls}`,
     `P[${summarizeShip(state.player)}]`,
     `E[${summarizeShip(state.enemy)}]`,

@@ -40,6 +40,8 @@ import { CREW_SHEET_LAYOUT } from '../contracts/spriteSlots';
 import {
   PLAYER_HULL_POOL,
   SECTOR_MAP_BOUNDS,
+  canPlayerOpenJumpMap,
+  getAugmentSpec,
   getDoorAnchorPx,
   getDroneBlueprint,
   getEffectiveDoorLevel,
@@ -52,7 +54,10 @@ import {
   getRoomCenterPx,
   getRoomRectPx,
   getWeaponBlueprint,
+  hasLongRangeScanner,
   hasUsableFuelStore,
+  isBeaconIntelVisible,
+  isNebulaHazard,
   type HackingLinkState,
   type SimState,
   type VisualEffectState,
@@ -66,15 +71,19 @@ import {
   getCrewStationButtonRects,
   getDefeatModalRects,
   getDroneTrayRects,
+  getEventModalLayout,
   getHangarScreenLayout,
   getJumpButtonRect,
   getPlaytestDrawerLayout,
   getPrismLockdownBannerRect,
   getSectorMapModalRects,
+  getSectorTreeModalLayout,
   getSpeedChipRects,
   getStoreModalLayout,
+  getSurrenderModalLayout,
   getVictoryModalRects,
   getWeaponTrayRects,
+  hitTestSectorTreeNode,
   pointInRect,
 } from './hitTest';
 import { drawPixelText, measurePixelText } from './pixelFont';
@@ -1558,26 +1567,42 @@ function drawTopBar(ctx: CanvasRenderingContext2D, state: SimState, ui: RenderUi
     );
   }
 
-  // Jump button
+  // Jump button with live Hyperdrive charge bar during combat (enables escaping ASB at L6+ Engines)
   const jumpRect = getJumpButtonRect();
-  const canJump = !state.enemy || state.enemy.hull <= 0 || state.mode === 'store' || state.mode === 'sector_map';
+  const canJump = canPlayerOpenJumpMap(state);
+  const inCombatEscape = canJump && Boolean(state.enemy && state.enemy.hull > 0) && state.mode === 'combat';
+  const chargeRatio = Math.max(0, Math.min(1, state.warpChargeSec / Math.max(1, state.warpChargeRequiredSec)));
   const jumpHovered = pointInRect(ui.pointerX, ui.pointerY, jumpRect);
   drawRetroButton(ctx, { ...jumpRect, h: jumpRect.h - 2 }, {
-    fill: state.mode === 'sector_map' ? '#2c5a4f' : canJump ? '#23473c' : '#2d2930',
-    topEdge: canJump ? '#56b597' : PALETTE.ironLight,
+    fill: state.mode === 'sector_map' ? '#2c5a4f' : inCombatEscape ? '#204f5c' : canJump ? '#23473c' : '#262430',
+    topEdge: inCombatEscape ? PALETTE.shieldCyan : canJump ? '#56b597' : PALETTE.ironLight,
     bottomEdge: canJump ? '#112620' : PALETTE.ironDark,
     hovered: jumpHovered && canJump,
     shadowPx: 2,
     outlinePx: 2,
   });
-  drawPixelText(ctx, `SEC ${state.sectorIndex + 1}/8`, jumpRect.x + 6, jumpRect.y + 6, PALETTE.textMuted);
-  drawPixelText(
-    ctx,
-    state.mode === 'sector_map' ? 'CLOSE MAP' : canJump ? 'JUMP RDY' : 'IN COMBAT',
-    jumpRect.x + 6,
-    jumpRect.y + 16,
-    canJump ? PALETTE.reactorGreen : PALETTE.hullWarn,
-  );
+  drawPixelText(ctx, `SEC ${state.sectorIndex + 1}/8`, jumpRect.x + 6, jumpRect.y + 5, PALETTE.textMuted);
+  if (state.mode === 'sector_map') {
+    drawPixelText(ctx, 'CLOSE MAP', jumpRect.x + 6, jumpRect.y + 15, PALETTE.reactorGreen);
+  } else if (state.mode === 'sector_tree') {
+    drawPixelText(ctx, 'SEC TREE', jumpRect.x + 6, jumpRect.y + 15, PALETTE.autoFireGold);
+  } else if (inCombatEscape) {
+    drawPixelText(ctx, 'JUMP ESC', jumpRect.x + 6, jumpRect.y + 15, PALETTE.shieldCyan);
+  } else if (canJump) {
+    drawPixelText(ctx, 'JUMP RDY', jumpRect.x + 6, jumpRect.y + 15, PALETTE.reactorGreen);
+  } else {
+    const pct = Math.round(chargeRatio * 100);
+    drawPixelText(ctx, `JMP ${String(pct).padStart(2, '0')}%`, jumpRect.x + 6, jumpRect.y + 13, PALETTE.hullWarn, false);
+    ctx.fillStyle = PALETTE.ink;
+    ctx.fillRect(jumpRect.x + 5, jumpRect.y + 20, jumpRect.w - 10, 4);
+    ctx.fillStyle = '#332919';
+    ctx.fillRect(jumpRect.x + 6, jumpRect.y + 21, jumpRect.w - 12, 2);
+    const fillW = Math.round((jumpRect.w - 12) * chargeRatio);
+    if (fillW > 0) {
+      ctx.fillStyle = PALETTE.batteryAmber;
+      ctx.fillRect(jumpRect.x + 6, jumpRect.y + 21, fillW, 2);
+    }
+  }
 }
 
 function drawCrewRail(ctx: CanvasRenderingContext2D, state: SimState, ui: RenderUiOverlayState): void {
@@ -1732,14 +1757,21 @@ function drawBottomBar(ctx: CanvasRenderingContext2D, state: SimState, ui: Rende
   const p = state.player;
   const hasMicro = hasSprite('icons_hud_micro');
 
-  // Reactor stack panel (green reactor bars + amber Backup Battery bonus indicator when active)
-  drawBevelPanel(ctx, b.reactorPanel);
+  // Reactor stack panel (green reactor bars + amber Backup Battery bonus indicator + Ion Storm halving cue)
+  const inIonStorm = state.hazard === 'ion_storm';
+  drawBevelPanel(
+    ctx,
+    b.reactorPanel,
+    inIonStorm ? '#211c33' : PALETTE.ironPanel,
+    inIonStorm ? PALETTE.ionAzure : PALETTE.ironLight,
+    PALETTE.ironDark,
+  );
   const batSys = p.systems.find((s) => s.id === 'backup_battery');
   const batTotal =
     batSys && batSys.activeTimerSec > 0
       ? (ACTIVE_SYSTEM_TIMINGS.backupBattery.bonusBarsByLevel[Math.min(2, getOperationalCap(batSys))] ?? 0)
       : 0;
-  const effReactor = state.hazard === 'ion_storm' ? Math.floor(p.reactorTotal / 2) : p.reactorTotal;
+  const effReactor = inIonStorm ? Math.floor(p.reactorTotal / 2) : p.reactorTotal;
   const reactorLabel = batTotal > 0 ? `+${p.batteryBonusFree}` : String(p.reactorFree).padStart(2, '0');
   drawPixelText(
     ctx,
@@ -1748,6 +1780,9 @@ function drawBottomBar(ctx: CanvasRenderingContext2D, state: SimState, ui: Rende
     b.reactorPanel.y + 4,
     batTotal > 0 ? PALETTE.batteryAmber : p.reactorFree > 0 ? PALETTE.reactorGreen : PALETTE.textMuted,
   );
+  if (inIonStorm) {
+    drawPixelText(ctx, '1/2', b.reactorPanel.x + 11, b.reactorPanel.y + b.reactorPanel.h - 8, PALETTE.ionAzure, false);
+  }
   const totalSlots = effReactor + batTotal;
   const cols = totalSlots > 10 ? 2 : 1;
   const rows = Math.max(1, Math.ceil(totalSlots / cols));
@@ -2112,27 +2147,573 @@ function drawBottomBar(ctx: CanvasRenderingContext2D, state: SimState, ui: Rende
   }
 }
 
+function wrapPixelLines(text: string, maxChars: number): readonly string[] {
+  const words = text.toUpperCase().split(/\s+/).filter(Boolean);
+  const lines: string[] = [];
+  let line = '';
+  for (const w of words) {
+    const candidate = line.length === 0 ? w : `${line} ${w}`;
+    if (candidate.length <= maxChars) {
+      line = candidate;
+    } else {
+      if (line.length > 0) lines.push(line);
+      line = w.slice(0, maxChars);
+    }
+  }
+  if (line.length > 0) lines.push(line);
+  return lines;
+}
+
+function drawHazardBackdropFX(ctx: CanvasRenderingContext2D, state: SimState): void {
+  const h = state.hazard;
+  if (h === 'none' || h === 'nebula') return;
+  const blink = (Math.floor(state.tick / 8) & 1) === 0;
+  if (h === 'solar_flare') {
+    const warn = state.hazardWarningRatio;
+    const baseAlpha = 0.16 + warn * 0.22;
+    ctx.fillStyle = `rgba(242, 110, 28, ${baseAlpha.toFixed(2)})`;
+    ctx.fillRect(0, 38, 640, 22);
+    ctx.fillStyle = `rgba(255, 168, 52, ${(baseAlpha * 0.72).toFixed(2)})`;
+    for (let y = 60; y < 118; y += 4) {
+      const hStrip = y < 84 ? 2 : 1;
+      ctx.fillRect(0, y, 640, hStrip);
+    }
+    // Crisp stepped pixel sun arc peaking along top-left gutter
+    ctx.fillStyle = blink && warn > 0 ? '#ffe184' : '#f29a2c';
+    for (let dx = -38; dx <= 38; dx += 2) {
+      const dy = Math.round(Math.sqrt(Math.max(0, 38 * 38 - dx * dx)) * 0.36);
+      ctx.fillRect(388 + dx, 38, 2, dy);
+    }
+    ctx.fillStyle = '#fff5cc';
+    for (let dx = -22; dx <= 22; dx += 2) {
+      const dy = Math.round(Math.sqrt(Math.max(0, 22 * 22 - dx * dx)) * 0.28);
+      ctx.fillRect(388 + dx, 38, 2, dy);
+    }
+  } else if (h === 'pulsar') {
+    const warn = state.hazardWarningRatio;
+    const cx = 389;
+    const cy = 164;
+    ctx.fillStyle = `rgba(48, 128, 232, ${(0.08 + warn * 0.16).toFixed(2)})`;
+    ctx.fillRect(72, 38, 568, 258);
+    // Magnetar core glint inside central transit column
+    ctx.fillStyle = '#6be3ff';
+    ctx.fillRect(cx - 1, cy - 10, 3, 21);
+    ctx.fillRect(cx - 10, cy - 1, 21, 3);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(cx - 2, cy - 2, 5, 5);
+    const ringR = warn > 0 ? 18 + Math.round((1 - warn) * 110) : 24 + ((state.tick >> 1) % 36);
+    drawPixelCircleDashed(ctx, cx, cy, ringR, blink ? '#9ef0ff' : PALETTE.ionAzure, HUD_LAYOUT.combatField);
+    if (warn > 0.35) {
+      drawPixelCircleDashed(ctx, cx, cy, Math.max(10, ringR - 22), '#ffffff', HUD_LAYOUT.combatField);
+    }
+  } else if (h === 'ion_storm') {
+    ctx.fillStyle = 'rgba(34, 20, 68, 0.34)';
+    ctx.fillRect(0, 38, 640, 258);
+    // Deterministic crisp pixel lightning arcs cracking across deep nebula sky
+    const phase = Math.floor(state.tick / 14) % 4;
+    if (state.tick % 28 < 12) {
+      const sx = 124 + phase * 118;
+      const pts: readonly (readonly [number, number])[] = [
+        [sx, 40],
+        [sx - 12, 74],
+        [sx + 8, 106],
+        [sx - 16, 146],
+        [sx + 6, 188],
+      ];
+      for (let i = 0; i < pts.length - 1; i += 1) {
+        drawPixelLine(ctx, pts[i]![0], pts[i]![1], pts[i + 1]![0], pts[i + 1]![1], '#9ad4ff', 1);
+      }
+    }
+  } else if (h === 'anti_ship_battery') {
+    ctx.fillStyle = `rgba(170, 26, 38, ${(0.08 + state.hazardWarningRatio * 0.14).toFixed(2)})`;
+    ctx.fillRect(72, 38, 568, 258);
+  }
+}
+
+function drawHazardForegroundOverlay(ctx: CanvasRenderingContext2D, state: SimState): void {
+  const h = state.hazard;
+  if (state.mode !== 'combat' || h === 'none') return;
+  const blink = (Math.floor(state.tick / 8) & 1) === 0;
+
+  // ASB locked target reticle on targeted player room during warning telegraph
+  if (h === 'anti_ship_battery' && state.asbTargetRoomId !== null) {
+    const bp = getHullBlueprint(state.player.blueprintId);
+    const room = bp.rooms.find((r) => r.id === state.asbTargetRoomId);
+    if (room) {
+      const rr = getRoomRectPx(state.player.originX, state.player.originY, room);
+      ctx.fillStyle = blink ? 'rgba(255, 58, 58, 0.30)' : 'rgba(217, 65, 65, 0.16)';
+      ctx.fillRect(rr.x + 1, rr.y + 1, rr.w - 2, rr.h - 2);
+      const col = blink ? '#ff4f4f' : '#ff9c5a';
+      ctx.fillStyle = col;
+      // 4 crisp corner brackets (2px thick)
+      ctx.fillRect(rr.x - 1, rr.y - 1, 8, 2);
+      ctx.fillRect(rr.x - 1, rr.y - 1, 2, 8);
+      ctx.fillRect(rr.x + rr.w - 7, rr.y - 1, 8, 2);
+      ctx.fillRect(rr.x + rr.w - 1, rr.y - 1, 2, 8);
+      ctx.fillRect(rr.x - 1, rr.y + rr.h - 1, 8, 2);
+      ctx.fillRect(rr.x - 1, rr.y + rr.h - 7, 2, 8);
+      ctx.fillRect(rr.x + rr.w - 7, rr.y + rr.h - 1, 8, 2);
+      ctx.fillRect(rr.x + rr.w - 1, rr.y + rr.h - 7, 2, 8);
+      const cx = rr.x + Math.floor(rr.w / 2);
+      const cy = rr.y + Math.floor(rr.h / 2);
+      ctx.fillRect(cx - 5, cy, 11, 1);
+      ctx.fillRect(cx, cy - 5, 1, 11);
+      const tag = 'ASB LOCK';
+      const tw = measurePixelText(tag);
+      ctx.fillStyle = PALETTE.ink;
+      ctx.fillRect(cx - Math.floor(tw / 2) - 2, rr.y - 10, tw + 4, 8);
+      drawPixelText(ctx, tag, cx - Math.floor(tw / 2), rr.y - 9, col, false);
+    }
+  }
+
+  // Discharge pulse wash
+  if (state.hazardFlashSec > 0) {
+    const a = Math.min(0.45, state.hazardFlashSec * 0.52);
+    if (h === 'solar_flare') {
+      ctx.fillStyle = `rgba(255, 162, 58, ${a.toFixed(2)})`;
+      ctx.fillRect(72, 38, 568, 258);
+    } else if (h === 'pulsar') {
+      ctx.fillStyle = `rgba(107, 227, 255, ${a.toFixed(2)})`;
+      ctx.fillRect(72, 38, 568, 258);
+      const waveR = Math.round((1 - state.hazardFlashSec / 0.8) * 310);
+      drawPixelCircleDashed(ctx, 389, 164, waveR, '#ffffff', HUD_LAYOUT.combatField);
+    } else if (h === 'anti_ship_battery') {
+      ctx.fillStyle = `rgba(255, 79, 79, ${(a * 0.55).toFixed(2)})`;
+      ctx.fillRect(72, 38, 568, 258);
+    }
+  }
+
+  // Crisp top-pane hazard indicator / telegraph warning banner (inside player pane top right-of-nameplate)
+  const warn = state.hazardWarningRatio;
+  const secs = Math.max(0.1, state.hazardTimerSec).toFixed(1);
+  let label = '';
+  let accent: string = PALETTE.hullWarn;
+  let fill = '#2b2116';
+  let meterRatio = 0;
+
+  if (h === 'asteroids') {
+    label = `HAZARD: ASTEROID FIELD (${secs}S)`;
+    accent = '#e0be94';
+    fill = '#2a241d';
+  } else if (h === 'solar_flare') {
+    label = warn > 0 ? `WARNING: SOLAR FLARE ${secs}S - RAISE SHD` : `HAZARD: SOLAR FLARE (${Math.ceil(state.hazardTimerSec)}S)`;
+    accent = warn > 0 && blink ? '#fff0a6' : PALETTE.fireOrange;
+    fill = warn > 0 ? '#572210' : '#301a11';
+    meterRatio = warn;
+  } else if (h === 'pulsar') {
+    label = warn > 0 ? `WARNING: PULSAR ${secs}S - DROP SHD!` : `HAZARD: PULSAR (${Math.ceil(state.hazardTimerSec)}S)`;
+    accent = warn > 0 && blink ? '#ffffff' : PALETTE.textBlueOption;
+    fill = warn > 0 ? '#163552' : '#142436';
+    meterRatio = warn;
+  } else if (h === 'ion_storm') {
+    label = 'ION STORM: REACTOR 1/2 // BATTERY FULL';
+    accent = '#c084fc';
+    fill = '#261a3d';
+  } else if (h === 'anti_ship_battery') {
+    label = warn > 0 ? `ASB ARTILLERY LOCK ${secs}S - 3DMG BREACH` : `ASB BATTERY ZONE (${Math.ceil(state.hazardTimerSec)}S)`;
+    accent = warn > 0 && blink ? '#ffe0e0' : PALETTE.readyHot;
+    fill = warn > 0 ? '#59161c' : '#331518';
+    meterRatio = warn;
+  } else if (h === 'nebula') {
+    label = 'NEBULA: SENSORS JAMMED // 0.5X PURSUIT';
+    accent = '#c084fc';
+    fill = '#241a38';
+  }
+
+  if (label.length > 0) {
+    const bw = Math.min(308, measurePixelText(label) + 12);
+    const bx = 76;
+    const by = 52;
+    const bh = meterRatio > 0 ? 15 : 11;
+    ctx.fillStyle = PALETTE.ink;
+    ctx.fillRect(bx, by, bw, bh);
+    ctx.fillStyle = accent;
+    ctx.fillRect(bx + 1, by + 1, bw - 2, bh - 2);
+    ctx.fillStyle = fill;
+    ctx.fillRect(bx + 2, by + 2, bw - 4, bh - 4);
+    drawPixelText(ctx, label, bx + 6, by + 3, accent, false);
+    if (meterRatio > 0) {
+      ctx.fillStyle = PALETTE.ink;
+      ctx.fillRect(bx + 5, by + 10, bw - 10, 3);
+      ctx.fillStyle = accent;
+      ctx.fillRect(bx + 5, by + 10, Math.max(2, Math.round((bw - 10) * meterRatio)), 3);
+    }
+  }
+}
+
+function drawEventModal(ctx: CanvasRenderingContext2D, state: SimState, ui: RenderUiOverlayState): void {
+  const ev = state.activeEvent;
+  if (!ev) return;
+  ctx.fillStyle = 'rgba(5, 8, 14, 0.72)';
+  ctx.fillRect(0, 38, 640, 258);
+  const layout = getEventModalLayout(ev.choices.length);
+  const { panel, choiceRects, continueButton } = layout;
+
+  const catColor =
+    ev.category === 'hostile'
+      ? PALETTE.readyHot
+      : ev.category === 'nebula'
+        ? '#c084fc'
+        : ev.category === 'distress'
+          ? PALETTE.fireOrange
+          : ev.category === 'quest'
+            ? PALETTE.autoFireGold
+            : ev.category === 'friendly'
+              ? PALETTE.reactorGreen
+              : PALETTE.textBlueOption;
+
+  drawBevelPanel(ctx, panel, '#161d29', catColor, PALETTE.ink);
+  // Header band
+  ctx.fillStyle = '#1f293a';
+  ctx.fillRect(panel.x + 2, panel.y + 2, panel.w - 4, 20);
+  ctx.fillStyle = PALETTE.ink;
+  ctx.fillRect(panel.x + 2, panel.y + 22, panel.w - 4, 2);
+  const catTag = `[${ev.category.toUpperCase()}]`;
+  drawPixelText(ctx, catTag, panel.x + 12, panel.y + 9, catColor);
+  drawPixelText(ctx, ev.title, panel.x + 18 + measurePixelText(catTag), panel.y + 9, PALETTE.textPrimary);
+  const secTag = `SEC ${state.sectorIndex + 1}/8`;
+  drawPixelText(ctx, secTag, panel.x + panel.w - measurePixelText(secTag) - 12, panel.y + 9, PALETTE.textMuted, false);
+
+  // Narrative readout well
+  const bodyBox: PixelRect = { x: panel.x + 14, y: panel.y + 30, w: panel.w - 28, h: 42 };
+  drawBevelPanel(ctx, bodyBox, '#0f141e', PALETTE.ironMid, PALETTE.ink);
+  ev.body.slice(0, 3).forEach((line, i) => {
+    drawPixelText(ctx, line.slice(0, 108), bodyBox.x + 10, bodyBox.y + 8 + i * 11, PALETTE.textPrimary, false);
+  });
+
+  if (ev.resolvedText === null) {
+    ev.choices.slice(0, choiceRects.length).forEach((ch, i) => {
+      const r = choiceRects[i]!;
+      const hovered = ch.eligible && pointInRect(ui.pointerX, ui.pointerY, r);
+      const isUnlockedBlue = ch.isBlue && ch.eligible;
+      const isLockedBlue = ch.isBlue && !ch.eligible;
+      drawRetroButton(ctx, r, {
+        fill: isUnlockedBlue ? (hovered ? '#1c4d66' : '#14374a') : isLockedBlue ? '#171b24' : hovered ? '#314056' : '#232e3f',
+        topEdge: isUnlockedBlue ? PALETTE.textBlueOption : isLockedBlue ? '#333c4d' : PALETTE.ironLight,
+        bottomEdge: PALETTE.ink,
+        hovered,
+        disabled: !ch.eligible,
+        shadowPx: 2,
+        outlinePx: isUnlockedBlue ? 2 : 1,
+      });
+      if (isUnlockedBlue) {
+        ctx.fillStyle = PALETTE.textBlueOption;
+        ctx.fillRect(r.x + 3, r.y + 3, 2, r.h - 6);
+      }
+      const prefix = isUnlockedBlue
+        ? `${i + 1}. (${ch.badgeText}) `
+        : ch.badgeText
+          ? `${i + 1}. [${ch.eligible ? ch.badgeText : `REQ: ${ch.badgeText}`}] `
+          : `${i + 1}. `;
+      const maxChars = Math.floor((r.w - 16) / 4);
+      const full = `${prefix}${ch.label}`.slice(0, maxChars);
+      drawPixelText(
+        ctx,
+        full,
+        r.x + 8,
+        r.y + 7,
+        isUnlockedBlue ? PALETTE.textBlueOption : ch.eligible ? PALETTE.textPrimary : '#7b889c',
+        false,
+      );
+    });
+  } else {
+    const resBox: PixelRect = { x: panel.x + 14, y: panel.y + 86, w: panel.w - 28, h: 92 };
+    drawBevelPanel(ctx, resBox, '#111a24', PALETTE.shieldCyan, PALETTE.ink);
+    drawPixelText(ctx, 'OUTCOME LOG', resBox.x + 12, resBox.y + 10, PALETTE.shieldCyan);
+    const wrapped = wrapPixelLines(ev.resolvedText, 102);
+    wrapped.slice(0, 4).forEach((ln, i) => {
+      drawPixelText(ctx, ln, resBox.x + 12, resBox.y + 26 + i * 11, PALETTE.textPrimary, false);
+    });
+    if (ev.rewardSummary) {
+      drawPixelText(ctx, ev.rewardSummary.slice(0, 102), resBox.x + 12, resBox.y + 72, PALETTE.autoFireGold);
+    }
+    drawRetroButton(ctx, continueButton, {
+      fill: ev.pendingCombat ? '#542329' : '#234c3f',
+      topEdge: ev.pendingCombat ? PALETTE.readyHot : PALETTE.reactorGreen,
+      bottomEdge: PALETTE.ink,
+      hovered: pointInRect(ui.pointerX, ui.pointerY, continueButton),
+      shadowPx: 3,
+      outlinePx: 2,
+    });
+    const cta = ev.pendingCombat
+      ? 'BATTLE STATIONS! [ENTER]'
+      : ev.pendingStore
+        ? 'OPEN TRADING POST [ENTER]'
+        : 'CONTINUE [ENTER]';
+    drawPixelText(
+      ctx,
+      cta,
+      continueButton.x + Math.floor((continueButton.w - measurePixelText(cta)) / 2),
+      continueButton.y + 8,
+      PALETTE.textPrimary,
+    );
+  }
+}
+
+function drawSurrenderModal(ctx: CanvasRenderingContext2D, state: SimState, ui: RenderUiOverlayState): void {
+  const offer = state.surrenderOffer;
+  if (!offer) return;
+  ctx.fillStyle = 'rgba(5, 8, 14, 0.68)';
+  ctx.fillRect(0, 38, 640, 258);
+  const layout = getSurrenderModalLayout(offer.isSlaver);
+  const { panel, acceptButton, ransomButton, refuseButton } = layout;
+
+  drawBevelPanel(ctx, panel, '#1c202b', offer.isSlaver ? PALETTE.fireOrange : PALETTE.autoFireGold, PALETTE.ink);
+  const title = offer.isSlaver ? 'INCOMING HAIL // SLAVER DILEMMA' : 'INCOMING HAIL // SURRENDER OFFER';
+  drawPixelText(ctx, title, panel.x + Math.floor((panel.w - measurePixelText(title)) / 2), panel.y + 11, offer.isSlaver ? PALETTE.fireOrange : PALETTE.autoFireGold);
+
+  const hailBox: PixelRect = { x: panel.x + 16, y: panel.y + 26, w: panel.w - 32, h: 42 };
+  drawBevelPanel(ctx, hailBox, '#111620', PALETTE.ironMid, PALETTE.ink);
+  offer.hailLines.forEach((line, i) => {
+    drawPixelText(ctx, line.slice(0, 90), hailBox.x + 10, hailBox.y + 8 + i * 11, PALETTE.textPrimary, false);
+  });
+
+  const lootBox: PixelRect = { x: panel.x + 16, y: panel.y + 74, w: panel.w - 32, h: 26 };
+  drawBevelPanel(ctx, lootBox, '#141e27', PALETTE.shieldCyan, PALETTE.ink);
+  let lx = lootBox.x + 10;
+  if (offer.isSlaver && offer.captiveSpecies) {
+    const pKey = `portrait_${offer.captiveSpecies}`;
+    if (hasSprite(pKey)) {
+      drawSprite1x(ctx, pKey, lx, lootBox.y + 5, { frame: 0, useAnchor: false });
+      lx += 22;
+    }
+    const spSpec = SPECIES_SPECS[offer.captiveSpecies];
+    drawPixelText(
+      ctx,
+      `CAPTIVE: ${offer.captiveCallsign?.toUpperCase()} (${spSpec.displayName.toUpperCase()})  |  +${offer.scrap} SCRAP  +${offer.fuel} FUEL`,
+      lx,
+      lootBox.y + 10,
+      spSpec.accentColor,
+      false,
+    );
+  } else {
+    const extra = offer.bonusWeaponId
+      ? `  +${getWeaponBlueprint(offer.bonusWeaponId).displayName.toUpperCase()}`
+      : offer.bonusDroneId
+        ? `  +${getDroneBlueprint(offer.bonusDroneId).displayName.toUpperCase()}`
+        : offer.bonusAugmentId
+          ? `  +${getAugmentSpec(offer.bonusAugmentId).shortCode} AUG`
+          : '';
+    drawPixelText(
+      ctx,
+      `OFFER: +${offer.scrap} SCRAP  +${offer.fuel} FUEL  +${offer.ordnance} ORD  +${offer.droneParts} DRN${extra}`,
+      lx,
+      lootBox.y + 10,
+      PALETTE.autoFireGold,
+      false,
+    );
+  }
+
+  drawRetroButton(ctx, acceptButton, {
+    fill: '#20493b',
+    topEdge: PALETTE.reactorGreen,
+    hovered: pointInRect(ui.pointerX, ui.pointerY, acceptButton),
+    shadowPx: 3,
+    outlinePx: 2,
+  });
+  const accLbl =
+    offer.isSlaver && offer.captiveSpecies
+      ? `1. ACCEPT CEASEFIRE — FREE ${offer.captiveCallsign?.toUpperCase()} (+${offer.scrap} SCRAP)`
+      : `1. ACCEPT SURRENDER & CLAIM SUPPLIES`;
+  drawPixelText(ctx, accLbl, acceptButton.x + 12, acceptButton.y + 8, PALETTE.textPrimary);
+
+  if (ransomButton) {
+    drawRetroButton(ctx, ransomButton, {
+      fill: '#3d331b',
+      topEdge: PALETTE.autoFireGold,
+      hovered: pointInRect(ui.pointerX, ui.pointerY, ransomButton),
+      shadowPx: 3,
+      outlinePx: 2,
+    });
+    drawPixelText(
+      ctx,
+      `2. DEMAND HEAVY RANSOM (+${offer.ransomScrap} SCRAP +${offer.fuel} FUEL +${offer.ordnance} ORD)`,
+      ransomButton.x + 12,
+      ransomButton.y + 8,
+      PALETTE.autoFireGold,
+    );
+  }
+
+  drawRetroButton(ctx, refuseButton, {
+    fill: '#4d2329',
+    topEdge: PALETTE.readyHot,
+    hovered: pointInRect(ui.pointerX, ui.pointerY, refuseButton),
+    shadowPx: 3,
+    outlinePx: 2,
+  });
+  const refNum = ransomButton ? '3' : '2';
+  drawPixelText(
+    ctx,
+    `${refNum}. REJECT HAIL — CONTINUE ASSAULT (CREW-KILL BONUS!)`,
+    refuseButton.x + 12,
+    refuseButton.y + 8,
+    '#ffb8b8',
+  );
+}
+
+function drawSectorTreeModal(ctx: CanvasRenderingContext2D, state: SimState, ui: RenderUiOverlayState): void {
+  const { panel, backButton } = getSectorTreeModalLayout();
+  if (hasSprite('bg_sector_map_plate')) {
+    drawSprite1x(ctx, 'bg_sector_map_plate', 0, 0, { useAnchor: false, scale: 1 });
+    ctx.fillStyle = 'rgba(7, 10, 16, 0.42)';
+    ctx.fillRect(0, 38, 640, 322);
+  } else {
+    ctx.fillStyle = 'rgba(7, 10, 16, 0.92)';
+    ctx.fillRect(0, 38, 640, 322);
+  }
+  drawMonitorFrame(ctx, panel, 'rgba(10, 15, 24, 0.62)');
+
+  const headerBar: PixelRect = { x: panel.x + 2, y: panel.y + 2, w: panel.w - 4, h: 22 };
+  ctx.fillStyle = '#19212e';
+  ctx.fillRect(headerBar.x, headerBar.y, headerBar.w, headerBar.h);
+  ctx.fillStyle = PALETTE.ink;
+  ctx.fillRect(headerBar.x, headerBar.y + headerBar.h - 1, headerBar.w, 1);
+  drawPixelText(ctx, `SECTOR TREE [1-8]  //  CURRENT: SECTOR ${state.sectorIndex + 1}`, panel.x + 10, panel.y + 9, PALETTE.autoFireGold);
+
+  // Category legend chips
+  ctx.fillStyle = PALETTE.reactorGreen;
+  ctx.fillRect(panel.x + 286, panel.y + 9, 6, 6);
+  drawPixelText(ctx, 'FRIENDLY', panel.x + 295, panel.y + 10, PALETTE.reactorGreen, false);
+  ctx.fillStyle = PALETTE.damageRed;
+  ctx.fillRect(panel.x + 340, panel.y + 9, 6, 6);
+  drawPixelText(ctx, 'HOSTILE', panel.x + 349, panel.y + 10, '#ff8080', false);
+  ctx.fillStyle = '#b47aff';
+  ctx.fillRect(panel.x + 390, panel.y + 9, 6, 6);
+  drawPixelText(ctx, 'NEBULA', panel.x + 399, panel.y + 10, '#c799ff', false);
+
+  drawRetroButton(ctx, backButton, {
+    fill: PALETTE.ironMid,
+    hovered: pointInRect(ui.pointerX, ui.pointerY, backButton),
+    shadowPx: 2,
+    outlinePx: 1,
+  });
+  drawPixelText(ctx, 'MAP', backButton.x + 18, backButton.y + 4, PALETTE.textPrimary, false);
+
+  const tree = state.sectorTree;
+  const byId = new Map(tree.nodes.map((n) => [n.id, n]));
+  const current = byId.get(tree.currentNodeId);
+  const hoveredId = hitTestSectorTreeNode(state, ui.pointerX, ui.pointerY);
+  const hovered = hoveredId ? byId.get(hoveredId) : null;
+
+  // Vertical column guides S1..S8
+  for (let col = 0; col < 8; col += 1) {
+    const cx = 96 + col * 64;
+    ctx.fillStyle = col === state.sectorIndex ? 'rgba(99, 226, 107, 0.14)' : 'rgba(86, 100, 122, 0.12)';
+    ctx.fillRect(cx, panel.y + 38, 1, panel.h - 68);
+    const lbl = `S${col + 1}`;
+    drawPixelText(ctx, lbl, cx - 3, panel.y + 30, col === state.sectorIndex ? PALETTE.reactorGreen : col === 7 ? PALETTE.autoFireGold : PALETTE.textMuted, false);
+  }
+
+  // Forward edges
+  for (const node of tree.nodes) {
+    for (const nid of node.nextIds) {
+      const dst = byId.get(nid);
+      if (!dst) continue;
+      const isChoice = node.id === current?.id;
+      const isTraversed = node.visited && dst.visited;
+      if (isChoice) {
+        drawPixelLine(ctx, node.x, node.y, dst.x, dst.y, PALETTE.reactorGreen, 2);
+      } else if (isTraversed) {
+        drawPixelLine(ctx, node.x, node.y, dst.x, dst.y, PALETTE.autoFireGold, 1);
+      } else {
+        drawDashedPixelLine(ctx, node.x, node.y, dst.x, dst.y, 'rgba(131, 147, 171, 0.36)', 3, 3);
+      }
+    }
+  }
+
+  // Nodes
+  for (const node of tree.nodes) {
+    const isCur = node.id === current?.id;
+    const isNext = Boolean(current?.nextIds.includes(node.id));
+    const isHov = node.id === hovered?.id;
+    const r = isCur || node.col === 7 ? 9 : isNext ? 8 : 6;
+    const fill =
+      node.category === 'friendly' ? '#2c7d42' : node.category === 'nebula' ? '#6a3fa8' : '#9c2d35';
+    const bright =
+      node.category === 'friendly' ? PALETTE.reactorGreen : node.category === 'nebula' ? '#c799ff' : PALETTE.readyHot;
+
+    if (isNext || (isHov && isNext)) {
+      ctx.fillStyle = isHov ? '#ffffff' : PALETTE.autoFireGold;
+      ctx.fillRect(node.x - r - 3, node.y - r - 3, (r + 3) * 2 + 1, (r + 3) * 2 + 1);
+    }
+    ctx.fillStyle = PALETTE.ink;
+    ctx.fillRect(node.x - r - 1, node.y - r - 1, (r + 1) * 2 + 1, (r + 1) * 2 + 1);
+    ctx.fillStyle = isCur ? PALETTE.textPrimary : isNext || node.visited ? bright : fill;
+    ctx.fillRect(node.x - r, node.y - r, r * 2 + 1, r * 2 + 1);
+    ctx.fillStyle = fill;
+    ctx.fillRect(node.x - r + 2, node.y - r + 2, (r - 2) * 2 + 1, (r - 2) * 2 + 1);
+
+    const shortTag = isCur ? 'YOU' : node.col === 7 ? 'CITADEL' : node.displayName.split(' ')[0]!.slice(0, 11);
+    const tw = measurePixelText(shortTag);
+    drawPixelText(ctx, shortTag, node.x - Math.floor(tw / 2), node.y + r + 4, isNext ? PALETTE.autoFireGold : isCur ? PALETTE.reactorGreen : PALETTE.textMuted, false);
+    if (isNext) {
+      drawPixelText(ctx, 'GO', node.x - 3, node.y - 2, '#ffffff', false);
+    }
+  }
+
+  // Footer
+  const footY = panel.y + panel.h - 17;
+  ctx.fillStyle = '#151c27';
+  ctx.fillRect(panel.x + 2, footY - 3, panel.w - 4, 18);
+  const foot = hovered
+    ? `SECTOR ${hovered.col + 1}: ${hovered.displayName} [${hovered.category.toUpperCase()}] - ${current?.nextIds.includes(hovered.id) ? 'CLICK TO WARP INTO SECTOR' : hovered.id === current?.id ? 'CURRENT SECTOR' : 'LINKED LATER ON ROUTE'}`
+    : `CHOOSE A HIGHLIGHTED SECTOR ${Math.min(8, state.sectorIndex + 2)} ROUTE TO WARP FORWARD (GREEN=FRIENDLY RED=HOSTILE VIOLET=NEBULA)`;
+  drawPixelText(ctx, foot, panel.x + 10, footY + 3, hovered && current?.nextIds.includes(hovered.id) ? PALETTE.reactorGreen : PALETTE.textPrimary, false);
+}
+
+function drawVictoryScreen(ctx: CanvasRenderingContext2D, state: SimState, ui: RenderUiOverlayState): void {
+  ctx.fillStyle = 'rgba(6, 12, 18, 0.78)';
+  ctx.fillRect(0, 38, 640, 258);
+  const { panel, restartButton } = getDefeatModalRects();
+  const wide: PixelRect = { x: 146, y: 98, w: 348, h: 144 };
+  drawBevelPanel(ctx, wide, '#15252d', PALETTE.autoFireGold, PALETTE.ink);
+  const title = 'CITADEL ANCHOR REACHED // SECTOR 8';
+  drawPixelText(ctx, title, wide.x + Math.floor((wide.w - measurePixelText(title)) / 2), wide.y + 18, PALETTE.autoFireGold);
+  const sub1 = `${state.player.displayName.toUpperCase()} DELIVERED THE CONCORD CIPHER.`;
+  drawPixelText(ctx, sub1, wide.x + Math.floor((wide.w - measurePixelText(sub1)) / 2), wide.y + 42, PALETTE.reactorGreen, false);
+  const sub2 = 'SOVEREIGN DREADNOUGHT 3-PHASE BOSS STAGED FOR WAVE 2D.';
+  drawPixelText(ctx, sub2, wide.x + Math.floor((wide.w - measurePixelText(sub2)) / 2), wide.y + 58, PALETTE.textBlueOption, false);
+  const stats = `SCRAP: ${state.scrap}   FUEL: ${state.fuel}   CREW: ${getAllOwnedPlayerCrew(state).length}   HULL: ${state.player.hull}/${state.player.maxHull}`;
+  drawPixelText(ctx, stats, wide.x + Math.floor((wide.w - measurePixelText(stats)) / 2), wide.y + 80, PALETTE.textPrimary, false);
+  const btn: PixelRect = { x: wide.x + 94, y: panel.y + panel.h - 24, w: 160, h: 20 };
+  drawRetroButton(ctx, btn, {
+    fill: '#235941',
+    topEdge: PALETTE.reactorGreen,
+    hovered: pointInRect(ui.pointerX, ui.pointerY, btn) || pointInRect(ui.pointerX, ui.pointerY, restartButton),
+    shadowPx: 3,
+    outlinePx: 2,
+  });
+  const label = 'LAUNCH NEW RUN';
+  drawPixelText(ctx, label, btn.x + Math.floor((btn.w - measurePixelText(label)) / 2), btn.y + 7, PALETTE.textPrimary);
+}
+
 function drawVictoryModal(ctx: CanvasRenderingContext2D, state: SimState, ui: RenderUiOverlayState): void {
   const reward = state.victoryReward;
   if (!reward) return;
   ctx.fillStyle = 'rgba(5, 7, 12, 0.56)';
   ctx.fillRect(0, 38, 640, 258);
   const { panel, claimButton } = getVictoryModalRects();
-  drawBevelPanel(ctx, panel, '#1c2430', PALETTE.autoFireGold, PALETTE.ink);
+  drawBevelPanel(ctx, panel, '#1c2430', reward.reason === 'crew_eliminated' ? PALETTE.textBlueOption : PALETTE.autoFireGold, PALETTE.ink);
   const heading =
     reward.reason === 'distress_salvage'
       ? 'SALVAGE RECOVERED'
-      : reward.reason === 'crew_eliminated'
-        ? 'HOSTILE CREW NEUTRALIZED'
-        : 'HOSTILE VESSEL DESTROYED';
-  drawPixelText(ctx, heading, panel.x + Math.floor((panel.w - measurePixelText(heading)) / 2), panel.y + 12, PALETTE.reactorGreen);
-  drawPixelText(ctx, reward.enemyName, panel.x + Math.floor((panel.w - measurePixelText(reward.enemyName)) / 2), panel.y + 24, PALETTE.textMuted);
+      : reward.reason === 'surrender_accepted'
+        ? 'CEASEFIRE TERMS ACCEPTED'
+        : reward.reason === 'crew_eliminated'
+          ? 'CREW NEUTRALIZED // INTACT HULL'
+          : 'HOSTILE VESSEL DESTROYED';
+  drawPixelText(ctx, heading, panel.x + Math.floor((panel.w - measurePixelText(heading)) / 2), panel.y + 12, reward.reason === 'crew_eliminated' ? PALETTE.textBlueOption : PALETTE.reactorGreen);
+  drawPixelText(ctx, reward.enemyName, panel.x + Math.floor((panel.w - measurePixelText(reward.enemyName)) / 2), panel.y + 23, PALETTE.textMuted);
 
-  const rowBox: PixelRect = { x: panel.x + 18, y: panel.y + 42, w: panel.w - 36, h: 46 };
+  const rowBox: PixelRect = { x: panel.x + 16, y: panel.y + 38, w: panel.w - 32, h: 66 };
   drawBevelPanel(ctx, rowBox, '#121821', PALETTE.ironMid, PALETTE.ink);
-  drawPixelText(ctx, `SCRAP REWARD:  +${reward.scrap}`, rowBox.x + 14, rowBox.y + 9, PALETTE.autoFireGold);
-  drawPixelText(ctx, `FUEL CELLS:    +${reward.fuel}`, rowBox.x + 14, rowBox.y + 20, PALETTE.textPrimary);
-  drawPixelText(ctx, `ORDNANCE:      +${reward.ordnance}`, rowBox.x + 14, rowBox.y + 31, PALETTE.batteryAmber);
+  drawPixelText(ctx, `SCRAP REWARD:  +${reward.scrap}`, rowBox.x + 14, rowBox.y + 8, PALETTE.autoFireGold);
+  drawPixelText(ctx, `FUEL CELLS:    +${reward.fuel}`, rowBox.x + 14, rowBox.y + 19, PALETTE.textPrimary);
+  drawPixelText(ctx, `ORDNANCE:      +${reward.ordnance}`, rowBox.x + 14, rowBox.y + 30, PALETTE.batteryAmber);
+  drawPixelText(ctx, `DRONE PARTS:   +${reward.droneParts}`, rowBox.x + 14, rowBox.y + 41, PALETTE.shieldCyan);
+  if (reward.bonusNote) {
+    drawPixelText(ctx, reward.bonusNote.slice(0, 54), rowBox.x + 14, rowBox.y + 54, PALETTE.textBlueOption, false);
+  }
 
   drawRetroButton(ctx, claimButton, {
     fill: '#234c3f',
@@ -2173,7 +2754,7 @@ function drawDefeatModal(ctx: CanvasRenderingContext2D, state: SimState, ui: Ren
 }
 
 function drawSectorMapModal(ctx: CanvasRenderingContext2D, state: SimState, ui: RenderUiOverlayState): void {
-  const { panel, closeButton, distressButton } = getSectorMapModalRects();
+  const { panel, closeButton, distressButton, nextSectorButton } = getSectorMapModalRects();
   if (hasSprite('bg_sector_map_plate')) {
     drawSprite1x(ctx, 'bg_sector_map_plate', 0, 0, { useAnchor: false, scale: 1 });
     ctx.fillStyle = 'rgba(7, 10, 16, 0.34)';
@@ -2185,18 +2766,50 @@ function drawSectorMapModal(ctx: CanvasRenderingContext2D, state: SimState, ui: 
 
   drawMonitorFrame(ctx, panel, 'rgba(10, 15, 24, 0.54)');
   const map = state.sectorMap;
+  const lrsActive = hasLongRangeScanner(state);
   const headerBar: PixelRect = { x: panel.x + 2, y: panel.y + 2, w: panel.w - 4, h: 22 };
   ctx.fillStyle = '#19212e';
   ctx.fillRect(headerBar.x, headerBar.y, headerBar.w, headerBar.h);
   ctx.fillStyle = PALETTE.ink;
   ctx.fillRect(headerBar.x, headerBar.y + headerBar.h - 1, headerBar.w, 1);
 
-  drawPixelText(ctx, `SECTOR ${map.sectorIndex + 1}: ${map.displayName}`, panel.x + 10, panel.y + 9, PALETTE.textPrimary);
-  const pursuitStr = `PURSUIT: EXIT IN ${map.pursuit.exitOvertakenInJumps} JUMPS`;
-  drawPixelText(ctx, pursuitStr, panel.x + 266, panel.y + 9, map.pursuit.exitOvertakenInJumps <= 2 ? PALETTE.readyHot : PALETTE.hullWarn);
+  const catColor =
+    state.sectorCategory === 'friendly'
+      ? PALETTE.reactorGreen
+      : state.sectorCategory === 'nebula'
+        ? '#c799ff'
+        : '#ff8080';
+  drawPixelText(ctx, `S${map.sectorIndex + 1}/8: ${map.displayName}`, panel.x + 10, panel.y + 9, catColor);
+  const pursuitStr = `STEP:${state.pursuitJumpCount} EXIT:${map.pursuit.exitOvertakenInJumps}J`;
+  drawPixelText(ctx, pursuitStr, panel.x + 216, panel.y + 9, map.pursuit.exitOvertakenInJumps <= 2 ? PALETTE.readyHot : PALETTE.hullWarn);
+  if (lrsActive) {
+    const lrsBox: PixelRect = { x: panel.x + 318, y: panel.y + 6, w: 72, h: 13 };
+    ctx.fillStyle = '#103445';
+    ctx.fillRect(lrsBox.x, lrsBox.y, lrsBox.w, lrsBox.h);
+    ctx.fillStyle = PALETTE.textBlueOption;
+    ctx.fillRect(lrsBox.x, lrsBox.y, lrsBox.w, 1);
+    ctx.fillRect(lrsBox.x, lrsBox.y + lrsBox.h - 1, lrsBox.w, 1);
+    drawPixelText(ctx, 'LRS SCAN: ON', lrsBox.x + 10, lrsBox.y + 4, PALETTE.textBlueOption, false);
+  }
+
+  const nodeById = new Map(map.nodes.map((n) => [n.id, n]));
+  const current = nodeById.get(map.currentBeaconId);
+  const hovered = map.hoveredBeaconId ? nodeById.get(map.hoveredBeaconId) : null;
 
   const needsDistressWait = state.fuel <= 0 && !hasUsableFuelStore(state);
-  if (needsDistressWait) {
+  const atExitReady = Boolean(current?.isExit && canPlayerOpenJumpMap(state));
+  if (atExitReady) {
+    drawRetroButton(ctx, nextSectorButton, {
+      fill: '#235941',
+      topEdge: PALETTE.autoFireGold,
+      bottomEdge: '#0f291e',
+      hovered: pointInRect(ui.pointerX, ui.pointerY, nextSectorButton),
+      shadowPx: 2,
+      outlinePx: 1,
+    });
+    const exitLbl = state.sectorIndex >= 7 ? 'CITADEL GATE' : 'NEXT SECTOR>';
+    drawPixelText(ctx, exitLbl, nextSectorButton.x + 14, nextSectorButton.y + 4, PALETTE.autoFireGold, false);
+  } else if (needsDistressWait) {
     drawRetroButton(ctx, distressButton, {
       fill: '#5c3318',
       topEdge: PALETTE.fireOrange,
@@ -2224,17 +2837,21 @@ function drawSectorMapModal(ctx: CanvasRenderingContext2D, state: SimState, ui: 
     ctx.fillStyle = PALETTE.readyHot;
     ctx.fillRect(frontX - 1, mapArea.y, 2, mapArea.h);
   }
-  // Projected fleet pursuit step bands (+1, +2 jumps)
-  map.pursuit.projectedFrontXByJumps.slice(0, 2).forEach((projX, idx) => {
+  // Projected fleet pursuit step bands (+1, +2, +3 jumps)
+  map.pursuit.projectedFrontXByJumps.slice(0, 3).forEach((projX, idx) => {
     const px = Math.round(projX);
     if (px <= mapArea.x || px >= mapArea.x + mapArea.w) return;
-    drawDashedPixelLine(ctx, px, mapArea.y, px, mapArea.y + mapArea.h, idx === 0 ? '#f2742c' : '#8a4134', 3, 4);
-    drawPixelText(ctx, `+${idx + 1}`, px + 2, mapArea.y + 4, idx === 0 ? '#f2742c' : '#9c6358', false);
+    const col = idx === 0 ? '#f2742c' : idx === 1 ? '#a8513e' : '#6c3832';
+    drawDashedPixelLine(ctx, px, mapArea.y, px, mapArea.y + mapArea.h, col, 3, 4);
+    drawPixelText(ctx, `+${idx + 1}`, px + 2, mapArea.y + 4, col, false);
   });
-
-  const nodeById = new Map(map.nodes.map((n) => [n.id, n]));
-  const current = nodeById.get(map.currentBeaconId);
-  const hovered = map.hoveredBeaconId ? nodeById.get(map.hoveredBeaconId) : null;
+  if (hovered && isNebulaHazard(hovered.hazard)) {
+    const nebX = Math.round(map.pursuit.currentFrontX + map.pursuit.advancePerJumpPx * map.pursuit.nebulaAdvanceMultiplier);
+    if (nebX > mapArea.x && nebX < mapArea.x + mapArea.w) {
+      drawDashedPixelLine(ctx, nebX, mapArea.y, nebX, mapArea.y + mapArea.h, '#c799ff', 2, 2);
+      drawPixelText(ctx, '0.5X', nebX + 2, mapArea.y + 13, '#c799ff', false);
+    }
+  }
 
   // Native jump-radius ring around current (and preview ring around hovered) beacon
   if (current) {
@@ -2273,11 +2890,11 @@ function drawSectorMapModal(ctx: CanvasRenderingContext2D, state: SimState, ui: 
     const isHovered = node.id === hovered?.id;
     const r = isCurrent || node.isExit ? 6 : 4;
 
-    if (node.hazard === 'nebula') {
-      ctx.fillStyle = 'rgba(130, 86, 204, 0.34)';
-      ctx.fillRect(node.x - 12, node.y - 10, 24, 20);
+    if (isNebulaHazard(node.hazard)) {
+      ctx.fillStyle = node.hazard === 'ion_storm' ? 'rgba(148, 86, 232, 0.44)' : 'rgba(130, 86, 204, 0.32)';
+      ctx.fillRect(node.x - 13, node.y - 11, 26, 22);
     }
-    if (isHovered && isReachable) {
+    if (isHovered && (isReachable || (isCurrent && node.isExit))) {
       ctx.fillStyle = PALETTE.autoFireGold;
       ctx.fillRect(node.x - r - 3, node.y - r - 3, (r + 3) * 2 + 1, (r + 3) * 2 + 1);
     }
@@ -2289,22 +2906,30 @@ function drawSectorMapModal(ctx: CanvasRenderingContext2D, state: SimState, ui: 
         ? PALETTE.damageRed
         : node.hasStore
           ? PALETTE.shieldCyan
-          : node.isExit
-            ? PALETTE.autoFireGold
-            : node.hasDistress
-              ? PALETTE.fireOrange
-              : node.visited
-                ? PALETTE.ironHighlight
-                : isReachable
-                  ? PALETTE.textPrimary
-                  : PALETTE.ironLight;
+          : node.hasRepairStation
+            ? '#6be3ff'
+            : node.isExit
+              ? PALETTE.autoFireGold
+              : node.hasQuest
+                ? PALETTE.overshieldLime
+                : node.hasDistress
+                  ? PALETTE.fireOrange
+                  : node.visited
+                    ? PALETTE.ironHighlight
+                    : isReachable
+                      ? PALETTE.textPrimary
+                      : PALETTE.ironLight;
     ctx.fillRect(node.x - r, node.y - r, r * 2 + 1, r * 2 + 1);
 
     if (node.hasStore) {
       drawPixelText(ctx, 'STORE', node.x - 9, node.y - 13, PALETTE.shieldCyan);
+    } else if (node.hasRepairStation) {
+      drawPixelText(ctx, 'REPAIR', node.x - 11, node.y - 13, '#6be3ff');
     } else if (node.isExit) {
-      drawPixelText(ctx, 'EXIT', node.x - 7, node.y - 15, PALETTE.autoFireGold);
-    } else if (node.hasDistress) {
+      drawPixelText(ctx, node.overtaken ? 'EXIT!' : 'EXIT', node.x - 7, node.y - 15, node.overtaken ? PALETTE.readyHot : PALETTE.autoFireGold);
+    } else if (node.hasQuest && !node.visited) {
+      drawPixelText(ctx, 'QUEST', node.x - 9, node.y - 13, PALETTE.overshieldLime);
+    } else if (node.hasDistress && !node.visited) {
       drawPixelText(ctx, 'SOS', node.x - 5, node.y - 12, PALETTE.fireOrange);
     } else if (isCurrent) {
       drawPixelText(ctx, 'YOU', node.x - 5, node.y - 14, PALETTE.reactorGreen);
@@ -2312,20 +2937,79 @@ function drawSectorMapModal(ctx: CanvasRenderingContext2D, state: SimState, ui: 
     if (nextJumpDanger.has(node.id) && !node.overtaken) {
       drawPixelText(ctx, '!', node.x + r + 3, node.y - r - 1, PALETTE.readyHot);
     }
+
+    // Long-Range Scanner adjacent beacon intel pills (enemy ship + hazard badge)
+    const intel = state.beaconIntelById[node.id];
+    const showIntel = isBeaconIntelVisible(state, node.id) && !isCurrent;
+    if (showIntel && (intel?.hasShip || node.hazard !== 'none' || node.overtaken)) {
+      const hzCode = node.overtaken
+        ? 'ASB'
+        : node.hazard === 'asteroids'
+          ? 'AST'
+          : node.hazard === 'solar_flare'
+            ? 'SUN'
+            : node.hazard === 'pulsar'
+              ? 'PLS'
+              : node.hazard === 'ion_storm'
+                ? 'ION'
+                : node.hazard === 'nebula'
+                  ? 'NEB'
+                  : '';
+      const shipPart = intel?.hasShip && !node.visited ? 'SHIP' : '';
+      const combined = shipPart && hzCode ? `${shipPart} ${hzCode}` : shipPart || hzCode;
+      if (combined.length > 0) {
+        const bw = measurePixelText(combined) + 4;
+        const bx = node.x - Math.floor(bw / 2);
+        const by = node.y + r + 2;
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.88)';
+        ctx.fillRect(bx, by, bw, 7);
+        const hzCol =
+          hzCode === 'ASB'
+            ? PALETTE.readyHot
+            : hzCode === 'SUN'
+              ? PALETTE.fireOrange
+              : hzCode === 'PLS'
+                ? PALETTE.textBlueOption
+                : hzCode === 'ION' || hzCode === 'NEB'
+                  ? '#c799ff'
+                  : '#e0be94';
+        if (shipPart) {
+          drawPixelText(ctx, shipPart, bx + 2, by + 1, '#ff646e', false);
+          if (hzCode) {
+            drawPixelText(ctx, hzCode, bx + 2 + measurePixelText('SHIP '), by + 1, hzCol, false);
+          }
+        } else {
+          drawPixelText(ctx, hzCode, bx + 2, by + 1, hzCol, false);
+        }
+      }
+    }
   }
 
   // Footer legend + hover tooltip
   const footY = panel.y + panel.h - 17;
   ctx.fillStyle = '#151c27';
   ctx.fillRect(panel.x + 2, footY - 3, panel.w - 4, 18);
+  const hoveredIntel = hovered ? state.beaconIntelById[hovered.id] : undefined;
+  const hoveredRevealed = hovered ? isBeaconIntelVisible(state, hovered.id) : false;
+  const hoveredHazTag = hovered
+    ? hovered.overtaken
+      ? ' [ASB ARTILLERY!]'
+      : hoveredRevealed && hovered.hazard !== 'none'
+        ? ` [${hovered.hazard.replace(/_/g, ' ').toUpperCase()}${isNebulaHazard(hovered.hazard) ? ' 0.5X' : ''}]`
+        : isNebulaHazard(hovered.hazard)
+          ? ' [NEBULA 0.5X PURSUIT]'
+          : ''
+    : '';
+  const hoveredShipTag =
+    hovered && hoveredRevealed && hoveredIntel?.hasShip && !hovered.visited ? ' [SHIP DETECTED]' : '';
   const info =
     state.fuel <= 0
       ? needsDistressWait
         ? 'NO FUEL - CLICK DISTRESS WAIT OR A LINKED BEACON FOR EMERGENCY FUEL (+1 PURSUIT)'
         : 'NO FUEL - CLICK BACK TO BUY FUEL AT THE DOCKED STORE'
       : hovered
-        ? `${hovered.hasStore ? 'OUTPOST STORE' : hovered.isExit ? 'SECTOR EXIT GATE' : hovered.hasDistress ? 'DISTRESS SIGNAL' : hovered.overtaken ? 'OVERTAKEN ZONE' : hovered.visited ? 'CLEARED BEACON' : 'UNEXPLORED CONTACT'}${hovered.hazard === 'nebula' ? ' [NEBULA 0.5X PURSUIT]' : ''} - ${current?.neighborIds.includes(hovered.id) ? 'CLICK TO JUMP (-1 FUEL)' : hovered.id === current?.id ? 'CURRENT LOCATION' : 'OUT OF RANGE'}`
-        : `GREEN RING: JUMP RADIUS (${map.jumpRadiusPx}PX)  |  FUEL: ${state.fuel}  |  CLICK A LINKED BEACON TO JUMP`;
+        ? `${hovered.hasStore ? 'OUTPOST STORE' : hovered.hasRepairStation ? 'CITADEL REPAIR BAY' : hovered.isExit ? 'SECTOR EXIT GATE' : hovered.hasQuest && !hovered.visited ? 'QUEST BEACON' : hovered.hasDistress && !hovered.visited ? 'DISTRESS SIGNAL' : hovered.overtaken ? 'OVERTAKEN ZONE' : hovered.visited ? 'CLEARED BEACON' : 'UNEXPLORED CONTACT'}${hoveredShipTag}${hoveredHazTag} - ${current?.neighborIds.includes(hovered.id) ? 'CLICK TO JUMP' : hovered.id === current?.id && hovered.isExit ? 'CLICK TO ADVANCE SECTOR' : hovered.id === current?.id ? 'CURRENT' : 'OUT OF RANGE'}`
+        : `JUMP RADIUS: ${map.jumpRadiusPx}PX  |  FUEL: ${state.fuel}  |  ${lrsActive ? 'LRS ACTIVE: ADJACENT SHIPS & HAZARDS REVEALED' : 'INSTALL LONG-RANGE SCANNER TO SCAN ADJACENT BEACONS'}`;
   drawPixelText(
     ctx,
     info,
@@ -2348,7 +3032,20 @@ function drawStoreModal(ctx: CanvasRenderingContext2D, state: SimState, ui: Rend
   const layout = getStoreModalLayout(state);
   const { panel, leaveButton } = layout;
   drawBevelPanel(ctx, panel, '#1b222e', PALETTE.shieldCyan, PALETTE.ink);
-  drawPixelText(ctx, `OUTPOST TRADING POST  //  SCRAP: ${state.scrap}`, panel.x + 14, panel.y + 11, PALETTE.autoFireGold);
+  drawPixelText(ctx, `OUTPOST STORE S${state.sectorIndex + 1} // SCRAP: ${state.scrap}`, panel.x + 14, panel.y + 11, PALETTE.autoFireGold);
+
+  for (const tab of layout.pageTabs) {
+    const active = state.storePage === tab.page;
+    drawRetroButton(ctx, tab.rect, {
+      fill: active ? '#28455c' : '#1b2330',
+      topEdge: active ? PALETTE.textBlueOption : PALETTE.ironLight,
+      hovered: pointInRect(ui.pointerX, ui.pointerY, tab.rect),
+      shadowPx: 2,
+      outlinePx: 1,
+    });
+    const tw = measurePixelText(tab.label);
+    drawPixelText(ctx, tab.label, tab.rect.x + Math.floor((tab.rect.w - tw) / 2), tab.rect.y + 5, active ? PALETTE.textBlueOption : PALETTE.textMuted, false);
+  }
 
   drawRetroButton(ctx, leaveButton, {
     fill: '#23473c',
@@ -2358,6 +3055,83 @@ function drawStoreModal(ctx: CanvasRenderingContext2D, state: SimState, ui: Rend
     outlinePx: 1,
   });
   drawPixelText(ctx, 'JUMP MAP', leaveButton.x + 24, leaveButton.y + 5, PALETTE.textPrimary, false);
+
+  if (state.storePage === 1) {
+    drawPixelText(ctx, 'DRONE SCHEMATICS', panel.x + 14, panel.y + 38, PALETTE.shieldCyan);
+    drawPixelText(ctx, 'SHIP AUGMENTS', panel.x + 191, panel.y + 38, PALETTE.textBlueOption);
+    drawPixelText(ctx, 'HIREABLE CREW', panel.x + 368, panel.y + 38, PALETTE.reactorGreen);
+
+    const hullBp = getHullBlueprint(state.player.blueprintId);
+    layout.drones.forEach((btn, i) => {
+      const offer = store.drones?.[i];
+      if (!offer) return;
+      const dbp = getDroneBlueprint(offer.droneId);
+      const canBuy = !offer.sold && state.scrap >= offer.cost && state.player.drones.length < hullBp.droneSlots;
+      drawRetroButton(ctx, btn.rect, {
+        fill: '#223240',
+        hovered: pointInRect(ui.pointerX, ui.pointerY, btn.rect),
+        disabled: !canBuy,
+        shadowPx: 3,
+        outlinePx: 1,
+      });
+      drawPixelText(ctx, dbp.displayName.toUpperCase().slice(0, 20), btn.rect.x + 8, btn.rect.y + 7, canBuy ? PALETTE.textPrimary : PALETTE.textMuted, false);
+      drawPixelText(ctx, `PWR ${dbp.power} // ${dbp.role.toUpperCase()}`, btn.rect.x + 8, btn.rect.y + 17, PALETTE.textMuted, false);
+      const tag = offer.sold ? 'SOLD' : `${offer.cost} SCRAP`;
+      drawPixelText(ctx, tag, btn.rect.x + 8, btn.rect.y + 28, offer.sold ? PALETTE.reactorGreen : canBuy ? PALETTE.autoFireGold : PALETTE.damageRed, false);
+    });
+
+    layout.augments.forEach((btn, i) => {
+      const offer = store.augments?.[i];
+      if (!offer) return;
+      const aug = getAugmentSpec(offer.augmentId);
+      const owned = state.installedAugmentIds.includes(aug.id);
+      const canBuy = !offer.sold && !owned && state.scrap >= offer.cost && state.installedAugmentIds.length < 3;
+      drawRetroButton(ctx, btn.rect, {
+        fill: '#1c3244',
+        topEdge: canBuy ? PALETTE.textBlueOption : PALETTE.ironLight,
+        hovered: pointInRect(ui.pointerX, ui.pointerY, btn.rect),
+        disabled: !canBuy,
+        shadowPx: 3,
+        outlinePx: 1,
+      });
+      drawPixelText(ctx, `[${aug.shortCode}] ${aug.displayName.toUpperCase().slice(0, 18)}`, btn.rect.x + 8, btn.rect.y + 7, canBuy ? PALETTE.textBlueOption : PALETTE.textMuted, false);
+      drawPixelText(ctx, aug.summary.slice(0, 36), btn.rect.x + 8, btn.rect.y + 17, PALETTE.textPrimary, false);
+      const tag = owned || offer.sold ? 'INSTALLED' : `${offer.cost} SCRAP`;
+      drawPixelText(ctx, tag, btn.rect.x + 8, btn.rect.y + 28, owned || offer.sold ? PALETTE.reactorGreen : canBuy ? PALETTE.autoFireGold : PALETTE.damageRed, false);
+    });
+
+    layout.crew.forEach((btn, i) => {
+      const offer = store.crew?.[i];
+      if (!offer) return;
+      const spec = SPECIES_SPECS[offer.species];
+      const canBuy = !offer.sold && state.scrap >= offer.cost && getAllOwnedPlayerCrew(state).length < 8;
+      drawRetroButton(ctx, btn.rect, {
+        fill: '#23352e',
+        hovered: pointInRect(ui.pointerX, ui.pointerY, btn.rect),
+        disabled: !canBuy,
+        shadowPx: 3,
+        outlinePx: 1,
+      });
+      const pKey = `portrait_${offer.species}`;
+      if (hasSprite(pKey)) {
+        drawSprite1x(ctx, pKey, btn.rect.x + 6, btn.rect.y + 11, { frame: 0, useAnchor: false });
+      }
+      drawPixelText(ctx, `${offer.callsign.toUpperCase()} (${spec.displayName.toUpperCase()})`, btn.rect.x + 28, btn.rect.y + 7, spec.accentColor, false);
+      drawPixelText(ctx, SPECIES_TRAIT_BLURB[offer.species].slice(0, 28), btn.rect.x + 28, btn.rect.y + 17, PALETTE.textPrimary, false);
+      const tag = offer.sold ? 'HIRED' : `${offer.cost} SCRAP`;
+      drawPixelText(ctx, tag, btn.rect.x + 28, btn.rect.y + 28, offer.sold ? PALETTE.reactorGreen : canBuy ? PALETTE.autoFireGold : PALETTE.damageRed, false);
+    });
+
+    const augBar: PixelRect = { x: panel.x + 14, y: panel.y + 180, w: panel.w - 28, h: 44 };
+    drawBevelPanel(ctx, augBar, '#121822', PALETTE.ironMid, PALETTE.ink);
+    const augText =
+      state.installedAugmentIds.length > 0
+        ? state.installedAugmentIds.map((id) => getAugmentSpec(id).displayName.toUpperCase()).join('  |  ')
+        : 'NONE INSTALLED (BUY LONG-RANGE SCANNER TO REVEAL ADJACENT SHIPS & HAZARDS)';
+    drawPixelText(ctx, `INSTALLED AUGMENTS [${state.installedAugmentIds.length}/3]:`, augBar.x + 10, augBar.y + 10, PALETTE.textMuted, false);
+    drawPixelText(ctx, augText, augBar.x + 10, augBar.y + 24, state.installedAugmentIds.length > 0 ? PALETTE.textBlueOption : PALETTE.textPrimary, false);
+    return;
+  }
 
   // Column headings
   drawPixelText(ctx, 'REPAIRS & SUPPLIES', panel.x + 14, panel.y + 38, PALETTE.shieldCyan);
@@ -2681,11 +3455,11 @@ function drawHangarScreen(ctx: CanvasRenderingContext2D, state: SimState, ui: Re
 
 function drawPlaytestDrawer(ctx: CanvasRenderingContext2D, state: SimState, ui: RenderUiOverlayState): void {
   const layout = getPlaytestDrawerLayout();
-  const { panel, closeButton, hangarButton, shipButtons, speciesButtons, tacticalButtons, sandboxButtons } = layout;
+  const { panel, closeButton, hangarButton, shipButtons, speciesButtons, hazardButtons, eventButtons, tacticalButtons, sandboxButtons } = layout;
   drawBevelPanel(ctx, panel, '#101620', PALETTE.shieldCyan, PALETTE.ink);
   ctx.fillStyle = '#1b2636';
-  ctx.fillRect(panel.x + 2, panel.y + 2, panel.w - 4, 15);
-  drawPixelText(ctx, 'PLAYTEST DRAWER [F9]', panel.x + 7, panel.y + 7, PALETTE.shieldCyan);
+  ctx.fillRect(panel.x + 2, panel.y + 2, panel.w - 4, 14);
+  drawPixelText(ctx, `PLAYTEST [F9] // SEC ${state.sectorIndex + 1}/8`, panel.x + 7, panel.y + 6, PALETTE.shieldCyan);
 
   drawRetroButton(ctx, closeButton, {
     fill: '#4d2329',
@@ -2697,7 +3471,7 @@ function drawPlaytestDrawer(ctx: CanvasRenderingContext2D, state: SimState, ui: 
   drawPixelText(ctx, 'X', closeButton.x + 5, closeButton.y + 3, PALETTE.textPrimary, false);
 
   // Live telemetry row + open Hangar button
-  drawPixelText(ctx, `FPS:${ui.renderFps} ${ui.simHz}HZ T:${state.tick} ${ui.inputMode.toUpperCase()}`, panel.x + 8, panel.y + 25, PALETTE.reactorGreen, false);
+  drawPixelText(ctx, `FPS:${ui.renderFps} ${ui.simHz}HZ T:${state.tick} ${ui.inputMode.toUpperCase()}`, panel.x + 8, panel.y + 21, PALETTE.reactorGreen, false);
   drawRetroButton(ctx, hangarButton, {
     fill: '#263a4f',
     topEdge: PALETTE.shieldCyan,
@@ -2708,7 +3482,7 @@ function drawPlaytestDrawer(ctx: CanvasRenderingContext2D, state: SimState, ui: 
   drawPixelText(ctx, 'HANGAR BAY', hangarButton.x + 6, hangarButton.y + 3, PALETTE.textPrimary, false);
 
   // 7 live hangar cruiser switchers
-  drawPixelText(ctx, 'SWITCH CRUISER (7)', panel.x + 8, panel.y + 37, PALETTE.textMuted, false);
+  drawPixelText(ctx, 'SWITCH CRUISER (7)', panel.x + 8, panel.y + 32, PALETTE.textMuted, false);
   for (const btn of shipButtons) {
     const active = state.player.blueprintId === btn.shipId;
     const meta = getPlayerHullMeta(btn.shipId);
@@ -2720,11 +3494,11 @@ function drawPlaytestDrawer(ctx: CanvasRenderingContext2D, state: SimState, ui: 
       outlinePx: 1,
     });
     const lw = measurePixelText(btn.label);
-    drawPixelText(ctx, btn.label, btn.rect.x + Math.floor((btn.rect.w - lw) / 2), btn.rect.y + 4, active ? meta.accentColor : PALETTE.textPrimary, false);
+    drawPixelText(ctx, btn.label, btn.rect.x + Math.floor((btn.rect.w - lw) / 2), btn.rect.y + 3, active ? meta.accentColor : PALETTE.textPrimary, false);
   }
 
   // 8 clean-room species spawners
-  drawPixelText(ctx, 'SPAWN SPECIES (8)', panel.x + 8, panel.y + 61, PALETTE.textMuted, false);
+  drawPixelText(ctx, 'SPAWN SPECIES (8)', panel.x + 8, panel.y + 53, PALETTE.textMuted, false);
   for (const btn of speciesButtons) {
     const spec = SPECIES_SPECS[btn.species];
     drawRetroButton(ctx, btn.rect, {
@@ -2738,8 +3512,43 @@ function drawPlaytestDrawer(ctx: CanvasRenderingContext2D, state: SimState, ui: 
     drawPixelText(ctx, btn.label, btn.rect.x + Math.floor((btn.rect.w - lw) / 2), btn.rect.y + 3, spec.accentColor, false);
   }
 
+  // Wave 2C Hazards, Blue-Option Event, Scanner, Surrender & Sector Tree/Advance
+  drawPixelText(ctx, 'WAVE 2C HAZARDS, EVENTS & SECTORS', panel.x + 8, panel.y + 87, PALETTE.autoFireGold, false);
+  const hzActiveMap: Readonly<Record<string, boolean>> = {
+    hazard_asteroids: state.hazard === 'asteroids',
+    hazard_solar_flare: state.hazard === 'solar_flare',
+    hazard_pulsar: state.hazard === 'pulsar',
+    hazard_ion_storm: state.hazard === 'ion_storm',
+    hazard_asb: state.hazard === 'anti_ship_battery',
+  };
+  for (const btn of hazardButtons) {
+    const active = Boolean(hzActiveMap[btn.id]);
+    drawRetroButton(ctx, btn.rect, {
+      fill: active ? '#5c2d19' : '#2c2220',
+      topEdge: active ? PALETTE.autoFireGold : btn.id === 'hazard_clear' ? PALETTE.ironLight : PALETTE.fireOrange,
+      hovered: pointInRect(ui.pointerX, ui.pointerY, btn.rect),
+      shadowPx: 1,
+      outlinePx: 1,
+    });
+    const lw = measurePixelText(btn.label);
+    drawPixelText(ctx, btn.label, btn.rect.x + Math.floor((btn.rect.w - lw) / 2), btn.rect.y + 3, active ? PALETTE.autoFireGold : PALETTE.textPrimary, false);
+  }
+  const lrsOn = hasLongRangeScanner(state);
+  for (const btn of eventButtons) {
+    const active = btn.id === 'grant_scanner' && lrsOn;
+    drawRetroButton(ctx, btn.rect, {
+      fill: active ? '#1b4a5e' : '#1b2c3d',
+      topEdge: active ? PALETTE.textBlueOption : PALETTE.shieldCyan,
+      hovered: pointInRect(ui.pointerX, ui.pointerY, btn.rect),
+      shadowPx: 1,
+      outlinePx: 1,
+    });
+    const lw = measurePixelText(btn.label);
+    drawPixelText(ctx, btn.label, btn.rect.x + Math.floor((btn.rect.w - lw) / 2), btn.rect.y + 3, active ? PALETTE.textBlueOption : PALETTE.textPrimary, false);
+  }
+
   // Wave 2B tactical test scenarios
-  drawPixelText(ctx, 'WAVE 2B SYSTEMS & TESTS', panel.x + 8, panel.y + 100, PALETTE.textMuted, false);
+  drawPixelText(ctx, 'WAVE 2B SYSTEMS & TESTS', panel.x + 8, panel.y + 124, PALETTE.textMuted, false);
   for (const btn of tacticalButtons) {
     drawRetroButton(ctx, btn.rect, {
       fill: '#203344',
@@ -2748,11 +3557,12 @@ function drawPlaytestDrawer(ctx: CanvasRenderingContext2D, state: SimState, ui: 
       shadowPx: 1,
       outlinePx: 1,
     });
-    drawPixelText(ctx, btn.label, btn.rect.x + 5, btn.rect.y + 3, PALETTE.textPrimary, false);
+    const lw = measurePixelText(btn.label);
+    drawPixelText(ctx, btn.label, btn.rect.x + Math.floor((btn.rect.w - lw) / 2), btn.rect.y + 3, PALETTE.textPrimary, false);
   }
 
   // Sandbox toggles & navigation
-  drawPixelText(ctx, 'SANDBOX', panel.x + 8, panel.y + 167, PALETTE.textMuted, false);
+  drawPixelText(ctx, 'SANDBOX', panel.x + 8, panel.y + 160, PALETTE.textMuted, false);
   for (const btn of sandboxButtons) {
     const active =
       (btn.id === 'god_mode' && state.playtest.godMode) ||
@@ -2840,19 +3650,22 @@ export function renderGameFrame(
 ): void {
   ctx.imageSmoothingEnabled = false;
 
-  // Layer 1: Native 640x360 deep-space vista backdrop (or 2x Bayer nebula plate inside nebula beacons)
-  if (state.hazard === 'nebula' && hasSprite('bg_nebula_lowfreq_plate')) {
+  // Layer 1: Native 640x360 deep-space / Citadel Sector 8 vista or 2x Bayer nebula plate
+  if (isNebulaHazard(state.hazard) && hasSprite('bg_nebula_lowfreq_plate')) {
     drawSprite1x(ctx, 'bg_nebula_lowfreq_plate', 0, 0, {
       useAnchor: false,
       scale: 2,
-      frame: state.sectorIndex % 4,
+      frame: (state.sectorIndex + (state.hazard === 'ion_storm' ? 2 : 0)) % 4,
     });
+  } else if (state.sectorIndex >= 7 && hasSprite('bg_vista_citadel_sector8')) {
+    drawSprite1x(ctx, 'bg_vista_citadel_sector8', 0, 0, { useAnchor: false, scale: 1 });
   } else if (hasSprite('bg_vista_deep_space')) {
     drawSprite1x(ctx, 'bg_vista_deep_space', 0, 0, { useAnchor: false, scale: 1 });
   } else {
     ctx.fillStyle = PALETTE.voidBg;
     ctx.fillRect(0, 0, DISPLAY_CONTRACT.logicalWidth, DISPLAY_CONTRACT.logicalHeight);
   }
+  drawHazardBackdropFX(ctx, state);
 
   if (state.mode === 'hangar') {
     drawHangarScreen(ctx, state, ui);
@@ -2924,6 +3737,9 @@ export function renderGameFrame(
   // Layer 8: Projectiles, beams, explosions, hex ripples & floating callouts
   drawProjectilesBeamsAndEffects(ctx, state, alpha);
 
+  // Layer 8B: Foreground environmental hazard reticle, flash wave & telegraph banner
+  drawHazardForegroundOverlay(ctx, state);
+
   ctx.restore();
 
   // Slim contextual targeting / status banner above bottom console (kept clear above top of floating system chips when needed)
@@ -2952,7 +3768,7 @@ export function renderGameFrame(
     );
     const bw = measurePixelText(state.statusBanner) + 10;
     const bx = 76;
-    const by = hasChips ? 55 : 282;
+    const by = hasChips ? (state.hazard !== 'none' ? 70 : 55) : 282;
     ctx.fillStyle = PALETTE.ink;
     ctx.fillRect(bx, by, bw, 11);
     ctx.fillStyle = '#18202c';
@@ -2964,7 +3780,7 @@ export function renderGameFrame(
     );
     const pauseMsg = 'TACTICAL PAUSE - ASSIGN POWER, DOORS, CREW & TARGETS [SPACE]';
     const bw = measurePixelText(pauseMsg) + 10;
-    const by = hasChips ? 55 : 282;
+    const by = hasChips ? (state.hazard !== 'none' ? 70 : 55) : 282;
     ctx.fillStyle = PALETTE.ink;
     ctx.fillRect(76, by, bw, 11);
     ctx.fillStyle = '#332814';
@@ -2972,18 +3788,27 @@ export function renderGameFrame(
     drawPixelText(ctx, pauseMsg, 81, by + 3, PALETTE.hullWarn, false);
   }
 
-  // Layer 9: Crisp 1x Retro HUD docks
+  // Layer 9: Crisp 1x Retro HUD docks & active campaign modals
   if (state.mode === 'sector_map') {
     drawSectorMapModal(ctx, state, ui);
+    drawTopBar(ctx, state, ui);
+  } else if (state.mode === 'sector_tree') {
+    drawSectorTreeModal(ctx, state, ui);
     drawTopBar(ctx, state, ui);
   } else {
     drawTopBar(ctx, state, ui);
     drawCrewRail(ctx, state, ui);
     drawBottomBar(ctx, state, ui);
-    if (state.victoryReward) {
+    if (state.mode === 'event' && state.activeEvent) {
+      drawEventModal(ctx, state, ui);
+    } else if (state.surrenderOffer) {
+      drawSurrenderModal(ctx, state, ui);
+    } else if (state.victoryReward) {
       drawVictoryModal(ctx, state, ui);
     } else if (state.mode === 'store') {
       drawStoreModal(ctx, state, ui);
+    } else if (state.mode === 'victory') {
+      drawVictoryScreen(ctx, state, ui);
     } else if (state.mode === 'defeat') {
       drawDefeatModal(ctx, state, ui);
     }

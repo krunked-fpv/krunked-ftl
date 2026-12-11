@@ -13,6 +13,7 @@ import {
   CREW_SKILL_XP_THRESHOLDS,
   DISPLAY_CONTRACT,
   ENGINE_DODGE_PCT_BY_POWER,
+  HAZARD_TIMING_SPECS,
   HIT_RESOLUTION_INVARIANTS,
   MANNED_STATION_BONUSES,
   POWER_JUGGLING_INVARIANTS,
@@ -72,10 +73,28 @@ import {
   type DoorStepInfo,
 } from './pathfinding';
 import {
+  BLUE_OPTION_SHOWCASE_EVENT_ID,
+  LONG_RANGE_SCANNER_ID,
+  SECTOR_8_EXIT_HOOK_EVENT_ID,
+  buildBlueOptionSubject,
+  computeScaledScrap,
+  generateSurrenderOffer,
+  getAugmentSpec,
+  getEventSpec,
+  getEventsByCategory,
+  instantiateActiveEvent,
+  pickBonusGearDrop,
+  pickCaptiveCallsign,
+  type EventRewardGrant,
+} from './events';
+import {
   SECTOR_MAP_BOUNDS,
   computeFleetPursuitPreview,
   generateSectorMap,
+  generateSectorTree,
   generateStoreInventory,
+  isNebulaHazard,
+  type SectorTreeNode,
 } from './sectorMap';
 import { createRng, nextFloat, nextInt, rollPercent } from './rng';
 import type {
@@ -89,6 +108,7 @@ import type {
   SimEvent,
   SimState,
   StorePurchaseKind,
+  VictoryRewardModal,
   VisualEffectKind,
   VisualEffectState,
   Wave1Command,
@@ -99,6 +119,662 @@ const VOLLEY_STAGGER_TICKS = 11;
 const BEAM_SWEEP_DURATION_SEC = 0.72;
 const BOMB_FUSE_DURATION_SEC = 0.8;
 const EPS = 1e-9;
+
+export const WARP_CHARGE_GOAL_SEC = 40;
+/**
+ * Indexed by effective Engines power bars `0..8`.
+ * With L6 Engines (`2.1`) + manned Piloting + manned Engines (`1.15x..1.28x`),
+ * Hyperdrive completes in `14.9s..16.6s` — strictly before the minimum `18.0s`
+ * ASB artillery firing cadence from `HAZARD_TIMING_SPECS`.
+ */
+const WARP_RATE_BY_ENGINE_POWER = [0, 0.95, 1.2, 1.45, 1.7, 1.9, 2.1, 2.55, 3.0] as const;
+const WARP_MANNED_ENG_MULT_BY_RANK = [1.15, 1.21, 1.28] as const;
+
+export function computeWarpChargeRatePerSec(ship: ShipRenderSnapshot): number {
+  const piloting = findSystem(ship, 'piloting');
+  const engines = findSystem(ship, 'engines');
+  if (!piloting || !engines) return 0;
+  if (piloting.hackedTimerSec > 0 || engines.hackedTimerSec > 0) return 0;
+  if (getEffectiveSystemPower(piloting) <= 0 || !piloting.mannedByCrewId) return 0;
+  const engPower = clamp(getEffectiveSystemPower(engines), 0, WARP_RATE_BY_ENGINE_POWER.length - 1);
+  if (engPower <= 0) return 0;
+  const baseRate = WARP_RATE_BY_ENGINE_POWER[engPower] ?? 0;
+  const engCrew = engines.mannedByCrewId
+    ? ship.crew.find((c) => c.id === engines.mannedByCrewId && c.hp > 0)
+    : undefined;
+  const rankMult = engCrew ? WARP_MANNED_ENG_MULT_BY_RANK[getSkillRank(engCrew, 'engines')] : 1.0;
+  return baseRate * rankMult;
+}
+
+export function canPlayerOpenJumpMap(state: SimState): boolean {
+  if (state.mode === 'sector_map' || state.mode === 'store') return true;
+  if (!state.enemy || state.enemy.hull <= 0) return true;
+  return state.warpChargeSec >= state.warpChargeRequiredSec - EPS;
+}
+
+export function hasLongRangeScanner(state: SimState): boolean {
+  return state.installedAugmentIds.includes(LONG_RANGE_SCANNER_ID);
+}
+
+export function isBeaconIntelVisible(state: SimState, beaconId: string): boolean {
+  const map = state.sectorMap;
+  const node = map.nodes.find((n) => n.id === beaconId);
+  if (!node) return false;
+  if (node.id === map.currentBeaconId || node.visited || node.overtaken) return true;
+  if (!hasLongRangeScanner(state)) return false;
+  const current = map.nodes.find((n) => n.id === map.currentBeaconId);
+  return Boolean(current?.neighborIds.includes(beaconId));
+}
+
+function initHazardCycle(
+  hazard: HazardKind,
+  initialRng: SimRngState,
+  player: ShipRenderSnapshot,
+  primed: boolean = false,
+): {
+  readonly timerSec: number;
+  readonly intervalSec: number;
+  readonly warningRatio: number;
+  readonly asbTargetRoomId: number | null;
+  readonly rng: SimRngState;
+} {
+  if (hazard === 'none' || hazard === 'nebula' || hazard === 'ion_storm') {
+    return { timerSec: 0, intervalSec: 0, warningRatio: 0, asbTargetRoomId: null, rng: initialRng };
+  }
+  const spec = HAZARD_TIMING_SPECS[hazard];
+  const minTenths = Math.max(1, Math.round(spec.intervalMinSec * 10));
+  const maxTenths = Math.max(minTenths, Math.round(spec.intervalMaxSec * 10));
+  const rolled = nextInt(initialRng, minTenths, maxTenths);
+  const intervalSec = rolled.value / 10;
+  let timerSec = intervalSec;
+  let asbTargetRoomId: number | null = null;
+  if (primed) {
+    if (hazard === 'asteroids') timerSec = 1.6;
+    else if (hazard === 'solar_flare') timerSec = Math.min(intervalSec, Math.max(0.8, spec.warningSec * 0.62));
+    else if (hazard === 'pulsar') timerSec = Math.min(intervalSec, Math.max(0.8, spec.warningSec * 0.68));
+    else if (hazard === 'anti_ship_battery') {
+      timerSec = Math.min(intervalSec, Math.max(0.8, spec.warningSec * 0.72));
+      const preferred =
+        player.systems.find((s) => s.id === 'shields')?.roomId ??
+        player.systems.find((s) => s.id === 'weapons')?.roomId ??
+        player.rooms[0]?.id ??
+        0;
+      asbTargetRoomId = preferred;
+    }
+  }
+  const warningRatio =
+    spec.warningSec > 0 && timerSec <= spec.warningSec
+      ? clamp((spec.warningSec - timerSec) / spec.warningSec, 0, 1)
+      : 0;
+  return { timerSec, intervalSec, warningRatio, asbTargetRoomId, rng: rolled.rng };
+}
+
+function grantItemToPlayer(
+  state: SimState,
+  item: {
+    readonly weaponId?: string | null;
+    readonly droneId?: string | null;
+    readonly augmentId?: string | null;
+    readonly crewSpecies?: SpeciesId | null;
+    readonly crewCallsign?: string | null;
+  },
+): { readonly state: SimState; readonly notes: readonly string[] } {
+  let cur = state;
+  const notes: string[] = [];
+  const hullBp = getHullBlueprint(cur.player.blueprintId);
+
+  if (item.weaponId) {
+    const wbp = getWeaponBlueprint(item.weaponId);
+    if (cur.player.weapons.length < hullBp.weaponSlots) {
+      const slot: WeaponSlotState = {
+        slotIndex: cur.player.weapons.length,
+        blueprintId: wbp.id,
+        powered: false,
+        chargeSec: 0,
+        effectiveCooldownSec: wbp.cooldownSec,
+        storedChargeLevels: 0,
+        chainStacks: 0,
+        autoFire: false,
+        volleySyncGroup: null,
+        targetRoomId: null,
+        targetPoint: null,
+        beamEndPoint: null,
+        readyLight: 'off',
+        recoilFrame: 0,
+      };
+      cur = {
+        ...cur,
+        player: reconcileShipDerived({ ...cur.player, weapons: [...cur.player.weapons, slot] }, cur.hazard, false),
+      };
+      notes.push(`+${wbp.displayName.toUpperCase()}`);
+    } else {
+      cur = { ...cur, cargoWeaponIds: [...cur.cargoWeaponIds, wbp.id] };
+      notes.push(`CARGO: ${wbp.displayName.toUpperCase()}`);
+    }
+  }
+
+  if (item.droneId) {
+    const dbp = getDroneBlueprint(item.droneId);
+    if (cur.player.drones.length < hullBp.droneSlots) {
+      const slot: DroneSlotState = {
+        slotIndex: cur.player.drones.length,
+        blueprintId: dbp.id,
+        powered: false,
+        deployed: false,
+        destroyedCooldownSec: 0,
+      };
+      cur = {
+        ...cur,
+        player: reconcileShipDerived({ ...cur.player, drones: [...cur.player.drones, slot] }, cur.hazard, false),
+      };
+      notes.push(`+${dbp.displayName.toUpperCase()}`);
+    } else {
+      cur = { ...cur, cargoDroneIds: [...cur.cargoDroneIds, dbp.id] };
+      notes.push(`CARGO: ${dbp.displayName.toUpperCase()}`);
+    }
+  }
+
+  if (item.augmentId) {
+    const aug = getAugmentSpec(item.augmentId);
+    if (!cur.installedAugmentIds.includes(aug.id) && cur.installedAugmentIds.length < 3) {
+      cur = { ...cur, installedAugmentIds: [...cur.installedAugmentIds, aug.id] };
+      notes.push(`AUG: ${aug.shortCode}`);
+    } else {
+      const refund = Math.round(aug.scrapCost * CONSUMABLE_PRICES.storeSellRatio);
+      cur = { ...cur, scrap: cur.scrap + refund };
+      notes.push(`+${refund} SCRAP (DUP ${aug.shortCode})`);
+    }
+  }
+
+  if (item.crewSpecies) {
+    const totalOwned =
+      cur.player.crew.filter((c) => c.owner === 'player' && c.hp > 0).length +
+      (cur.enemy ? cur.enemy.crew.filter((c) => c.owner === 'player' && c.hp > 0).length : 0);
+    if (totalOwned < 8) {
+      let callsign = item.crewCallsign ?? null;
+      if (!callsign) {
+        const cs = pickCaptiveCallsign(cur.rng);
+        cur = { ...cur, rng: cs.rng };
+        callsign = cs.callsign;
+      }
+      const spec = SPECIES_SPECS[item.crewSpecies];
+      const room = hullBp.rooms[0]!;
+      const used = cur.player.crew.filter((c) => c.roomId === room.id).map((c) => c.tileIndex);
+      const tileIndex = pickFreeTileInRoom(room, used, false);
+      const pt = getTileFootPointPx(cur.player.originX, cur.player.originY, room, tileIndex);
+      const recruit: CrewEntityState = {
+        id: `player_crew_${cur.nextEntityId}`,
+        callsign,
+        species: item.crewSpecies,
+        owner: 'player',
+        aboardShip: 'player',
+        mindControlledSec: 0,
+        hp: spec.maxHp,
+        maxHp: spec.maxHp,
+        roomId: room.id,
+        tileIndex,
+        pos: { prevX: pt.x, prevY: pt.y, x: pt.x, y: pt.y },
+        facing: 'e',
+        action: 'idle',
+        pathWaypoints: [],
+        stunSec: 0,
+        abilityCooldownSec: 0,
+        xp: { piloting: 0, engines: 0, shields: 0, weapons: 0, repair: 0, combat: 0 },
+      };
+      cur = {
+        ...cur,
+        nextEntityId: cur.nextEntityId + 1,
+        player: reconcileShipDerived({ ...cur.player, crew: [...cur.player.crew, recruit] }, cur.hazard, false),
+      };
+      notes.push(`CREW: ${callsign.toUpperCase()} (${spec.displayName.toUpperCase()})`);
+    } else {
+      cur = { ...cur, scrap: cur.scrap + 20 };
+      notes.push('+20 SCRAP (CREW FULL)');
+    }
+  }
+
+  return { state: cur, notes };
+}
+
+function markForwardQuestBeacon(state: SimState): { readonly state: SimState; readonly marked: boolean } {
+  const map = state.sectorMap;
+  const curNode = map.nodes.find((n) => n.id === map.currentBeaconId);
+  const minX = curNode ? curNode.x : 0;
+  const candidate =
+    map.nodes.find((n) => !n.visited && !n.isExit && !n.hasStore && !n.hasQuest && !n.overtaken && n.x > minX + 40) ??
+    map.nodes.find((n) => !n.visited && !n.isExit && !n.hasStore && !n.hasQuest && !n.overtaken);
+  if (!candidate) return { state, marked: false };
+  const questEvents = getEventsByCategory('quest');
+  const pick = nextInt(state.rng, 0, Math.max(0, questEvents.length - 1));
+  const ev = questEvents[pick.value]!;
+  const nodes = map.nodes.map((n) => (n.id === candidate.id ? { ...n, hasQuest: true } : n));
+  return {
+    state: {
+      ...state,
+      rng: pick.rng,
+      sectorMap: { ...map, nodes },
+      beaconIntelById: {
+        ...state.beaconIntelById,
+        [candidate.id]: { hasShip: ev.hasShipContact, encounterKind: 'quest', eventId: ev.id },
+      },
+    },
+    marked: true,
+  };
+}
+
+function delayFleetPursuit(state: SimState, jumps: number): SimState {
+  const map = state.sectorMap;
+  const delta = Math.max(0, jumps) * map.pursuit.advancePerJumpPx;
+  const nextFrontX = Math.max(SECTOR_MAP_BOUNDS.x - 90, map.pursuit.currentFrontX - delta);
+  const updatedNodes = map.nodes.map((n) => ({
+    ...n,
+    overtaken: n.x <= nextFrontX,
+  }));
+  return {
+    ...state,
+    pursuitJumpCount: Math.max(0, state.pursuitJumpCount - jumps),
+    sectorMap: {
+      ...map,
+      nodes: updatedNodes,
+      pursuit: computeFleetPursuitPreview(updatedNodes, nextFrontX, SECTOR_MAP_BOUNDS.advancePerJumpPx),
+    },
+  };
+}
+
+function enterSectorNode(state: SimState, targetNode: SectorTreeNode, fuelCost: number): SimState {
+  const generated = generateSectorMap(targetNode.col, state.rng, targetNode);
+  const updatedTreeNodes = state.sectorTree.nodes.map((n) => ({
+    ...n,
+    visited: n.visited || n.id === targetNode.id,
+  }));
+  const clean = resetPlayerForNewBeacon(
+    {
+      ...state,
+      fuel: Math.max(0, state.fuel - fuelCost),
+      sectorIndex: targetNode.col,
+      sectorCategory: generated.category,
+      pursuitJumpCount: 0,
+      hazard: 'none',
+      enemy: null,
+      store: null,
+      activeEvent: null,
+      surrenderOffer: null,
+      sectorTree: { currentNodeId: targetNode.id, nodes: updatedTreeNodes },
+      sectorMap: generated.map,
+      beaconIntelById: generated.intelById,
+      rng: generated.rng,
+    },
+    true,
+  );
+  return setBanner(
+    {
+      ...clean,
+      mode: 'sector_map',
+    },
+    `ENTERED SECTOR ${targetNode.col + 1}: ${targetNode.displayName} [${targetNode.category.toUpperCase()}]`,
+    3.4,
+  );
+}
+
+function openEventModal(state: SimState, eventId: string): SimState {
+  const subject = buildBlueOptionSubject({
+    player: state.player,
+    enemy: state.enemy,
+    installedAugmentIds: state.installedAugmentIds,
+    scrap: state.scrap,
+    fuel: state.fuel,
+    ordnance: state.ordnance,
+    droneParts: state.droneParts,
+  });
+  return {
+    ...state,
+    mode: 'event',
+    paused: true,
+    speed: 0,
+    activeEvent: instantiateActiveEvent(eventId, subject),
+    selectedWeaponSlot: null,
+    activeTargetMode: 'none',
+  };
+}
+
+function spawnHazardAsteroidProjectile(state: SimState, targetSide: ShipSide): SimState {
+  const defender = targetSide === 'player' ? state.player : state.enemy;
+  if (!defender || defender.hull <= 0) return state;
+  const bp = getHullBlueprint(defender.blueprintId);
+  const pick = nextInt(state.rng, 0, Math.max(0, bp.rooms.length - 1));
+  const yOff = nextInt(pick.rng, -34, 34);
+  const room = bp.rooms[pick.value] ?? bp.rooms[0]!;
+  const targetPt = getRoomCenterPx(defender.originX, defender.originY, room);
+  const e = defender.boundary.shieldEllipse;
+  const startX =
+    targetSide === 'player'
+      ? Math.min(626, e.cx + e.rx + 46)
+      : Math.max(78, e.cx - e.rx - 46);
+  const startY = clamp(targetPt.y + yOff.value, 54, 282);
+  const dx = targetPt.x - startX;
+  const dy = targetPt.y - startY;
+  const dist = Math.hypot(dx, dy) || 1;
+  const speed = 122;
+  const rock: ProjectileEntityState = {
+    id: state.nextEntityId,
+    sourceSide: oppositeSide(targetSide),
+    targetSide,
+    family: 'flak_burst',
+    spriteSlotId: 'proj_asteroid',
+    cosmeticOnly: false,
+    pos: { prevX: startX, prevY: startY, x: startX, y: startY },
+    vx: (dx / dist) * speed,
+    vy: (dy / dist) * speed,
+    targetRoomId: room.id,
+    targetPoint: targetPt,
+    shieldPierce: HAZARD_TIMING_SPECS.asteroids.shieldPierce,
+    hullDamage: HAZARD_TIMING_SPECS.asteroids.hullDamage,
+    systemDamage: 1,
+    ionDamage: 0,
+    crewDamageHp: 15,
+    fireChancePct: 10,
+    breachChancePct: 10,
+    stunChancePct: 0,
+    stunSec: 0,
+    emptyRoomDoubleHull: false,
+    interceptable: true,
+    crossedHitPlane: false,
+    dodged: false,
+  };
+  return {
+    ...state,
+    rng: yOff.rng,
+    nextEntityId: state.nextEntityId + 1,
+    projectiles: [...state.projectiles, rock],
+  };
+}
+
+function spawnAsbArtilleryProjectile(state: SimState, roomId: number): SimState {
+  const defender = state.player;
+  const bp = getHullBlueprint(defender.blueprintId);
+  const room = bp.rooms.find((r) => r.id === roomId) ?? bp.rooms[0]!;
+  const targetPt = getRoomCenterPx(defender.originX, defender.originY, room);
+  const spec = HAZARD_TIMING_SPECS.anti_ship_battery;
+  const startX = 636;
+  const startY = clamp(targetPt.y + 38, 60, 288);
+  const dx = targetPt.x - startX;
+  const dy = targetPt.y - startY;
+  const dist = Math.hypot(dx, dy) || 1;
+  const speed = 290;
+  const round: ProjectileEntityState = {
+    id: state.nextEntityId,
+    sourceSide: 'enemy',
+    targetSide: 'player',
+    family: 'missile',
+    spriteSlotId: 'proj_asb_slug',
+    cosmeticOnly: false,
+    pos: { prevX: startX, prevY: startY, x: startX, y: startY },
+    vx: (dx / dist) * speed,
+    vy: (dy / dist) * speed,
+    targetRoomId: room.id,
+    targetPoint: targetPt,
+    shieldPierce: spec.shieldPierce,
+    hullDamage: spec.hullDamage,
+    systemDamage: spec.hullDamage,
+    ionDamage: 0,
+    crewDamageHp: 45,
+    fireChancePct: 20,
+    breachChancePct: spec.breachChancePct,
+    stunChancePct: 0,
+    stunSec: 0,
+    emptyRoomDoubleHull: false,
+    interceptable: false,
+    crossedHitPlane: false,
+    dodged: false,
+  };
+  return {
+    ...state,
+    nextEntityId: state.nextEntityId + 1,
+    projectiles: [...state.projectiles, round],
+  };
+}
+
+function applySolarFlareToShip(
+  state: SimState,
+  side: ShipSide,
+  events: SimEvent[],
+): SimState {
+  const ship = side === 'player' ? state.player : state.enemy;
+  if (!ship || ship.hull <= 0) return state;
+  let rng = state.rng;
+  const bp = getHullBlueprint(ship.blueprintId);
+  const bubbles = ship.shieldBubbles;
+  const firesToStart = Math.max(0, 3 - bubbles);
+  const hullDmg = bubbles === 0 ? HAZARD_TIMING_SPECS.solar_flare.hullDamage : 0;
+  const minHull = side === 'player' && state.playtest.godMode ? 1 : 0;
+  const nextHull = Math.max(minHull, ship.hull - hullDmg);
+  const nextBubbles = bubbles > 0 ? bubbles - 1 : 0;
+
+  const eligibleRoomIds = ship.rooms
+    .filter((r) => r.oxygenPct >= ATMOSPHERE_SPEC.fireExtinguishO2Pct)
+    .map((r) => r.id);
+  const chosenRooms = new Set<number>();
+  const pool = [...eligibleRoomIds];
+  while (chosenRooms.size < firesToStart && pool.length > 0) {
+    const pick = nextInt(rng, 0, pool.length - 1);
+    rng = pick.rng;
+    chosenRooms.add(pool.splice(pick.value, 1)[0]!);
+  }
+
+  let ignitedCount = 0;
+  const rooms = ship.rooms.map((rm) => {
+    if (!chosenRooms.has(rm.id)) return rm;
+    const tIdx = nextInt(rng, 0, Math.max(0, rm.tiles.length - 1));
+    rng = tIdx.rng;
+    const tiles = rm.tiles.map((t, i) => {
+      if (i !== tIdx.value || t.breach > 0) return t;
+      ignitedCount += 1;
+      return { ...t, fire: Math.max(t.fire, 78) };
+    });
+    return { ...rm, tiles };
+  });
+
+  const updated = reconcileShipDerived(
+    { ...ship, hull: nextHull, shieldBubbles: nextBubbles, rooms },
+    state.hazard,
+    false,
+  );
+  let next: SimState = {
+    ...state,
+    rng,
+    player: side === 'player' ? updated : state.player,
+    enemy: side === 'enemy' ? updated : state.enemy,
+  };
+  const center = { x: ship.boundary.shieldEllipse.cx, y: ship.boundary.shieldEllipse.cy };
+  if (bubbles > 0) {
+    next = withEffect(next, 'shield_ripple', center.x, center.y, '', '#f0b23a', 0.42, { flipX: side === 'enemy' });
+  }
+  const msg =
+    ignitedCount === 0 && hullDmg === 0
+      ? 'FLARE MITIGATED'
+      : hullDmg > 0
+        ? `FLARE -${hullDmg} (${ignitedCount} FIRE)`
+        : `SHD DAMP (${ignitedCount} FIRE)`;
+  next = withEffect(next, 'text', center.x, center.y - 18, msg, '#f2742c', 1.15);
+  for (const rid of chosenRooms) {
+    const rbp = bp.rooms.find((r) => r.id === rid);
+    if (rbp) {
+      const pt = getRoomCenterPx(ship.originX, ship.originY, rbp);
+      next = withEffect(next, 'explosion', pt.x, pt.y, '', '#f2742c', 0.36);
+    }
+  }
+  events.push({ tick: next.tick, kind: 'hazard_solar_flare', detail: `${side}:shd=${bubbles}:hull=${hullDmg}:fires=${ignitedCount}` });
+  return next;
+}
+
+function applyPulsarToShip(
+  state: SimState,
+  side: ShipSide,
+  events: SimEvent[],
+): SimState {
+  const ship = side === 'player' ? state.player : state.enemy;
+  if (!ship || ship.hull <= 0) return state;
+  let rng = state.rng;
+  const center = { x: ship.boundary.shieldEllipse.cx, y: ship.boundary.shieldEllipse.cy };
+  const shieldsUp = ship.shieldBubbles > 0;
+  const bp = getHullBlueprint(ship.blueprintId);
+  const spec = HAZARD_TIMING_SPECS.pulsar;
+
+  // Depowering shields right before pulse avoids shield ion-lock and unlocks an evasion roll
+  if (!shieldsUp) {
+    const dodgeRoll = rollPercent(rng, ship.dodgePct);
+    rng = dodgeRoll.rng;
+    if (dodgeRoll.hit) {
+      let next = withEffect({ ...state, rng }, 'miss', center.x, center.y - 12, 'MISS', '#6be3ff', 0.95);
+      next = withEffect(next, 'text', center.x, center.y - 22, 'PULSE EVADED', '#6be3ff', 1.0);
+      events.push({ tick: next.tick, kind: 'hazard_pulsar', detail: `${side}:evaded` });
+      return next;
+    }
+  }
+
+  const nonShieldCandidates = ship.systems.filter(
+    (s) => s.id !== 'shields' && !SYSTEM_PARITY_TABLE[s.id].isSubsystem && getOperationalCap(s) > 0,
+  );
+  const poweredNonShield = nonShieldCandidates.filter((s) => s.reactorPower + s.batteryPower > 0);
+  const pool = poweredNonShield.length > 0 ? poweredNonShield : nonShieldCandidates;
+  let bonusTargetId: SystemId | null = null;
+  if (pool.length > 0) {
+    const pick = nextInt(rng, 0, pool.length - 1);
+    rng = pick.rng;
+    bonusTargetId = pool[pick.value]!.id;
+  }
+
+  const systems = ship.systems.map((s) => {
+    if (shieldsUp && s.id === 'shields') {
+      return applyIonDamageToSystem(s, spec.ionDamage);
+    }
+    if (bonusTargetId && s.id === bonusTargetId) {
+      return applyIonDamageToSystem(s, 1);
+    }
+    return s;
+  });
+
+  const updated = reconcileShipDerived(
+    { ...ship, shieldBubbles: shieldsUp ? 0 : ship.shieldBubbles, systems },
+    state.hazard,
+    false,
+  );
+  let next: SimState = {
+    ...state,
+    rng,
+    player: side === 'player' ? updated : state.player,
+    enemy: side === 'enemy' ? updated : state.enemy,
+  };
+  if (shieldsUp) {
+    const shdSys = updated.systems.find((s) => s.id === 'shields');
+    const shdRoom = shdSys ? bp.rooms.find((r) => r.id === shdSys.roomId) : undefined;
+    const pt = shdRoom ? getRoomCenterPx(ship.originX, ship.originY, shdRoom) : center;
+    next = withEffect(next, 'ion_spark', pt.x, pt.y, '', '#5aa9ff', 0.45);
+    next = withEffect(next, 'text', center.x, center.y - 20, 'SHD ION-LOCK', '#5aa9ff', 1.15);
+  } else {
+    next = withEffect(next, 'text', center.x, center.y - 20, bonusTargetId ? `ION ${SYSTEM_PARITY_TABLE[bonusTargetId].shortCode}` : 'SHD SPARED', '#6be3ff', 1.1);
+  }
+  if (bonusTargetId) {
+    const bSys = updated.systems.find((s) => s.id === bonusTargetId);
+    const bRoom = bSys ? bp.rooms.find((r) => r.id === bSys.roomId) : undefined;
+    if (bRoom) {
+      const pt = getRoomCenterPx(ship.originX, ship.originY, bRoom);
+      next = withEffect(next, 'ion_spark', pt.x, pt.y, '', '#5aa9ff', 0.45);
+    }
+  }
+  events.push({
+    tick: next.tick,
+    kind: 'hazard_pulsar',
+    detail: `${side}:shdLocked=${shieldsUp ? 1 : 0}:extra=${bonusTargetId ?? 'none'}`,
+  });
+  return next;
+}
+
+function tickEnvironmentalHazard(state: SimState, events: SimEvent[]): SimState {
+  const hazard = state.hazard;
+  const flashNext = Math.max(0, state.hazardFlashSec - DT);
+  if (hazard === 'none' || hazard === 'nebula' || hazard === 'ion_storm') {
+    if (flashNext === state.hazardFlashSec && state.hazardWarningRatio === 0 && state.asbTargetRoomId === null) {
+      return state;
+    }
+    return { ...state, hazardFlashSec: flashNext, hazardWarningRatio: 0, asbTargetRoomId: null };
+  }
+
+  let cur: SimState = { ...state, hazardFlashSec: flashNext };
+  const spec = HAZARD_TIMING_SPECS[hazard];
+  if (cur.hazardIntervalSec <= 0) {
+    const cyc = initHazardCycle(hazard, cur.rng, cur.player, false);
+    cur = {
+      ...cur,
+      rng: cyc.rng,
+      hazardTimerSec: cyc.timerSec,
+      hazardIntervalSec: cyc.intervalSec,
+      hazardWarningRatio: cyc.warningRatio,
+      asbTargetRoomId: cyc.asbTargetRoomId,
+    };
+  }
+
+  const nextTimer = cur.hazardTimerSec - DT;
+
+  // Lock onto a player room once the ASB warning window opens
+  let asbRoom = cur.asbTargetRoomId;
+  if (hazard === 'anti_ship_battery' && asbRoom === null && nextTimer <= spec.warningSec && nextTimer > 0) {
+    const pick = nextInt(cur.rng, 0, Math.max(0, cur.player.rooms.length - 1));
+    cur = { ...cur, rng: pick.rng };
+    asbRoom = cur.player.rooms[pick.value]?.id ?? 0;
+  }
+
+  if (nextTimer > 0) {
+    const warningRatio =
+      spec.warningSec > 0 && nextTimer <= spec.warningSec
+        ? clamp((spec.warningSec - nextTimer) / spec.warningSec, 0, 1)
+        : 0;
+    return {
+      ...cur,
+      hazardTimerSec: nextTimer,
+      hazardWarningRatio: warningRatio,
+      asbTargetRoomId: asbRoom,
+    };
+  }
+
+  // Discharge active hazard!
+  if (hazard === 'asteroids') {
+    const targetSide: ShipSide = cur.enemy && cur.enemy.hull > 0 ? cur.hazardNextTargetSide : 'player';
+    cur = spawnHazardAsteroidProjectile(cur, targetSide);
+    cur = { ...cur, hazardNextTargetSide: oppositeSide(targetSide) };
+    events.push({ tick: cur.tick, kind: 'hazard_asteroid_spawn', detail: targetSide });
+  } else if (hazard === 'solar_flare') {
+    cur = applySolarFlareToShip(cur, 'player', events);
+    if (cur.enemy && cur.enemy.hull > 0) {
+      cur = applySolarFlareToShip(cur, 'enemy', events);
+    }
+    cur = { ...cur, hazardFlashSec: 0.85, screenShakeTimerSec: Math.max(cur.screenShakeTimerSec, 0.28) };
+    cur = setBanner(cur, 'SOLAR FLARE WAVE IMPACT!', 2.2);
+  } else if (hazard === 'pulsar') {
+    cur = applyPulsarToShip(cur, 'player', events);
+    if (cur.enemy && cur.enemy.hull > 0) {
+      cur = applyPulsarToShip(cur, 'enemy', events);
+    }
+    cur = { ...cur, hazardFlashSec: 0.8, screenShakeTimerSec: Math.max(cur.screenShakeTimerSec, 0.24) };
+    cur = setBanner(cur, 'PULSAR ION SURGE DISCHARGED!', 2.2);
+  } else if (hazard === 'anti_ship_battery') {
+    const lockRoom = asbRoom ?? cur.player.rooms[0]?.id ?? 0;
+    cur = spawnAsbArtilleryProjectile(cur, lockRoom);
+    cur = { ...cur, hazardFlashSec: 0.5, screenShakeTimerSec: Math.max(cur.screenShakeTimerSec, 0.22) };
+    cur = setBanner(cur, 'ASB ARTILLERY FIRED — EVADE OR JUMP!', 2.4);
+    events.push({ tick: cur.tick, kind: 'hazard_asb_fire', detail: `player:r${lockRoom}` });
+  }
+
+  const nextCycle = initHazardCycle(hazard, cur.rng, cur.player, false);
+  return {
+    ...cur,
+    rng: nextCycle.rng,
+    hazardTimerSec: nextCycle.timerSec,
+    hazardIntervalSec: nextCycle.intervalSec,
+    hazardWarningRatio: 0,
+    asbTargetRoomId: null,
+  };
+}
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
@@ -782,7 +1458,9 @@ export function createInitialSimState(
   startMode: 'combat' | 'hangar' = 'combat',
 ): SimState {
   const rng0 = createRng(seed);
-  const { map: sectorMap, rng: rng1 } = generateSectorMap(0, rng0);
+  const { tree: sectorTree, rng: rngTree } = generateSectorTree(rng0);
+  const startTreeNode = sectorTree.nodes[0]!;
+  const { map: sectorMap, intelById: beaconIntelById, category: sectorCategory, rng: rng1 } = generateSectorMap(0, rngTree, startTreeNode);
   const playerBp = getHullBlueprint(shipId);
   const meta = getPlayerHullMeta(playerBp.id);
   const player = buildShipFromBlueprint('player', playerBp, false, meta.initialReactorAlloc);
@@ -804,7 +1482,9 @@ export function createInitialSimState(
     speed: 1,
     activeSpeed: 1,
     sectorIndex: 0,
+    sectorCategory,
     encounterIndex: 0,
+    pursuitJumpCount: 0,
     scrap: SECTOR_ECONOMY_SPEC.startingScrapByDifficulty[difficulty] + 25,
     fuel: playerBp.startFuel,
     ordnance: playerBp.startOrdnance,
@@ -812,6 +1492,16 @@ export function createInitialSimState(
     globalAutoFire: false,
     hazard: 'none',
     hazardWarningRatio: 0,
+    hazardTimerSec: 0,
+    hazardIntervalSec: 0,
+    hazardFlashSec: 0,
+    hazardNextTargetSide: 'player',
+    asbTargetRoomId: null,
+    warpChargeSec: 0,
+    warpChargeRequiredSec: WARP_CHARGE_GOAL_SEC,
+    installedAugmentIds: [...playerBp.startAugmentIds],
+    cargoWeaponIds: [],
+    cargoDroneIds: [],
     player,
     enemy,
     playerMeta: emptyMeta(),
@@ -847,8 +1537,15 @@ export function createInitialSimState(
     clonePowerLossSec: { player: 0, enemy: 0 },
     mindControlBonusByCrewId: {},
     victoryReward: null,
+    activeEvent: null,
+    surrenderOffer: null,
+    surrenderOffered: false,
+    enemyIsSlaver: false,
+    sectorTree,
     sectorMap,
+    beaconIntelById,
     store: null,
+    storePage: 0,
     statusBanner: `CONTACT: CORSAIR RAIDER - SELECT WEAPON [1-${Math.max(1, player.weapons.length)}] TO TARGET`,
     statusBannerTimerSec: 4.5,
     rng: rng1,
@@ -1917,6 +2614,9 @@ function switchPlayerShip(state: SimState, shipId: string, keepMode: boolean = t
     fuel: bp.startFuel,
     ordnance: bp.startOrdnance,
     droneParts: bp.startDroneParts,
+    installedAugmentIds: [...bp.startAugmentIds],
+    cargoWeaponIds: [],
+    cargoDroneIds: [],
     player,
     enemy: cleanEnemy,
     playerMeta: emptyMeta(),
@@ -2139,6 +2839,16 @@ function resetPlayerForNewBeacon(state: SimState, applyCloneJumpHeal: boolean = 
     pendingVolleyShots: [],
     effects: [],
     victoryReward: null,
+    activeEvent: null,
+    surrenderOffer: null,
+    surrenderOffered: false,
+    enemyIsSlaver: false,
+    warpChargeSec: 0,
+    hazardFlashSec: 0,
+    hazardWarningRatio: 0,
+    hazardTimerSec: 0,
+    hazardIntervalSec: 0,
+    asbTargetRoomId: null,
     selectedWeaponSlot: null,
   };
 }
@@ -2149,25 +2859,48 @@ function spawnBattle(
   sectorIndex: number,
   hazard: HazardKind = 'none',
   applyCloneJumpHeal: boolean = false,
+  opts?: {
+    readonly isSlaver?: boolean;
+    readonly enemyStartShieldPenalty?: boolean;
+    readonly enemyStartHullPenalty?: number;
+    readonly primedHazard?: boolean;
+  },
 ): SimState {
   const base = resetPlayerForNewBeacon({ ...state, sectorIndex, hazard, store: null }, applyCloneJumpHeal);
   const enemyBp = getHullBlueprint(hullId);
   const rawEnemy = buildShipFromBlueprint('enemy', enemyBp, false);
   const hullScale = Math.min(8, sectorIndex * 2);
-  const enemy: ShipRenderSnapshot = {
-    ...rawEnemy,
-    hull: rawEnemy.maxHull + hullScale,
-    maxHull: rawEnemy.maxHull + hullScale,
-  };
+  const maxHull = rawEnemy.maxHull + hullScale;
+  const startHull = Math.max(2, maxHull - (opts?.enemyStartHullPenalty ?? 0));
+  const enemy: ShipRenderSnapshot = reconcileShipDerived(
+    {
+      ...rawEnemy,
+      hull: startHull,
+      maxHull,
+      shieldBubbles: opts?.enemyStartShieldPenalty ? 0 : rawEnemy.shieldBubbles,
+    },
+    hazard,
+    false,
+  );
+  const cyc = initHazardCycle(hazard, base.rng, base.player, opts?.primedHazard ?? false);
+  const hazardTag = hazard === 'none' ? '' : ` // ${hazard.replace(/_/g, ' ').toUpperCase()}`;
   return setBanner(
     recomputeRoomVisibility({
       ...base,
+      rng: cyc.rng,
+      hazardTimerSec: cyc.timerSec,
+      hazardIntervalSec: cyc.intervalSec,
+      hazardWarningRatio: cyc.warningRatio,
+      asbTargetRoomId: cyc.asbTargetRoomId,
+      enemyIsSlaver: opts?.isSlaver ?? false,
+      surrenderOffered: false,
+      surrenderOffer: null,
       mode: 'combat',
       paused: false,
       speed: base.activeSpeed,
       enemy,
     }),
-    `ENGAGING ${enemy.displayName.toUpperCase()} [SECTOR ${sectorIndex + 1}]`,
+    `ENGAGING ${enemy.displayName.toUpperCase()} [SEC ${sectorIndex + 1}]${hazardTag}`,
     3.5,
   );
 }
@@ -2185,6 +2918,7 @@ function openStoreForBeacon(
       ...base,
       mode: 'store',
       store: inv.store,
+      storePage: 0,
       rng: inv.rng,
     },
     'DOCKED AT OUTPOST TRADING POST',
@@ -2206,10 +2940,9 @@ function advanceSectorPursuit(
   hazard: HazardKind,
   destId?: string,
 ): SectorMapState {
-  const advance =
-    hazard === 'nebula'
-      ? Math.round(map.pursuit.advancePerJumpPx * map.pursuit.nebulaAdvanceMultiplier)
-      : map.pursuit.advancePerJumpPx;
+  const advance = isNebulaHazard(hazard)
+    ? Math.round(map.pursuit.advancePerJumpPx * map.pursuit.nebulaAdvanceMultiplier)
+    : map.pursuit.advancePerJumpPx;
   const nextFrontX = map.pursuit.currentFrontX + advance;
   const updatedNodes = map.nodes.map((n) => ({
     ...n,
@@ -2287,7 +3020,27 @@ function applyJumpToBeacon(state: SimState, beaconId: string): SimState {
   const map = state.sectorMap;
   const current = map.nodes.find((n) => n.id === map.currentBeaconId);
   const dest = map.nodes.find((n) => n.id === beaconId);
-  if (!current || !dest || dest.id === current.id) return state;
+  if (!current || !dest) return state;
+
+  // Clicking the current exit beacon once clear (or with full warp charge) launches the sector transition
+  if (dest.id === current.id) {
+    if (current.isExit && canPlayerOpenJumpMap(state)) {
+      if (state.sectorIndex >= SECTOR_ECONOMY_SPEC.totalSectors - 1) {
+        return openEventModal(resetPlayerForNewBeacon({ ...state, enemy: null, hazard: 'none' }, false), SECTOR_8_EXIT_HOOK_EVENT_ID);
+      }
+      return {
+        ...resetPlayerForNewBeacon({ ...state, enemy: null, hazard: 'none' }, false),
+        mode: 'sector_tree',
+        paused: true,
+        speed: 0,
+      };
+    }
+    return state;
+  }
+
+  if (!canPlayerOpenJumpMap(state)) {
+    return setBanner(state, 'CHARGE JUMP DRIVE OR DEFEAT HOSTILE FIRST', 2.0);
+  }
   if (!current.neighborIds.includes(dest.id)) {
     return setBanner(state, 'OUTSIDE JUMP RADIUS', 2.0);
   }
@@ -2295,68 +3048,87 @@ function applyJumpToBeacon(state: SimState, beaconId: string): SimState {
     return applyEmergencyDistressWait(state);
   }
 
-  // Exit beacon advances to next sector
-  if (dest.isExit) {
-    const nextSector = state.sectorIndex + 1;
-    const generated = generateSectorMap(nextSector, state.rng);
-    const nextEncounter = state.encounterIndex + 1;
-    const nextBp = pickEnemyBlueprintForEncounter(nextEncounter, nextSector);
-    return spawnBattle(
-      {
-        ...state,
-        fuel: state.fuel - 1,
-        sectorIndex: nextSector,
-        encounterIndex: nextEncounter,
-        sectorMap: generated.map,
-        rng: generated.rng,
-      },
-      nextBp.id,
-      nextSector,
-      'none',
-      true,
-    );
-  }
-
   const updatedMap = advanceSectorPursuit(map, dest.hazard, dest.id);
-
+  const updatedDest = updatedMap.nodes.find((n) => n.id === dest.id) ?? dest;
   const afterFuel: SimState = {
     ...state,
     fuel: state.fuel - 1,
+    pursuitJumpCount: state.pursuitJumpCount + 1,
     sectorMap: updatedMap,
   };
 
-  if (dest.hasStore && !dest.visited) {
+  // Overtaken beacon / overtaken exit forces Directorate patrol under ASB Artillery lock
+  if (dest.overtaken || (dest.isExit && updatedDest.overtaken)) {
+    const nextEncounter = state.encounterIndex + 1;
+    return setBanner(
+      spawnBattle(
+        { ...afterFuel, encounterIndex: nextEncounter },
+        'corsair_cruiser',
+        state.sectorIndex,
+        'anti_ship_battery',
+        true,
+      ),
+      dest.isExit
+        ? 'OVERTAKEN EXIT! ASB ARTILLERY LOCK — CHARGE JUMP DRIVE!'
+        : 'OVERTAKEN ZONE! ASB ARTILLERY BATTERY TARGETING HULL!',
+      4.0,
+    );
+  }
+
+  // Exit beacon opens Sector 1-8 branching tree (or Sector 8 Wave 2D Flagship hook)
+  if (dest.isExit) {
+    const clean = resetPlayerForNewBeacon({ ...afterFuel, hazard: 'none', enemy: null, store: null }, true);
+    if (state.sectorIndex >= SECTOR_ECONOMY_SPEC.totalSectors - 1) {
+      return openEventModal(clean, SECTOR_8_EXIT_HOOK_EVENT_ID);
+    }
+    return setBanner(
+      {
+        ...clean,
+        mode: 'sector_tree',
+        paused: true,
+        speed: 0,
+      },
+      `EXIT GATE REACHED — CHOOSE SECTOR ${state.sectorIndex + 2} ROUTE`,
+      3.5,
+    );
+  }
+
+  if (dest.hasStore) {
     return openStoreForBeacon(afterFuel, dest.id, dest.hazard, true);
   }
-  if (dest.hasStore && dest.visited) {
-    return openStoreForBeacon(afterFuel, dest.id, dest.hazard, true);
-  }
-  if (dest.hasDistress && !dest.visited) {
-    const scrapMid = SECTOR_ECONOMY_SPEC.scrapMidBySector.medium[Math.min(7, state.sectorIndex)] ?? 18;
-    const bonusRoll = nextInt(afterFuel.rng, -3, 8);
-    const clean = resetPlayerForNewBeacon({ ...afterFuel, hazard: dest.hazard, enemy: null, rng: bonusRoll.rng }, true);
+
+  if (dest.hasRepairStation && !dest.visited) {
+    const clean = resetPlayerForNewBeacon({ ...afterFuel, hazard: 'none', enemy: null }, true);
+    const healed = Math.min(clean.player.maxHull, clean.player.hull + 10);
     return {
       ...clean,
+      player: { ...clean.player, hull: healed },
       mode: 'combat',
       victoryReward: {
-        enemyName: 'DRIFTING BEACON',
+        enemyName: 'CITADEL REPAIR STATION',
         reason: 'distress_salvage',
-        scrap: scrapMid + bonusRoll.value,
+        scrap: 24,
         fuel: 2,
-        ordnance: 1,
-        droneParts: 0,
+        ordnance: 2,
+        droneParts: 2,
+        bonusNote: `REPAIRED +${healed - clean.player.hull} HULL PLATES`,
       },
     };
   }
-  if (dest.visited && !dest.overtaken) {
+
+  if (dest.visited) {
     const clean = resetPlayerForNewBeacon({ ...afterFuel, hazard: dest.hazard, enemy: null }, true);
     return setBanner({ ...clean, mode: 'combat' }, 'BEACON CLEAR - READY TO JUMP', 2.5);
   }
 
+  const intel = state.beaconIntelById[dest.id];
+  if (intel?.eventId) {
+    const clean = resetPlayerForNewBeacon({ ...afterFuel, hazard: dest.hazard, enemy: null, store: null }, true);
+    return openEventModal(clean, intel.eventId);
+  }
+
   const nextEncounter = state.encounterIndex + 1;
-  const enemyBp = dest.overtaken
-    ? getHullBlueprint('corsair_cruiser')
-    : pickEnemyBlueprintForEncounter(nextEncounter, state.sectorIndex);
+  const enemyBp = pickEnemyBlueprintForEncounter(nextEncounter, state.sectorIndex);
   return spawnBattle(
     { ...afterFuel, encounterIndex: nextEncounter },
     enemyBp.id,
@@ -2475,6 +3247,77 @@ function applyStorePurchase(state: SimState, item: StorePurchaseKind): SimState 
           store: { ...store, weapons },
         },
         `MOUNTED ${wbp.displayName.toUpperCase()}`,
+        2.2,
+      );
+    }
+    case 'drone': {
+      const dronesList = store.drones ?? [];
+      const offer = dronesList[item.index];
+      const hullBp = getHullBlueprint(state.player.blueprintId);
+      if (!offer || offer.sold || state.scrap < offer.cost) return state;
+      if (state.player.drones.length >= hullBp.droneSlots) {
+        return setBanner(state, `DRONE BAYS FULL [${hullBp.droneSlots}/${hullBp.droneSlots}]`, 2.0);
+      }
+      const dbp = getDroneBlueprint(offer.droneId);
+      const newSlot: DroneSlotState = {
+        slotIndex: state.player.drones.length,
+        blueprintId: dbp.id,
+        powered: false,
+        deployed: false,
+        destroyedCooldownSec: 0,
+      };
+      const player = reconcileShipDerived(
+        { ...state.player, drones: [...state.player.drones, newSlot] },
+        state.hazard,
+        false,
+      );
+      const drones = dronesList.map((d, i) => (i === item.index ? { ...d, sold: true } : d));
+      return setBanner(
+        { ...state, scrap: state.scrap - offer.cost, player, store: { ...store, drones } },
+        `EQUIPPED ${dbp.displayName.toUpperCase()}`,
+        2.2,
+      );
+    }
+    case 'augment': {
+      const augList = store.augments ?? [];
+      const offer = augList[item.index];
+      if (!offer || offer.sold || state.scrap < offer.cost) return state;
+      if (state.installedAugmentIds.includes(offer.augmentId)) {
+        return setBanner(state, 'AUGMENT ALREADY INSTALLED', 2.0);
+      }
+      if (state.installedAugmentIds.length >= 3) {
+        return setBanner(state, 'AUGMENT SLOTS FULL [3/3]', 2.0);
+      }
+      const aug = getAugmentSpec(offer.augmentId);
+      const augments = augList.map((a, i) => (i === item.index ? { ...a, sold: true } : a));
+      return setBanner(
+        {
+          ...state,
+          scrap: state.scrap - offer.cost,
+          installedAugmentIds: [...state.installedAugmentIds, aug.id],
+          store: { ...store, augments },
+        },
+        `INSTALLED ${aug.displayName.toUpperCase()}`,
+        2.4,
+      );
+    }
+    case 'crew': {
+      const crewList = store.crew ?? [];
+      const offer = crewList[item.index];
+      if (!offer || offer.sold || state.scrap < offer.cost) return state;
+      const ownedCount = state.player.crew.filter((c) => c.owner === 'player' && c.hp > 0).length;
+      if (ownedCount >= 8) {
+        return setBanner(state, 'CREW QUARTERS FULL [8/8]', 2.0);
+      }
+      const granted = grantItemToPlayer(state, { crewSpecies: offer.species, crewCallsign: offer.callsign });
+      const crew = crewList.map((c, i) => (i === item.index ? { ...c, sold: true } : c));
+      return setBanner(
+        {
+          ...granted.state,
+          scrap: granted.state.scrap - offer.cost,
+          store: { ...store, crew },
+        },
+        `HIRED ${offer.callsign.toUpperCase()} (${SPECIES_SPECS[offer.species].displayName.toUpperCase()})`,
         2.2,
       );
     }
@@ -3024,42 +3867,233 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
               false,
             )
           : state.player;
+      const afterBase: SimState = {
+        ...state,
+        player,
+        scrap: state.scrap + reward.scrap,
+        fuel: state.fuel + reward.fuel,
+        ordnance: state.ordnance + reward.ordnance,
+        droneParts: state.droneParts + reward.droneParts,
+        victoryReward: null,
+        enemy: null,
+        activeDrones: [],
+        hackingState: { player: null, enemy: null },
+        cloneQueue: { player: [], enemy: [] },
+        clonePowerLossSec: { player: 0, enemy: 0 },
+        activeTargetMode: 'none',
+        mode: 'sector_map',
+        projectiles: [],
+        bombs: [],
+        beams: [],
+        pendingVolleyShots: [],
+      };
+      const withBonus = grantItemToPlayer(afterBase, {
+        weaponId: reward.grantWeaponId,
+        droneId: reward.grantDroneId,
+        augmentId: reward.grantAugmentId,
+        crewSpecies: reward.grantCrewSpecies,
+        crewCallsign: reward.grantCrewCallsign,
+      });
+      const bonusSuffix = withBonus.notes.length > 0 ? ` // ${withBonus.notes.join(' ')}` : '';
       return setBanner(
-        {
-          ...state,
-          player,
-          scrap: state.scrap + reward.scrap,
-          fuel: state.fuel + reward.fuel,
-          ordnance: state.ordnance + reward.ordnance,
-          droneParts: state.droneParts + reward.droneParts,
-          victoryReward: null,
-          enemy: null,
-          activeDrones: [],
-          hackingState: { player: null, enemy: null },
-          cloneQueue: { player: [], enemy: [] },
-          clonePowerLossSec: { player: 0, enemy: 0 },
-          activeTargetMode: 'none',
-          mode: 'sector_map',
-          projectiles: [],
-          bombs: [],
-          beams: [],
-          pendingVolleyShots: [],
-        },
+        withBonus.state,
         reward.scrap === 0 && reward.fuel > 0
           ? `COLLECTED +${reward.fuel} FUEL - SELECT NEXT BEACON`
-          : `COLLECTED +${reward.scrap} SCRAP - SELECT NEXT BEACON`,
-        3.0,
+          : `COLLECTED +${reward.scrap} SCRAP${bonusSuffix}`,
+        3.2,
       );
     }
+    case 'select_event_choice': {
+      const ev = state.activeEvent;
+      if (!ev || ev.resolvedText !== null) return state;
+      const resolved = ev.choices[cmd.choiceIndex];
+      if (!resolved || !resolved.eligible) return state;
+      const spec = getEventSpec(ev.eventId);
+      const chSpec = spec.choices[cmd.choiceIndex];
+      if (!chSpec) return state;
+      const outcome = chSpec.outcome;
+      let cur = state;
+      const summaryParts: string[] = [];
+
+      const rw: EventRewardGrant | undefined = outcome.reward;
+      if (rw) {
+        if (rw.scrapTier && rw.scrapTier !== 'none') {
+          const rolled = computeScaledScrap(rw.scrapTier, cur.sectorIndex, cur.difficulty, cur.rng);
+          cur = { ...cur, rng: rolled.rng, scrap: cur.scrap + rolled.scrap };
+          summaryParts.push(`+${rolled.scrap} SCRAP`);
+        }
+        if (rw.scrapDelta && rw.scrapDelta !== 0) {
+          cur = { ...cur, scrap: Math.max(0, cur.scrap + rw.scrapDelta) };
+          summaryParts.push(`${rw.scrapDelta > 0 ? '+' : ''}${rw.scrapDelta} SCRAP`);
+        }
+        if (rw.fuelDelta && rw.fuelDelta !== 0) {
+          cur = { ...cur, fuel: Math.max(0, cur.fuel + rw.fuelDelta) };
+          summaryParts.push(`${rw.fuelDelta > 0 ? '+' : ''}${rw.fuelDelta} FUEL`);
+        }
+        if (rw.ordnanceDelta && rw.ordnanceDelta !== 0) {
+          cur = { ...cur, ordnance: Math.max(0, cur.ordnance + rw.ordnanceDelta) };
+          summaryParts.push(`${rw.ordnanceDelta > 0 ? '+' : ''}${rw.ordnanceDelta} ORD`);
+        }
+        if (rw.dronePartsDelta && rw.dronePartsDelta !== 0) {
+          cur = { ...cur, droneParts: Math.max(0, cur.droneParts + rw.dronePartsDelta) };
+          summaryParts.push(`${rw.dronePartsDelta > 0 ? '+' : ''}${rw.dronePartsDelta} DRN`);
+        }
+        if (rw.hullDelta && rw.hullDelta !== 0) {
+          const minHull = cur.playtest.godMode ? 1 : 0;
+          const nextHull = clamp(cur.player.hull + rw.hullDelta, minHull, cur.player.maxHull);
+          const diff = nextHull - cur.player.hull;
+          cur = { ...cur, player: { ...cur.player, hull: nextHull } };
+          if (diff !== 0) summaryParts.push(`${diff > 0 ? '+' : ''}${diff} HULL`);
+        }
+        const gear = grantItemToPlayer(cur, {
+          weaponId: rw.grantWeaponId,
+          droneId: rw.grantDroneId,
+          augmentId: rw.grantAugmentId,
+          crewSpecies: rw.grantCrewSpecies,
+        });
+        cur = gear.state;
+        summaryParts.push(...gear.notes);
+        if (rw.markQuest) {
+          const q = markForwardQuestBeacon(cur);
+          cur = q.state;
+          if (q.marked) summaryParts.push('QUEST MARKED');
+        }
+        if (rw.delayPursuitJumps && rw.delayPursuitJumps > 0) {
+          cur = delayFleetPursuit(cur, rw.delayPursuitJumps);
+          summaryParts.push(`PURSUIT -${rw.delayPursuitJumps}`);
+        }
+      }
+
+      events.push({ tick: cur.tick, kind: 'event_choice', detail: `${ev.eventId}:${chSpec.id}` });
+      return {
+        ...cur,
+        activeEvent: {
+          ...ev,
+          resolvedText: outcome.resultText,
+          rewardSummary: summaryParts.length > 0 ? summaryParts.join('  |  ') : null,
+          pendingCombat: outcome.combat ?? null,
+          pendingStore: Boolean(outcome.openStore),
+          pendingSectorTree: Boolean(outcome.openSectorTree),
+          pendingVictoryPreview: Boolean(outcome.triggerVictoryPreview),
+        },
+      };
+    }
+    case 'continue_event': {
+      const ev = state.activeEvent;
+      if (!ev || ev.resolvedText === null) return state;
+      const cleared: SimState = { ...state, activeEvent: null };
+      if (cleared.player.hull <= 0 && !cleared.playtest.godMode) {
+        events.push({ tick: cleared.tick, kind: 'defeat', detail: 'hull' });
+        return { ...cleared, mode: 'defeat', paused: true, speed: 0 };
+      }
+      if (ev.pendingVictoryPreview) {
+        return setBanner(
+          { ...cleared, mode: 'victory', paused: true, speed: 0 },
+          'SECTOR 8 CITADEL REACHED — READY FOR WAVE 2D FLAGSHIP',
+          5.0,
+        );
+      }
+      if (ev.pendingSectorTree) {
+        return { ...cleared, mode: 'sector_tree', paused: true, speed: 0 };
+      }
+      if (ev.pendingStore) {
+        return openStoreForBeacon(cleared, cleared.sectorMap.currentBeaconId, cleared.hazard, false);
+      }
+      if (ev.pendingCombat) {
+        const nextEncounter = cleared.encounterIndex + 1;
+        const hazard = ev.pendingCombat.hazardOverride ?? cleared.hazard;
+        return spawnBattle(
+          { ...cleared, encounterIndex: nextEncounter },
+          ev.pendingCombat.hullId,
+          cleared.sectorIndex,
+          hazard,
+          false,
+          {
+            isSlaver: ev.pendingCombat.isSlaver,
+            enemyStartShieldPenalty: ev.pendingCombat.enemyStartShieldPenalty,
+            enemyStartHullPenalty: ev.pendingCombat.enemyStartHullPenalty,
+          },
+        );
+      }
+      return setBanner(
+        { ...cleared, mode: cleared.enemy ? 'combat' : 'sector_map' },
+        cleared.enemy ? 'RETURNING TO BRIDGE' : 'EVENT COMPLETE — SELECT NEXT BEACON',
+        2.4,
+      );
+    }
+    case 'respond_surrender': {
+      const offer = state.surrenderOffer;
+      if (!offer) return state;
+      if (cmd.choice === 'refuse') {
+        events.push({ tick: state.tick, kind: 'surrender_refused', detail: offer.enemyName });
+        return setBanner(
+          { ...state, surrenderOffer: null, paused: false, speed: state.activeSpeed },
+          'SURRENDER REJECTED — CONTINUE FIRE!',
+          2.2,
+        );
+      }
+      const chooseRansom = offer.isSlaver && cmd.choice === 'ransom';
+      const reward: VictoryRewardModal = {
+        enemyName: offer.enemyName,
+        reason: 'surrender_accepted',
+        scrap: chooseRansom ? offer.ransomScrap : offer.scrap,
+        fuel: offer.fuel,
+        ordnance: chooseRansom ? offer.ordnance : offer.isSlaver ? 0 : offer.ordnance,
+        droneParts: chooseRansom ? 0 : offer.droneParts,
+        bonusNote:
+          offer.isSlaver && !chooseRansom && offer.captiveSpecies
+            ? `CAPTIVE FREED: ${offer.captiveCallsign?.toUpperCase()} (${SPECIES_SPECS[offer.captiveSpecies].displayName.toUpperCase()})`
+            : offer.bonusWeaponId
+              ? `SURRENDER GEAR: ${getWeaponBlueprint(offer.bonusWeaponId).displayName.toUpperCase()}`
+              : offer.bonusDroneId
+                ? `SURRENDER DRONE: ${getDroneBlueprint(offer.bonusDroneId).displayName.toUpperCase()}`
+                : offer.bonusAugmentId
+                  ? `SURRENDER AUG: ${getAugmentSpec(offer.bonusAugmentId).displayName.toUpperCase()}`
+                  : 'CEASEFIRE ACCEPTED',
+        grantWeaponId: offer.isSlaver ? null : offer.bonusWeaponId,
+        grantDroneId: offer.isSlaver ? null : offer.bonusDroneId,
+        grantAugmentId: offer.isSlaver ? null : offer.bonusAugmentId,
+        grantCrewSpecies: offer.isSlaver && !chooseRansom ? offer.captiveSpecies : null,
+        grantCrewCallsign: offer.isSlaver && !chooseRansom ? offer.captiveCallsign : null,
+      };
+      events.push({ tick: state.tick, kind: 'surrender_accepted', detail: `${offer.enemyName}:${cmd.choice}` });
+      return applySingleCommand(
+        {
+          ...state,
+          surrenderOffer: null,
+          victoryReward: reward,
+        },
+        { type: 'claim_victory_reward' },
+        events,
+      );
+    }
+    case 'open_sector_tree': {
+      if (state.sectorIndex >= SECTOR_ECONOMY_SPEC.totalSectors - 1) {
+        return openEventModal(state, SECTOR_8_EXIT_HOOK_EVENT_ID);
+      }
+      return { ...state, mode: 'sector_tree', paused: true, speed: 0 };
+    }
+    case 'select_next_sector': {
+      const curNode = state.sectorTree.nodes.find((n) => n.id === state.sectorTree.currentNodeId);
+      const nextNode = state.sectorTree.nodes.find((n) => n.id === cmd.nodeId);
+      if (!curNode || !nextNode) return state;
+      if (!curNode.nextIds.includes(nextNode.id)) return state;
+      events.push({ tick: state.tick, kind: 'sector_advance', detail: `${nextNode.col + 1}:${nextNode.displayName}` });
+      return enterSectorNode(state, nextNode, 0);
+    }
+    case 'set_store_page':
+      return { ...state, storePage: cmd.page };
     case 'open_sector_map': {
       if (state.mode === 'sector_map') {
         return { ...state, mode: state.store ? 'store' : 'combat' };
       }
+      if (state.mode === 'event' || state.surrenderOffer) return state;
       if (state.victoryReward) {
         return applySingleCommand(state, { type: 'claim_victory_reward' }, events);
       }
-      if (state.enemy && state.enemy.hull > 0) {
-        return setBanner(state, 'DEFEAT HOSTILE BEFORE JUMPING', 2.0);
+      if (!canPlayerOpenJumpMap(state)) {
+        const pct = Math.round((state.warpChargeSec / Math.max(1, state.warpChargeRequiredSec)) * 100);
+        return setBanner(state, `JUMP DRIVE CHARGING (${pct}%) - MAN HELM & ENGINES`, 2.0);
       }
       return { ...state, mode: 'sector_map', selectedWeaponSlot: null };
     }
@@ -3069,6 +4103,9 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
       }
       if (state.mode === 'sector_map') {
         return { ...state, mode: state.store ? 'store' : 'combat' };
+      }
+      if (state.mode === 'sector_tree') {
+        return { ...state, mode: 'sector_map' };
       }
       if (state.mode === 'store') {
         return { ...state, mode: 'sector_map' };
@@ -3413,6 +4450,101 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
         projectiles: [...state.projectiles, rock],
       };
     }
+    case 'debug_trigger_hazard': {
+      let cur: SimState = state;
+      if (cur.mode !== 'combat' || !cur.enemy || cur.enemy.hull <= 0) {
+        cur = spawnBattle(cur, CORSAIR_RAIDER_BLUEPRINT.id, cur.sectorIndex, cmd.hazard, false, {
+          primedHazard: cmd.primed ?? true,
+        });
+      } else {
+        const cyc = initHazardCycle(cmd.hazard, cur.rng, cur.player, cmd.primed ?? true);
+        cur = recomputeRoomVisibility({
+          ...cur,
+          rng: cyc.rng,
+          hazard: cmd.hazard,
+          hazardTimerSec: cyc.timerSec,
+          hazardIntervalSec: cyc.intervalSec,
+          hazardWarningRatio: cyc.warningRatio,
+          asbTargetRoomId: cyc.asbTargetRoomId,
+          hazardFlashSec: 0,
+          activeEvent: null,
+          surrenderOffer: null,
+          mode: 'combat',
+          paused: false,
+          speed: cur.activeSpeed,
+          player: reconcileShipDerived(cur.player, cmd.hazard, false),
+          enemy: reconcileShipDerived(cur.enemy, cmd.hazard, false),
+        });
+      }
+      if (cmd.hazard === 'asteroids' && (cmd.primed ?? true)) {
+        cur = spawnHazardAsteroidProjectile(cur, 'player');
+        if (cur.enemy) cur = spawnHazardAsteroidProjectile(cur, 'enemy');
+      }
+      return setBanner(cur, `HAZARD ACTIVE: ${cmd.hazard.replace(/_/g, ' ').toUpperCase()}`, 3.0);
+    }
+    case 'debug_open_blue_event': {
+      return openEventModal(state, cmd.eventId ?? BLUE_OPTION_SHOWCASE_EVENT_ID);
+    }
+    case 'debug_grant_scanner': {
+      const has = state.installedAugmentIds.includes(LONG_RANGE_SCANNER_ID);
+      if (has && cmd.toggle) {
+        return setBanner(
+          { ...state, installedAugmentIds: state.installedAugmentIds.filter((id) => id !== LONG_RANGE_SCANNER_ID) },
+          'DEBUG: LONG-RANGE SCANNER REMOVED',
+          2.0,
+        );
+      }
+      if (has) return setBanner(state, 'LONG-RANGE SCANNER ALREADY ACTIVE', 2.0);
+      return setBanner(
+        { ...state, installedAugmentIds: [...state.installedAugmentIds, LONG_RANGE_SCANNER_ID] },
+        'GRANTED: LONG-RANGE SCANNER (ADJACENT INTEL ON)',
+        2.6,
+      );
+    }
+    case 'debug_advance_sector': {
+      const targetCol =
+        cmd.targetSectorIndex !== undefined
+          ? clamp(Math.trunc(cmd.targetSectorIndex), 0, SECTOR_ECONOMY_SPEC.totalSectors - 1)
+          : (state.sectorIndex + 1) % SECTOR_ECONOMY_SPEC.totalSectors;
+      const curNode = state.sectorTree.nodes.find((n) => n.id === state.sectorTree.currentNodeId);
+      const linked = curNode
+        ? state.sectorTree.nodes.find((n) => curNode.nextIds.includes(n.id) && n.col === targetCol)
+        : undefined;
+      const targetNode =
+        linked ?? state.sectorTree.nodes.find((n) => n.col === targetCol) ?? state.sectorTree.nodes[0]!;
+      return enterSectorNode(state, targetNode, 0);
+    }
+    case 'debug_trigger_surrender': {
+      let cur = state;
+      if (!cur.enemy || cur.enemy.hull <= 0) {
+        cur = spawnBattle(cur, CORSAIR_RAIDER_BLUEPRINT.id, cur.sectorIndex, cur.hazard, false, {
+          isSlaver: cmd.isSlaver ?? true,
+        });
+      }
+      const gen = generateSurrenderOffer(
+        cur.enemy!.displayName,
+        cur.sectorIndex,
+        cur.difficulty,
+        cmd.isSlaver ?? cur.enemyIsSlaver,
+        cur.rng,
+      );
+      return {
+        ...cur,
+        rng: gen.rng,
+        mode: 'combat',
+        paused: true,
+        speed: 0,
+        surrenderOffered: true,
+        surrenderOffer: gen.offer,
+      };
+    }
+    case 'debug_add_cargo': {
+      return {
+        ...state,
+        cargoWeaponIds: cmd.weaponId ? [...state.cargoWeaponIds, cmd.weaponId] : state.cargoWeaponIds,
+        cargoDroneIds: cmd.droneId ? [...state.cargoDroneIds, cmd.droneId] : state.cargoDroneIds,
+      };
+    }
     case 'debug_max_ship':
       return applyMaxShipDebug(state);
     case 'debug_instant_charge': {
@@ -3472,13 +4604,20 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
         }
         case 'spawn_enemy':
           return spawnBattle(state, action.hullId, action.sectorIndex, state.hazard);
-        case 'set_hazard':
-          return {
+        case 'set_hazard': {
+          const cyc = initHazardCycle(action.hazard, state.rng, state.player, false);
+          return recomputeRoomVisibility({
             ...state,
+            rng: cyc.rng,
             hazard: action.hazard,
+            hazardTimerSec: cyc.timerSec,
+            hazardIntervalSec: cyc.intervalSec,
+            hazardWarningRatio: cyc.warningRatio,
+            asbTargetRoomId: cyc.asbTargetRoomId,
             player: reconcileShipDerived(state.player, action.hazard, false),
             enemy: state.enemy ? reconcileShipDerived(state.enemy, action.hazard, false) : null,
-          };
+          });
+        }
         case 'spawn_boarder':
           return spawnBoarderInRoom(state, action.species, action.roomId);
         case 'ignite_room':
@@ -5633,19 +6772,90 @@ function tickEffectsAndOutcome(state: SimState, events: SimEvent[]): SimState {
         next.player.crew.filter((c) => c.owner === 'enemy' && c.hp > 0).length +
         next.cloneQueue.enemy.length
       : 0;
+    // Trigger mid-fight surrender / slaver dilemma once when hostile hull drops <= 32%
+    if (
+      enemy &&
+      enemy.hull > 0 &&
+      enemyAliveCrew > 0 &&
+      !enemy.aiFallbackActive &&
+      !next.surrenderOffered &&
+      !next.surrenderOffer &&
+      enemy.hull <= Math.max(2, Math.floor(enemy.maxHull * 0.32))
+    ) {
+      const gen = generateSurrenderOffer(
+        enemy.displayName,
+        next.sectorIndex,
+        next.difficulty,
+        next.enemyIsSlaver,
+        next.rng,
+      );
+      events.push({ tick: next.tick, kind: 'surrender_offer', detail: `${enemy.displayName}:slaver=${next.enemyIsSlaver ? 1 : 0}` });
+      return {
+        ...next,
+        rng: gen.rng,
+        paused: true,
+        speed: 0,
+        surrenderOffered: true,
+        surrenderOffer: gen.offer,
+      };
+    }
     if (enemy && (enemy.hull <= 0 || enemyAliveCrew === 0)) {
       const reason = enemy.hull <= 0 ? 'hull_destroyed' : 'crew_eliminated';
       const tier = reason === 'crew_eliminated' ? 'high' : 'medium';
       const baseScrap = SECTOR_ECONOMY_SPEC.scrapMidBySector[tier][Math.min(7, next.sectorIndex)] ?? 18;
-      const mult = SECTOR_ECONOMY_SPEC.difficultyScrapMultiplier[next.difficulty];
+      const mult =
+        SECTOR_ECONOMY_SPEC.difficultyScrapMultiplier[next.difficulty] *
+        (next.installedAugmentIds.includes('salvage_arm') ? 1.1 : 1.0) *
+        (reason === 'crew_eliminated' ? 1.25 : 1.0);
       const jitter = nextInt(next.rng, -2, 6);
-      const fuelRoll = nextInt(jitter.rng, 1, 3);
-      const ordRoll = nextInt(fuelRoll.rng, 0, 2);
+      const fuelRoll = nextInt(jitter.rng, reason === 'crew_eliminated' ? 2 : 1, reason === 'crew_eliminated' ? 4 : 3);
+      const ordRoll = nextInt(fuelRoll.rng, reason === 'crew_eliminated' ? 1 : 0, reason === 'crew_eliminated' ? 3 : 2);
+      const dpRoll = nextInt(ordRoll.rng, reason === 'crew_eliminated' ? 1 : 0, reason === 'crew_eliminated' ? 2 : 0);
+      let rngAfter = dpRoll.rng;
+      let grantWeaponId: string | null = null;
+      let grantDroneId: string | null = null;
+      let grantAugmentId: string | null = null;
+      let grantCrewSpecies: SpeciesId | null = null;
+      let grantCrewCallsign: string | null = null;
+      let bonusNote: string | undefined;
+
+      // Intact-hull crew-kill yields high bonus gear/crew recovery odds (60% vs 8% hull destruction)
+      const dropChance = reason === 'crew_eliminated' ? 60 : 8;
+      const dropRoll = nextInt(rngAfter, 0, 99);
+      rngAfter = dropRoll.rng;
+      if (dropRoll.value < dropChance) {
+        if (reason === 'crew_eliminated' && (next.enemyIsSlaver || dropRoll.value < 20)) {
+          const spPool: readonly SpeciesId[] = ['vexil', 'chitin', 'basalt', 'aether', 'mycel', 'ferric'];
+          const spPick = nextInt(rngAfter, 0, spPool.length - 1);
+          const csPick = pickCaptiveCallsign(spPick.rng);
+          rngAfter = csPick.rng;
+          grantCrewSpecies = spPool[spPick.value] ?? 'vexil';
+          grantCrewCallsign = csPick.callsign;
+          bonusNote = `INTACT HULL BONUS: +${csPick.callsign.toUpperCase()} (${SPECIES_SPECS[grantCrewSpecies].displayName.toUpperCase()})`;
+        } else {
+          const drop = pickBonusGearDrop(rngAfter);
+          rngAfter = drop.rng;
+          grantWeaponId = drop.weaponId;
+          grantDroneId = drop.droneId;
+          grantAugmentId = drop.augmentId;
+          const itemName = grantWeaponId
+            ? getWeaponBlueprint(grantWeaponId).displayName
+            : grantDroneId
+              ? getDroneBlueprint(grantDroneId).displayName
+              : grantAugmentId
+                ? getAugmentSpec(grantAugmentId).displayName
+                : '';
+          bonusNote = `${reason === 'crew_eliminated' ? 'INTACT HULL' : 'SALVAGE'} DROP: +${itemName.toUpperCase()}`;
+        }
+      } else if (reason === 'crew_eliminated') {
+        bonusNote = 'INTACT HULL BONUS: +25% HIGH-TIER SCRAP';
+      }
+
       const scrap = Math.max(10, Math.round((baseScrap + jitter.value) * mult));
-      events.push({ tick: next.tick, kind: 'victory', detail: `${enemy.displayName}:${scrap}` });
+      events.push({ tick: next.tick, kind: 'victory', detail: `${enemy.displayName}:${reason}:${scrap}` });
       next = {
         ...next,
-        rng: ordRoll.rng,
+        rng: rngAfter,
         paused: true,
         speed: 0,
         victoryReward: {
@@ -5654,7 +6864,13 @@ function tickEffectsAndOutcome(state: SimState, events: SimEvent[]): SimState {
           scrap,
           fuel: fuelRoll.value,
           ordnance: ordRoll.value,
-          droneParts: reason === 'crew_eliminated' ? 1 : 0,
+          droneParts: dpRoll.value,
+          bonusNote,
+          grantWeaponId,
+          grantDroneId,
+          grantAugmentId,
+          grantCrewSpecies,
+          grantCrewCallsign,
         },
       };
     }
@@ -5664,11 +6880,16 @@ function tickEffectsAndOutcome(state: SimState, events: SimEvent[]): SimState {
 }
 
 function advanceOneTick(state: SimState, events: SimEvent[]): SimState {
-  if (state.mode !== 'combat' || state.victoryReward) {
+  if (state.mode !== 'combat' || state.victoryReward || state.surrenderOffer) {
     return tickEffectsAndOutcome(state, events);
   }
 
-  let cur: SimState = { ...state, tick: state.tick + 1 };
+  const warpRate = state.enemy && state.enemy.hull > 0 ? computeWarpChargeRatePerSec(state.player) : 0;
+  const warpChargeSec =
+    !state.enemy || state.enemy.hull <= 0
+      ? state.warpChargeRequiredSec
+      : Math.min(state.warpChargeRequiredSec, state.warpChargeSec + warpRate * DT);
+  let cur: SimState = { ...state, tick: state.tick + 1, warpChargeSec };
 
   // 1. Systems, ion timers, cloaking timers & shields recharge
   cur = {
@@ -5715,6 +6936,9 @@ function advanceOneTick(state: SimState, events: SimEvent[]): SimState {
   cur = tickProjectiles(cur, events);
   cur = tickBombs(cur, events);
   cur = tickBeams(cur, events);
+
+  // 6B. Active environmental hazards (Asteroids, Solar Flare, Pulsar, Anti-Ship Battery)
+  cur = tickEnvironmentalHazard(cur, events);
 
   // 7. Timed VFX, shake & victory/defeat check
   cur = tickEffectsAndOutcome(cur, events);

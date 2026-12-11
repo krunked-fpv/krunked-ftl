@@ -293,7 +293,6 @@ export function hitTestMindControlTarget(
   px: number,
   py: number,
 ): string | null {
-  // 1. Own mind-controlled crew member (instant counter-cleanse)
   const ships: readonly (ShipRenderSnapshot | null)[] = [state.player, state.enemy];
   for (const ship of ships) {
     if (!ship) continue;
@@ -315,7 +314,6 @@ export function hitTestMindControlTarget(
       if (pointInRect(px, py, rect)) return c.id;
     }
   }
-  // 2. Fallback to first eligible target inside the clicked room
   for (const ship of ships) {
     if (!ship) continue;
     const roomId = hitTestRoom(ship, px, py);
@@ -333,8 +331,8 @@ export function hitTestMindControlTarget(
 }
 
 export function getVictoryModalRects(): { readonly panel: PixelRect; readonly claimButton: PixelRect } {
-  const panel: PixelRect = { x: 204, y: 108, w: 232, h: 132 };
-  const claimButton: PixelRect = { x: panel.x + 28, y: panel.y + panel.h - 32, w: panel.w - 56, h: 20 };
+  const panel: PixelRect = { x: 184, y: 98, w: 272, h: 150 };
+  const claimButton: PixelRect = { x: panel.x + 32, y: panel.y + panel.h - 30, w: panel.w - 64, h: 20 };
   return { panel, claimButton };
 }
 
@@ -344,15 +342,87 @@ export function getDefeatModalRects(): { readonly panel: PixelRect; readonly res
   return { panel, restartButton };
 }
 
+export function getEventModalLayout(choiceCount: number): {
+  readonly panel: PixelRect;
+  readonly choiceRects: readonly PixelRect[];
+  readonly continueButton: PixelRect;
+} {
+  const panel: PixelRect = { x: 80, y: 50, w: 480, h: 234 };
+  const choiceRects: PixelRect[] = [];
+  const count = Math.min(6, Math.max(0, choiceCount));
+  for (let i = 0; i < count; i += 1) {
+    choiceRects.push({
+      x: panel.x + 14,
+      y: panel.y + 80 + i * 24,
+      w: panel.w - 28,
+      h: 20,
+    });
+  }
+  const continueButton: PixelRect = {
+    x: panel.x + 140,
+    y: panel.y + panel.h - 34,
+    w: 200,
+    h: 22,
+  };
+  return { panel, choiceRects, continueButton };
+}
+
+export function getSurrenderModalLayout(isSlaver: boolean): {
+  readonly panel: PixelRect;
+  readonly acceptButton: PixelRect;
+  readonly ransomButton: PixelRect | null;
+  readonly refuseButton: PixelRect;
+} {
+  const panel: PixelRect = { x: 114, y: 68, w: 412, h: 200 };
+  if (isSlaver) {
+    return {
+      panel,
+      acceptButton: { x: panel.x + 18, y: panel.y + 108, w: panel.w - 36, h: 22 },
+      ransomButton: { x: panel.x + 18, y: panel.y + 136, w: panel.w - 36, h: 22 },
+      refuseButton: { x: panel.x + 18, y: panel.y + 164, w: panel.w - 36, h: 22 },
+    };
+  }
+  return {
+    panel,
+    acceptButton: { x: panel.x + 18, y: panel.y + 126, w: panel.w - 36, h: 24 },
+    ransomButton: null,
+    refuseButton: { x: panel.x + 18, y: panel.y + 158, w: panel.w - 36, h: 24 },
+  };
+}
+
+export function getSectorTreeModalLayout(): {
+  readonly panel: PixelRect;
+  readonly backButton: PixelRect;
+} {
+  const panel: PixelRect = { x: 40, y: 40, w: 560, h: 276 };
+  const backButton: PixelRect = { x: panel.x + panel.w - 58, y: panel.y + 6, w: 50, h: 14 };
+  return { panel, backButton };
+}
+
+export function hitTestSectorTreeNode(state: SimState, px: number, py: number): string | null {
+  let bestId: string | null = null;
+  let bestDist = 15;
+  for (const node of state.sectorTree.nodes) {
+    const d = Math.hypot(px - node.x, py - node.y);
+    if (d <= bestDist) {
+      bestDist = d;
+      bestId = node.id;
+    }
+  }
+  return bestId;
+}
+
 export function getSectorMapModalRects(): {
   readonly panel: PixelRect;
   readonly closeButton: PixelRect;
   readonly distressButton: PixelRect;
+  readonly nextSectorButton: PixelRect;
 } {
   const panel: PixelRect = { x: 40, y: 40, w: 560, h: 276 };
   const closeButton: PixelRect = { x: panel.x + panel.w - 58, y: panel.y + 6, w: 50, h: 14 };
   const distressButton: PixelRect = { x: panel.x + panel.w - 154, y: panel.y + 6, w: 90, h: 14 };
-  return { panel, closeButton, distressButton };
+  const nextSectorButton: PixelRect = { x: panel.x + panel.w - 154, y: panel.y + 6, w: 90, h: 14 };
+  return { panel, closeButton, distressButton, nextSectorButton };
 }
 
 export function hitTestSectorBeacon(state: SimState, px: number, py: number): string | null {
@@ -376,13 +446,21 @@ export interface StoreButtonEntry {
 export function getStoreModalLayout(state: SimState): {
   readonly panel: PixelRect;
   readonly leaveButton: PixelRect;
+  readonly pageTabs: readonly { readonly page: 0 | 1; readonly label: string; readonly rect: PixelRect }[];
   readonly supplies: readonly StoreButtonEntry[];
   readonly weapons: readonly StoreButtonEntry[];
   readonly systems: readonly StoreButtonEntry[];
+  readonly drones: readonly StoreButtonEntry[];
+  readonly augments: readonly StoreButtonEntry[];
+  readonly crew: readonly StoreButtonEntry[];
   readonly upgrades: readonly StoreButtonEntry[];
 } {
   const panel: PixelRect = { x: 48, y: 44, w: 544, h: 248 };
   const leaveButton: PixelRect = { x: panel.x + panel.w - 92, y: panel.y + 7, w: 84, h: 15 };
+  const pageTabs: readonly { readonly page: 0 | 1; readonly label: string; readonly rect: PixelRect }[] = [
+    { page: 0, label: 'P1: GEAR & REFIT', rect: { x: panel.x + 250, y: panel.y + 7, w: 92, h: 15 } },
+    { page: 1, label: 'P2: DRN / AUG / CREW', rect: { x: panel.x + 346, y: panel.y + 7, w: 100, h: 15 } },
+  ];
 
   const supplies: StoreButtonEntry[] = [
     { item: { kind: 'repair_one' }, rect: { x: panel.x + 14, y: panel.y + 52, w: 150, h: 22 } },
@@ -401,12 +479,27 @@ export function getStoreModalLayout(state: SimState): {
     });
   }
 
-  const systems: StoreButtonEntry[] = (state.store?.systems ?? []).map((_, i) => ({
+  const systems: StoreButtonEntry[] = (state.store?.systems ?? []).slice(0, 1).map((_, i) => ({
     item: { kind: 'system', index: i },
     rect: { x: panel.x + 186, y: panel.y + 196 + i * 36, w: 168, h: 32 },
   }));
 
-  const upgradeTargets: readonly SystemId[] = ['shields', 'engines', 'weapons', 'oxygen', 'doors'];
+  const drones: StoreButtonEntry[] = (state.store?.drones ?? []).map((_, i) => ({
+    item: { kind: 'drone', index: i },
+    rect: { x: panel.x + 14, y: panel.y + 54 + i * 48, w: 162, h: 40 },
+  }));
+
+  const augments: StoreButtonEntry[] = (state.store?.augments ?? []).map((_, i) => ({
+    item: { kind: 'augment', index: i },
+    rect: { x: panel.x + 191, y: panel.y + 54 + i * 48, w: 162, h: 40 },
+  }));
+
+  const crew: StoreButtonEntry[] = (state.store?.crew ?? []).map((_, i) => ({
+    item: { kind: 'crew', index: i },
+    rect: { x: panel.x + 368, y: panel.y + 54 + i * 48, w: 162, h: 40 },
+  }));
+
+  const upgradeTargets: readonly SystemId[] = ['shields', 'engines', 'weapons', 'oxygen', 'sensors'];
   const upgrades: StoreButtonEntry[] = [
     { item: { kind: 'upgrade_reactor' }, rect: { x: panel.x + 376, y: panel.y + 52, w: 152, h: 22 } },
     ...upgradeTargets.map((systemId, i) => ({
@@ -415,7 +508,7 @@ export function getStoreModalLayout(state: SimState): {
     })),
   ];
 
-  return { panel, leaveButton, supplies, weapons, systems, upgrades };
+  return { panel, leaveButton, pageTabs, supplies, weapons, systems, drones, augments, crew, upgrades };
 }
 
 export type PlaytestDrawerButtonId =
@@ -428,6 +521,17 @@ export type PlaytestDrawerButtonId =
   | 'mind_control_test'
   | 'lockdown_test'
   | 'battery_test'
+  | 'hazard_asteroids'
+  | 'hazard_solar_flare'
+  | 'hazard_pulsar'
+  | 'hazard_ion_storm'
+  | 'hazard_asb'
+  | 'hazard_clear'
+  | 'open_blue_event'
+  | 'grant_scanner'
+  | 'trigger_surrender'
+  | 'advance_sector'
+  | 'open_sector_tree'
   | 'god_mode'
   | 'max_ship'
   | 'grant_scrap'
@@ -448,27 +552,29 @@ export function getPlaytestDrawerLayout(): {
   readonly hangarButton: PixelRect;
   readonly shipButtons: readonly { readonly id: `ship:${string}`; readonly shipId: string; readonly label: string; readonly rect: PixelRect }[];
   readonly speciesButtons: readonly { readonly id: `species:${SpeciesId}`; readonly species: SpeciesId; readonly label: string; readonly rect: PixelRect }[];
+  readonly hazardButtons: readonly LabeledButtonRect<PlaytestDrawerButtonId>[];
+  readonly eventButtons: readonly LabeledButtonRect<PlaytestDrawerButtonId>[];
   readonly tacticalButtons: readonly LabeledButtonRect<PlaytestDrawerButtonId>[];
   readonly sandboxButtons: readonly LabeledButtonRect<PlaytestDrawerButtonId>[];
   readonly buttons: readonly LabeledButtonRect<PlaytestDrawerButtonId>[];
 } {
-  const panel: PixelRect = { x: 382, y: 40, w: 254, h: 256 };
-  const closeButton: PixelRect = { x: panel.x + panel.w - 18, y: panel.y + 4, w: 13, h: 11 };
-  const hangarButton: PixelRect = { x: panel.x + panel.w - 64, y: panel.y + 22, w: 57, h: 11 };
+  const panel: PixelRect = { x: 354, y: 40, w: 282, h: 256 };
+  const closeButton: PixelRect = { x: panel.x + panel.w - 18, y: panel.y + 3, w: 13, h: 11 };
+  const hangarButton: PixelRect = { x: panel.x + panel.w - 64, y: panel.y + 19, w: 56, h: 10 };
 
   // 7 live hangar cruiser switcher buttons
-  const shipW = 32;
+  const shipW = 36;
   const shipGap = 2;
   const shipButtons = PLAYER_HULL_POOL.map((bp, i) => ({
     id: `ship:${bp.id}` as const,
     shipId: bp.id,
     label: getPlayerHullMeta(bp.id).shortLabel,
-    rect: { x: panel.x + 8 + i * (shipW + shipGap), y: panel.y + 44, w: shipW, h: 12 },
+    rect: { x: panel.x + 8 + i * (shipW + shipGap), y: panel.y + 39, w: shipW, h: 10 },
   }));
 
   // 8 clean-room species spawners (2x4 grid)
-  const spW = 58;
-  const spGap = 2;
+  const spW = 64;
+  const spGap = 3;
   const speciesButtons = SPECIES_IDS.map((species, i) => {
     const col = i % 4;
     const row = Math.floor(i / 4);
@@ -476,34 +582,67 @@ export function getPlaytestDrawerLayout(): {
       id: `species:${species}` as const,
       species,
       label: SPECIES_SPECS[species].displayName.toUpperCase(),
-      rect: { x: panel.x + 8 + col * (spW + spGap), y: panel.y + 68 + row * 14, w: spW, h: 11 },
+      rect: { x: panel.x + 8 + col * (spW + spGap), y: panel.y + 60 + row * 12, w: spW, h: 10 },
     };
   });
 
-  // Wave 2B tactical system & species ability test triggers (4x2 grid)
-  const halfW = 117;
+  // Wave 2C: All 5 Environmental Hazards + Clear (1x6 row)
+  const hzSpecs: readonly { readonly id: PlaytestDrawerButtonId; readonly label: string }[] = [
+    { id: 'hazard_asteroids', label: 'ASTRD' },
+    { id: 'hazard_solar_flare', label: 'FLARE' },
+    { id: 'hazard_pulsar', label: 'PULSR' },
+    { id: 'hazard_ion_storm', label: 'STORM' },
+    { id: 'hazard_asb', label: 'ASB' },
+    { id: 'hazard_clear', label: 'CLEAR' },
+  ];
+  const hzW = 42;
+  const hzGap = 2;
+  const hazardButtons = hzSpecs.map((s, i) => ({
+    id: s.id,
+    label: s.label,
+    rect: { x: panel.x + 8 + i * (hzW + hzGap), y: panel.y + 95, w: hzW, h: 11 },
+  }));
+
+  // Wave 2C: Blue-Option Event, Long-Range Scanner, Surrender, Sector Tree, Advance Sector (1x5 row)
+  const evSpecs: readonly { readonly id: PlaytestDrawerButtonId; readonly label: string }[] = [
+    { id: 'open_blue_event', label: 'BLUE EV' },
+    { id: 'grant_scanner', label: 'SCANNER' },
+    { id: 'trigger_surrender', label: 'SURREND' },
+    { id: 'open_sector_tree', label: 'SECTREE' },
+    { id: 'advance_sector', label: 'SEC +1' },
+  ];
+  const evW = 51;
+  const evGap = 2;
+  const eventButtons = evSpecs.map((s, i) => ({
+    id: s.id,
+    label: s.label,
+    rect: { x: panel.x + 8 + i * (evW + evGap), y: panel.y + 109, w: evW, h: 11 },
+  }));
+
+  // Wave 2B tactical system & species ability test triggers (2x4 compact grid)
   const tacticalSpecs: readonly { readonly id: PlaytestDrawerButtonId; readonly label: string }[] = [
-    { id: 'grant_all_systems', label: 'GRANT ALL SYS' },
-    { id: 'drone_test', label: 'DRONE WING' },
-    { id: 'cloak_test', label: 'CLOAK VOLLEY' },
-    { id: 'hack_test', label: 'HACK SHIELDS' },
-    { id: 'teleporter_test', label: 'TELEPORT TEST' },
-    { id: 'mind_control_test', label: 'MIND CONTROL' },
-    { id: 'lockdown_test', label: 'PRISM LOCKDOWN' },
-    { id: 'battery_test', label: 'BATTERY +4' },
+    { id: 'grant_all_systems', label: 'ALL SYS' },
+    { id: 'drone_test', label: 'DRONES' },
+    { id: 'cloak_test', label: 'CLOAK' },
+    { id: 'hack_test', label: 'HACK SHD' },
+    { id: 'teleporter_test', label: 'TELEPORT' },
+    { id: 'mind_control_test', label: 'MIND CTRL' },
+    { id: 'lockdown_test', label: 'LOCKDOWN' },
+    { id: 'battery_test', label: 'BATT +4' },
   ];
   const tacticalButtons = tacticalSpecs.map((s, i) => ({
     id: s.id,
     label: s.label,
     rect: {
-      x: panel.x + 8 + (i % 2) * (halfW + 4),
-      y: panel.y + 108 + Math.floor(i / 2) * 14,
-      w: halfW,
-      h: 11,
+      x: panel.x + 8 + (i % 4) * (spW + spGap),
+      y: panel.y + 132 + Math.floor(i / 4) * 12,
+      w: spW,
+      h: 10,
     },
   }));
 
   // Core sandbox toggles & scenario shortcuts (5x2 grid)
+  const halfW = 130;
   const sandboxSpecs: readonly { readonly id: PlaytestDrawerButtonId; readonly label: string }[] = [
     { id: 'god_mode', label: 'GOD MODE' },
     { id: 'max_ship', label: 'MAX REACTOR' },
@@ -520,10 +659,10 @@ export function getPlaytestDrawerLayout(): {
     id: s.id,
     label: s.label,
     rect: {
-      x: panel.x + 8 + (i % 2) * (halfW + 4),
-      y: panel.y + 175 + Math.floor(i / 2) * 13,
+      x: panel.x + 8 + (i % 2) * (halfW + 6),
+      y: panel.y + 168 + Math.floor(i / 2) * 14,
       w: halfW,
-      h: 10,
+      h: 11,
     },
   }));
 
@@ -531,8 +670,21 @@ export function getPlaytestDrawerLayout(): {
     { id: 'open_hangar', label: 'HANGAR', rect: hangarButton },
     ...shipButtons,
     ...speciesButtons,
+    ...hazardButtons,
+    ...eventButtons,
     ...tacticalButtons,
     ...sandboxButtons,
   ];
-  return { panel, closeButton, hangarButton, shipButtons, speciesButtons, tacticalButtons, sandboxButtons, buttons };
+  return {
+    panel,
+    closeButton,
+    hangarButton,
+    shipButtons,
+    speciesButtons,
+    hazardButtons,
+    eventButtons,
+    tacticalButtons,
+    sandboxButtons,
+    buttons,
+  };
 }
