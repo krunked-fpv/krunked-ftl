@@ -6,6 +6,7 @@ import {
   type AtlasImageLike,
   type AtlasManifest,
 } from '../assets/atlasLoader';
+import { DEFAULT_AUDIO_SETTINGS } from '../audio/settings';
 import { DISPLAY_CONTRACT, HUD_LAYOUT, SPECIES_IDS } from '../contracts';
 import { createInitialSimState, stepSim } from '../sim';
 import {
@@ -19,10 +20,12 @@ import {
 } from './atlasRenderer';
 import {
   getActiveSystemColumnRects,
+  getAudioControlChips,
   getFpsCapChipRect,
   getHangarScreenLayout,
   getPlaytestDrawerLayout,
   getSpeedChipRects,
+  hitTestAudioControl,
 } from './hitTest';
 import { bayer2x2, resetHoneyVfxCache } from './honeyVfx';
 
@@ -330,6 +333,14 @@ function makeBaseUi(): RenderUiOverlayState {
     simHz: 60,
     fpsCap: 'uncapped',
     inputMode: 'mouse',
+    audio: {
+      ...DEFAULT_AUDIO_SETTINGS,
+      status: 'running',
+      debugLine: 'RUNNING EXPLORE CIVILIAN',
+      sceneLabel: 'AUTO',
+      moodLabel: 'AUTO',
+      hazardLabel: 'OFF',
+    },
   };
 }
 
@@ -635,5 +646,88 @@ describe('Wave 3B — Pixel-Stepped Visual Honey Invariants', () => {
 
     // 5. Hangar preview
     assertIntegerFrame('hangar', createInitialSimState(1337, 'standard', 'vanguard_a', 'hangar'), 1);
+  });
+});
+
+describe('Wave 4 — HUD Audio Controls & F9 Audio Triggers', () => {
+  afterEach(() => {
+    resetAtlases();
+  });
+
+  it('tucks the Music/SFX chips inside the scrap panel without touching the scrap readout, and inside the hangar header', () => {
+    const scrap = HUD_LAYOUT.topSections.scrapPanel;
+    const chips = getAudioControlChips('combat');
+    expect(chips.map((c) => c.channel)).toEqual(['music', 'sfx']);
+    for (const c of chips) {
+      expect(c.rect.x).toBeGreaterThan(scrap.x + 37); // right edge of the 4-digit scrap counter
+      expect(c.rect.x + c.rect.w).toBeLessThanOrEqual(scrap.x + scrap.w - 2);
+      expect(c.rect.y).toBeGreaterThanOrEqual(scrap.y + 2);
+      expect(c.rect.y + c.rect.h).toBeLessThanOrEqual(scrap.y + scrap.h - 2);
+    }
+    expect(chips[0]!.rect.y + chips[0]!.rect.h).toBeLessThanOrEqual(chips[1]!.rect.y);
+
+    const header = getHangarScreenLayout().headerBar;
+    for (const c of getAudioControlChips('hangar')) {
+      expect(c.rect.y).toBeGreaterThanOrEqual(header.y + 2);
+      expect(c.rect.y + c.rect.h).toBeLessThanOrEqual(header.y + header.h - 2);
+    }
+  });
+
+  it('resolves every chip pixel to a mute toggle or a volume level 1..4', () => {
+    for (const mode of ['combat', 'hangar', 'store'] as const) {
+      for (const chip of getAudioControlChips(mode)) {
+        const seen = new Set<string>();
+        for (let x = chip.rect.x; x < chip.rect.x + chip.rect.w; x += 1) {
+          const hit = hitTestAudioControl(mode, x, chip.rect.y + 5);
+          expect(hit?.channel).toBe(chip.channel);
+          seen.add(hit!.level === null ? 'mute' : String(hit!.level));
+        }
+        expect([...seen]).toEqual(['mute', '1', '2', '3', '4']);
+      }
+    }
+    expect(hitTestAudioControl('combat', 320, 180)).toBeNull();
+  });
+
+  it('gives the F9 drawer six audio triggers that overlap no other control', () => {
+    const drawer = getPlaytestDrawerLayout();
+    expect(drawer.audioButtons.map((b) => b.id)).toEqual([
+      'audio_music',
+      'audio_sfx',
+      'audio_scene',
+      'audio_mood',
+      'audio_next_sfx',
+      'audio_hazard',
+    ]);
+    for (const a of drawer.audioButtons) {
+      expect(drawer.buttons).toContainEqual(a);
+      expect(a.rect.y + a.rect.h).toBeLessThanOrEqual(drawer.panel.y + drawer.panel.h - 11); // above the close hint
+    }
+    for (const a of drawer.buttons) {
+      for (const b of drawer.buttons) {
+        if (a.id === b.id) continue;
+        const overlaps =
+          a.rect.x < b.rect.x + b.rect.w && b.rect.x < a.rect.x + a.rect.w && a.rect.y < b.rect.y + b.rect.h && b.rect.y < a.rect.y + a.rect.h;
+        expect(overlaps, `${a.id} overlaps ${b.id}`).toBe(false);
+      }
+    }
+  });
+
+  it('draws the chips in hangar and combat, and shows a mute visibly', () => {
+    for (const mode of ['hangar', 'combat'] as const) {
+      const state = createInitialSimState(7, 'standard', 'vanguard_a', mode);
+      const ui = makeBaseUi();
+      const chipRects = (u: RenderUiOverlayState): string[] => {
+        const rec = createRecordingCtx();
+        renderGameFrame(rec.ctx, state, u, 1);
+        const r = getAudioControlChips(mode)[0]!.rect;
+        return rec.rects
+          .filter((q) => q.x >= r.x && q.x + q.w <= r.x + r.w && q.y >= r.y && q.y + q.h <= r.y + r.h)
+          .map((q) => `${q.x},${q.y},${q.w},${q.h},${q.fillStyle}`);
+      };
+      const on = chipRects(ui);
+      const muted = chipRects({ ...ui, audio: { ...ui.audio, musicMuted: true } });
+      expect(on.length).toBeGreaterThan(8);
+      expect(muted).not.toEqual(on);
+    }
   });
 });

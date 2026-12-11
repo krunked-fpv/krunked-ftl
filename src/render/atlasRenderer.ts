@@ -73,10 +73,13 @@ import {
   type SimState,
   type VisualEffectState,
 } from '../sim';
+import type { AudioHudState } from '../audio/gameAudio';
+import { AUDIO_LEVEL_MAX, isChannelMuted, type AudioChannel } from '../audio/settings';
 import {
   getActiveSystemColumnRects,
   getAirlockControlRects,
   getAllOwnedPlayerCrew,
+  getAudioControlChips,
   getBatteryButtonRect,
   getCrewCardRects,
   getCrewStationButtonRects,
@@ -134,6 +137,7 @@ export interface RenderUiOverlayState {
   readonly simHz: number;
   readonly fpsCap: FpsCapOption;
   readonly inputMode: 'mouse' | 'gamepad';
+  readonly audio: AudioHudState;
 }
 
 export interface InterpolatedPointSample {
@@ -4262,6 +4266,64 @@ const SPECIES_TRAIT_BLURB: Readonly<Record<SpeciesId, string>> = {
   prism: '125HP / 0.5X SUFF / STASIS [L]',
 };
 
+/** 1x bitmap rows, MSB left. */
+const AUDIO_ICONS: Readonly<Record<AudioChannel, { readonly w: number; readonly rows: readonly number[] }>> = {
+  // Beamed eighth notes
+  music: { w: 5, rows: [0b01111, 0b01001, 0b01001, 0b11011, 0b11011] },
+  // Speaker cone with one sound wave
+  sfx: { w: 5, rows: [0b00100, 0b01101, 0b11101, 0b01101, 0b00100] },
+};
+
+function audioLevelLabel(audio: AudioHudState, channel: AudioChannel): string {
+  if (audio.status === 'unavailable') return 'N/A';
+  if (isChannelMuted(audio, channel)) return 'OFF';
+  return String(channel === 'music' ? audio.musicLevel : audio.sfxLevel);
+}
+
+function drawAudioControls(ctx: CanvasRenderingContext2D, state: SimState, ui: RenderUiOverlayState): void {
+  const { audio } = ui;
+  for (const chip of getAudioControlChips(state.mode)) {
+    const off = isChannelMuted(audio, chip.channel) || audio.status === 'unavailable';
+    const level = chip.channel === 'music' ? audio.musicLevel : audio.sfxLevel;
+    const accent = chip.channel === 'music' ? PALETTE.textBlueOption : PALETTE.autoFireGold;
+    const hovered = ui.pointerInside && pointInRect(ui.pointerX, ui.pointerY, chip.rect);
+    const { x, y, w, h } = chip.rect;
+    drawRetroButton(ctx, chip.rect, { fill: off ? '#2a1a20' : '#1d2836', topEdge: PALETTE.ironLight, hovered, shadowPx: 1, outlinePx: 1 });
+
+    const icon = AUDIO_ICONS[chip.channel];
+    ctx.fillStyle = off ? PALETTE.ironLight : accent;
+    icon.rows.forEach((bits, ry) => {
+      for (let rx = 0; rx < icon.w; rx += 1) {
+        if (bits & (1 << (icon.w - 1 - rx))) ctx.fillRect(x + 2 + rx, y + 3 + ry, 1, 1);
+      }
+    });
+    if (off) {
+      ctx.fillStyle = PALETTE.damageRed;
+      for (let i = 0; i < 6; i += 1) ctx.fillRect(x + 2 + i, y + 8 - i, 1, 1);
+    }
+    for (const pip of chip.pips) {
+      const barH = pip.level + 2;
+      ctx.fillStyle = PALETTE.ink;
+      ctx.fillRect(pip.rect.x, y + 2, 3, h - 4);
+      ctx.fillStyle = pip.level > level ? PALETTE.ironMid : off ? PALETTE.ironLight : accent;
+      ctx.fillRect(pip.rect.x, y + h - 2 - barH, 3, barH);
+    }
+    if (hovered) {
+      const name = chip.channel === 'music' ? 'MUSIC' : 'SFX';
+      const key = chip.channel === 'music' ? '[M] ALL [SHIFT+M] MUSIC' : '[M] ALL';
+      const tip = `${name} ${audioLevelLabel(audio, chip.channel)}${off ? '' : `/${AUDIO_LEVEL_MAX}`}  MUTE ${key}`;
+      const tw = measurePixelText(tip) + 8;
+      const tx = Math.max(2, Math.min(DISPLAY_CONTRACT.logicalWidth - tw - 2, x + Math.floor(w / 2) - Math.floor(tw / 2)));
+      const ty = state.mode === 'hangar' ? y + h + 3 : HUD_LAYOUT.topBar.h + 2;
+      ctx.fillStyle = PALETTE.ink;
+      ctx.fillRect(tx, ty, tw, 11);
+      ctx.fillStyle = '#18202c';
+      ctx.fillRect(tx + 1, ty + 1, tw - 2, 9);
+      drawPixelText(ctx, tip, tx + 4, ty + 3, accent, false);
+    }
+  }
+}
+
 function drawHangarScreen(ctx: CanvasRenderingContext2D, state: SimState, ui: RenderUiOverlayState): void {
   const layout = getHangarScreenLayout();
   const bp = getHullBlueprint(state.hangarShipId);
@@ -4497,7 +4559,7 @@ function drawHangarScreen(ctx: CanvasRenderingContext2D, state: SimState, ui: Re
 
 function drawPlaytestDrawer(ctx: CanvasRenderingContext2D, state: SimState, ui: RenderUiOverlayState): void {
   const layout = getPlaytestDrawerLayout();
-  const { panel, closeButton, fpsCapButton, hangarButton, shipButtons, speciesButtons, bossButtons, hazardButtons, eventButtons, tacticalButtons, sandboxButtons } = layout;
+  const { panel, closeButton, fpsCapButton, hangarButton, shipButtons, speciesButtons, bossButtons, hazardButtons, eventButtons, tacticalButtons, sandboxButtons, audioButtons } = layout;
   drawBevelPanel(ctx, panel, '#101620', PALETTE.shieldCyan, PALETTE.ink);
   ctx.fillStyle = '#1b2636';
   ctx.fillRect(panel.x + 2, panel.y + 2, panel.w - 4, 13);
@@ -4660,6 +4722,38 @@ function drawPlaytestDrawer(ctx: CanvasRenderingContext2D, state: SimState, ui: 
     const suffix = active ? ':ON' : '';
     drawPixelText(ctx, `${btn.label}${suffix}`, btn.rect.x + 5, btn.rect.y + 3, active ? PALETTE.reactorGreen : PALETTE.textPrimary, false);
   }
+
+  // Wave 4 audio mixer state & audition triggers
+  drawPixelText(ctx, `AUDIO ${ui.audio.debugLine}`, panel.x + 8, panel.y + 228, PALETTE.textBlueOption, false);
+  const audioLabels: Readonly<Record<string, string>> = {
+    audio_music: `MUS:${audioLevelLabel(ui.audio, 'music')}`,
+    audio_sfx: `SFX:${audioLevelLabel(ui.audio, 'sfx')}`,
+    audio_scene: ui.audio.sceneLabel === 'AUTO' ? 'SCENE' : ui.audio.sceneLabel,
+    audio_mood: ui.audio.moodLabel === 'AUTO' ? 'MOOD' : ui.audio.moodLabel,
+    audio_hazard: ui.audio.hazardLabel === 'OFF' ? 'HAZARD' : ui.audio.hazardLabel,
+  };
+  for (const btn of audioButtons) {
+    const label = audioLabels[btn.id] ?? btn.label;
+    const forced =
+      (btn.id === 'audio_scene' && ui.audio.sceneLabel !== 'AUTO') ||
+      (btn.id === 'audio_mood' && ui.audio.moodLabel !== 'AUTO') ||
+      (btn.id === 'audio_hazard' && ui.audio.hazardLabel !== 'OFF');
+    drawRetroButton(ctx, btn.rect, {
+      fill: forced ? '#1b4a5e' : '#1b2c3d',
+      topEdge: forced ? PALETTE.textBlueOption : PALETTE.shieldCyan,
+      hovered: pointInRect(ui.pointerX, ui.pointerY, btn.rect),
+      shadowPx: 1,
+      outlinePx: 1,
+    });
+    drawPixelText(
+      ctx,
+      label,
+      btn.rect.x + Math.floor((btn.rect.w - measurePixelText(label)) / 2),
+      btn.rect.y + 3,
+      forced ? PALETTE.textBlueOption : PALETTE.textPrimary,
+      false,
+    );
+  }
   drawPixelText(ctx, '[ESC/F9] CLOSE & RESUME AIM', panel.x + 8, panel.y + panel.h - 10, PALETTE.textMuted, false);
 }
 
@@ -4783,6 +4877,7 @@ export function renderGameFrame(
 
   if (state.mode === 'hangar') {
     drawHangarScreen(ctx, state, ui);
+    drawAudioControls(ctx, state, ui);
     if (state.playtest.visible) {
       drawPlaytestDrawer(ctx, state, ui);
     }
@@ -4987,6 +5082,8 @@ export function renderGameFrame(
       drawDefeatModal(ctx, state, ui);
     }
   }
+
+  drawAudioControls(ctx, state, ui);
 
   // Layer 10: Collapsible F9 Playtest Drawer & crisp targeting reticle
   if (state.playtest.visible) {

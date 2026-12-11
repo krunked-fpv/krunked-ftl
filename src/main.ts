@@ -20,6 +20,8 @@ import {
   type GamepadLike,
 } from './app/inputGuard';
 import { getLoadedSpriteCount, loadAtlases } from './assets/atlasLoader';
+import { GameAudio, type AudioSnapshot } from './audio/gameAudio';
+import { AUDIO_LEVEL_MAX, type AudioLevel } from './audio/settings';
 import {
   DISPLAY_CONTRACT,
   PLAYTEST_DRAWER_HOTKEY,
@@ -61,6 +63,7 @@ import {
   getSurrenderModalLayout,
   getVictoryModalRects,
   getWeaponTrayRects,
+  hitTestAudioControl,
   hitTestDoor,
   hitTestMindControlTarget,
   hitTestPlayerCrewOnDeck,
@@ -102,6 +105,7 @@ interface IronVectorDebugHandle {
     readonly lastAlpha: number;
     readonly renderFrameCount: number;
     readonly renderFrame: InterpolatedRenderFrameSample;
+    readonly audio: AudioSnapshot;
   };
   dispatch(command: Wave1Command): void;
   setFpsCap(cap: FpsCapOption): void;
@@ -146,6 +150,35 @@ function cycleFpsCap(current: FpsCapOption): FpsCapOption {
   const ladder = SIM_CLOCK.allowedFpsCaps;
   const idx = ladder.indexOf(current);
   return ladder[(idx + 1 + ladder.length) % ladder.length] ?? 'uncapped';
+}
+
+function createBrowserAudio(): GameAudio {
+  let storage: Storage | null = null;
+  try {
+    storage = window.localStorage;
+  } catch {
+    // Ignore restricted storage contexts.
+  }
+  return new GameAudio({
+    storage,
+    createContext: () => {
+      const Ctor =
+        window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      return Ctor ? new Ctor() : null;
+    },
+  });
+}
+
+/** Creates/resumes audio only from gestures the browser counts as activation, so autoplay policy never warns. */
+function installAudioUnlock(audio: GameAudio): void {
+  const unlock = (): void => {
+    if (navigator.userActivation?.hasBeenActive === false) return;
+    audio.unlock();
+  };
+  for (const type of ['pointerdown', 'pointerup', 'touchend', 'keydown'] as const) {
+    window.addEventListener(type, unlock, { capture: true, passive: true });
+  }
+  document.addEventListener('visibilitychange', () => audio.setHidden(document.hidden));
 }
 
 function readConnectedGamepads(): readonly (GamepadLike | null)[] {
@@ -215,6 +248,8 @@ function bootstrap(): void {
   let uiDirty = true;
   let lastRenderSample: InterpolatedRenderFrameSample = sampleInterpolatedRenderState(state, 1);
   const commandQueue: Wave1Command[] = [];
+  const audio = createBrowserAudio();
+  installAudioUnlock(audio);
   canvas.dataset.fpsCap = String(fpsCap);
 
   const setFpsCap = (cap: FpsCapOption): void => {
@@ -239,7 +274,16 @@ function bootstrap(): void {
     simHz,
     fpsCap,
     inputMode: guard.inputMode,
+    audio: audio.getHudState(),
   });
+
+  /** Advances the sim and lets the audio director hear exactly what changed. */
+  const advanceSim = (commands: readonly Wave1Command[], advance: boolean): void => {
+    const prev = state;
+    const result = stepSim(prev, commands, advance);
+    state = result.state;
+    audio.onSimStep(prev, state, result.events, commands);
+  };
 
   const refreshHoverTargets = (): void => {
     if (state.playtest.visible || !guard.pointerInside) {
@@ -315,7 +359,7 @@ function bootstrap(): void {
       return;
     }
     const wasDrawerVisible = state.playtest.visible;
-    state = stepSim(state, [cmd], false).state;
+    advanceSim([cmd], false);
     flushDrawerTransition(wasDrawerVisible);
     refreshHoverTargets();
     applyCursorStyle();
@@ -367,6 +411,7 @@ function bootstrap(): void {
   };
 
   const handlePlaytestButton = (id: PlaytestDrawerButtonId): void => {
+    uiDirty = true;
     if (id.startsWith('ship:')) {
       dispatchImmediate({ type: 'debug_switch_ship', shipId: id.slice(5) });
       return;
@@ -493,6 +538,25 @@ function bootstrap(): void {
       case 'hit_planes':
         dispatchImmediate({ type: 'debug', action: { type: 'toggle_flag', flag: 'showHitPlanes' } });
         break;
+      case 'audio_music':
+        audio.setLevel('music', ((audio.getHudState().musicLevel + 1) % (AUDIO_LEVEL_MAX + 1)) as AudioLevel);
+        break;
+      case 'audio_sfx':
+        audio.setLevel('sfx', ((audio.getHudState().sfxLevel + 1) % (AUDIO_LEVEL_MAX + 1)) as AudioLevel);
+        audio.play('store_purchase');
+        break;
+      case 'audio_scene':
+        audio.debugCycleScene();
+        break;
+      case 'audio_mood':
+        audio.debugCycleMood();
+        break;
+      case 'audio_next_sfx':
+        audio.debugPlayNextSfx();
+        break;
+      case 'audio_hazard':
+        audio.debugToggleHazards();
+        break;
       case 'close':
         dispatchImmediate({ type: 'debug', action: { type: 'toggle_drawer' } });
         break;
@@ -547,6 +611,16 @@ function bootstrap(): void {
         }
       }
       if (pointInRect(pt.x, pt.y, drawer.panel)) return;
+    }
+
+    // 1A. Music / SFX chips (hangar header or top bar)
+    const audioHit = isRight ? null : hitTestAudioControl(state.mode, pt.x, pt.y);
+    if (audioHit) {
+      if (audioHit.level === null) audio.toggleMute(audioHit.channel);
+      else audio.setLevel(audioHit.channel, audioHit.level);
+      if (audioHit.channel === 'sfx') audio.play('power_up');
+      uiDirty = true;
+      return;
     }
 
     // 1B. Pre-run 7-ship Hangar select screen
@@ -982,6 +1056,14 @@ function bootstrap(): void {
       dispatchImmediate({ type: 'debug', action: { type: 'toggle_drawer' } });
       return;
     }
+    if (ev.key.toLowerCase() === 'm' && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+      if (!ev.repeat) {
+        if (ev.shiftKey) audio.toggleMute('music');
+        else audio.toggleMasterMute();
+        uiDirty = true;
+      }
+      return;
+    }
     if (state.mode === 'hangar' && !state.playtest.visible) {
       const lowerH = ev.key.toLowerCase();
       if (ev.key === 'ArrowLeft' || lowerH === 'a') {
@@ -1112,7 +1194,7 @@ function bootstrap(): void {
       triggerSelectedPrismLockdown();
     } else if (lower === 'v' && state.mode === 'combat') {
       dispatchImmediate({ type: 'toggle_global_autofire' });
-    } else if (lower === 'm') {
+    } else if (lower === 'j') {
       dispatchImmediate({ type: 'open_sector_map' });
     } else if (lower === 'h') {
       dispatchImmediate({ type: 'debug', action: { type: 'toggle_flag', flag: 'showHitPlanes' } });
@@ -1148,6 +1230,7 @@ function bootstrap(): void {
       lastAlpha,
       renderFrameCount,
       renderFrame: lastRenderSample,
+      audio: audio.getSnapshot(),
     }),
     dispatch: (command: Wave1Command) => {
       dispatchImmediate(command);
@@ -1201,13 +1284,13 @@ function bootstrap(): void {
     if (commandQueue.length > 0) {
       const batch = commandQueue.splice(0, commandQueue.length);
       const wasVisible = state.playtest.visible;
-      state = stepSim(state, batch, false).state;
+      advanceSim(batch, false);
       flushDrawerTransition(wasVisible);
       uiDirty = true;
     }
     let steppedTicks = 0;
     while (accumulator >= SIM_CLOCK.fixedDtSec) {
-      state = stepSim(state, [], true).state;
+      advanceSim([], true);
       accumulator -= SIM_CLOCK.fixedDtSec;
       ticksInWindow += 1;
       steppedTicks += 1;
@@ -1216,6 +1299,8 @@ function bootstrap(): void {
       refreshHoverTargets();
       applyCursorStyle();
     }
+
+    audio.onFrame(state);
 
     const dueForRender = consumeRenderBudget(framePacer, rawDelta * 1000, fpsCap, uiDirty);
     if (dueForRender) {

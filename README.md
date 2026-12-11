@@ -22,6 +22,11 @@ Wave 0 skeleton hotkeys:
 - `B` — toggle `standard` (`8x7`) vs `boss` (`10x8`) native `24x24` target grid proof
 - `F9` — toggle Wave 1 Playtest Drawer overlay contract
 
+Wave 4 audio & map hotkeys:
+- `M` — mute / unmute all audio (`Shift+M` — music only; hazard SFX stay audible)
+- `J` — open the sector map (moved from `M`)
+- Top-bar / hangar-header Music and SFX chips — click the icon to mute, click a bar to set the level (saved in `localStorage`)
+
 ---
 
 ## Repository Layout
@@ -35,6 +40,7 @@ Wave 0 skeleton hotkeys:
 | `src/contracts/contracts.test.ts` | Vitest contract tests for layout geometry, `VANGUARD_A_BLUEPRINT` connectivity, system parity tables, blue-option matcher rules, and atlas invariants | Yes |
 | `src/contracts/gateAudit.test.ts` | Vitest gate enforcement for `.krunked-gate.json` schema, `.gitignore` / tracked-file audit, `README.md` cold-boot completeness, `src/contracts/` & `src/sim/` purity boundaries, visual medium DOM guards, clean-room IP-firewall scan, and full `parityCatalog.ts` validation | Yes |
 | `src/render/pixelFont.ts` | Zero-antialiasing `3x5` integer bitmap HUD font | Yes |
+| `src/audio/` | Procedural WebAudio soundtrack, tactical/hazard SFX, persisted volume settings, and `audio.test.ts` | Yes |
 | `src/main.ts` | Minimal Wave 0 `640x360` skeleton renderer + HUD bevel & `hitPlaneX` grid proof | Yes |
 | `.krunked-gate.json` | Gate-Watch verification config (`npmScripts`: `typecheck`, `test`, `build`; strictly no `version` key) | Yes |
 | `.gitignore` | Foundry IP-firewall ignores (`*.md` except `!README.md`, `.*-assets/`, raw archives/binaries, QA artifacts, secrets) | Yes |
@@ -65,7 +71,7 @@ Planned Wave 1+ layering strictly isolates deterministic simulation from renderi
 1. `src/contracts/` (frozen) — shared immutable types, integer HUD layout geometry, numeric parity tables (`parityCatalog.ts`), starter hull blueprints, `SPRITE_SLOTS`, and pure query helpers (`computeIntegerScale`, `interpolateCoord`, `matchBlueOption`).
 2. `src/sim/` (pure headless TS, zero DOM imports) — seeded PRNG, fixed `60 Hz` reducer consuming `SimCommand`, instant reactor/battery power graph, atmosphere/venting/door/fire/breach solver, crew A* movement & boarding/teleporter/MC state machine, weapon charge/volley-sync/beam corner-slicer, bow-crossing `hitPlaneX` projectile resolver, hazards, enemy AI, 3-phase Sovereign Dreadnought controller, sector map + pursuit projector, blue-option event engine, store/upgrades.
 3. `src/render/` (stateless Canvas 2D) — consumes immutable `CombatRenderSnapshot` + `alpha`, blits `1x` integer raster sprites from `SPRITE_SLOTS`, renders native pixel sector map (jump-radius ring + multi-jump pursuit preview), beveled chrome, visible enemy ready-lights, and `F9` Playtest Drawer.
-4. `src/audio/` — procedural chiptune/industrial SFX queue driven by emitted sim events.
+4. `src/audio/` — 100% procedural WebAudio, zero audio files. The pure `director.ts` maps consecutive sim states + events to a music directive, hazard levels, and SFX cues; `musicEngine.ts` is the tempo-locked seven-stem Explore/Battle sequencer over the `score.ts` biome harmonies; `sfxEngine.ts` holds the SFX recipes, polyphony caps, and hazard loops; `gameAudio.ts` is the gesture-unlocked facade. Audio never feeds back into the simulation.
 5. `src/app/` — `requestAnimationFrame` loop, FPS cap limiter, keyboard/pointer adapter (`Space`, `1..4`, `Ctrl+Click` per-weapon autofire, Volley-Sync link, Battle-Station Save/Recall, `F9`).
 
 ### 1. Strict Purity Boundary (Gate-Enforced)

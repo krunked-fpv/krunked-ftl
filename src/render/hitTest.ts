@@ -19,6 +19,7 @@ import {
   type SpeciesId,
   type SystemId,
 } from '../contracts';
+import type { AudioChannel, AudioLevel } from '../audio/settings';
 import {
   PLAYER_HULL_POOL,
   getDoorAnchorPx,
@@ -92,6 +93,45 @@ export function getSpeedChipRects(): readonly { readonly id: 'pause' | ActiveSim
     label: d.label,
     rect: { x: sp.x + 5 + idx * 18, y: sp.y + 13, w: 17, h: 12 },
   }));
+}
+
+export interface AudioControlChip {
+  readonly channel: AudioChannel;
+  readonly rect: PixelRect;
+  /** One column per volume level 1..4; everything left of them is the mute icon. */
+  readonly pips: readonly { readonly level: AudioLevel; readonly rect: PixelRect }[];
+}
+
+/** Music / SFX chips: stacked beside the scrap counter in-run, side by side in the hangar header. */
+export function getAudioControlChips(mode: SimState['mode']): readonly AudioControlChip[] {
+  const w = 25;
+  const h = 11;
+  const pipPitch = 4;
+  const iconW = w - 4 * pipPitch - 1;
+  const sp = HUD_LAYOUT.topSections.scrapPanel;
+  const at = (channel: AudioChannel, x: number, y: number): AudioControlChip => ({
+    channel,
+    rect: { x, y, w, h },
+    pips: ([1, 2, 3, 4] as const).map((level, i) => ({ level, rect: { x: x + iconW + i * pipPitch, y, w: pipPitch, h } })),
+  });
+  return mode === 'hangar'
+    ? [at('music', 438, 8), at('sfx', 467, 8)]
+    : [at('music', sp.x + 38, sp.y + 3), at('sfx', sp.x + 38, sp.y + 16)];
+}
+
+/** `level === null` means the mute icon. */
+export function hitTestAudioControl(
+  mode: SimState['mode'],
+  px: number,
+  py: number,
+): { readonly channel: AudioChannel; readonly level: AudioLevel | null } | null {
+  for (const chip of getAudioControlChips(mode)) {
+    if (!pointInRect(px, py, chip.rect)) continue;
+    // The 1px right bevel belongs to the last pip
+    const pip = [...chip.pips].reverse().find((p) => px >= p.rect.x);
+    return { channel: chip.channel, level: pip?.level ?? null };
+  }
+  return null;
 }
 
 export function getJumpButtonRect(): PixelRect {
@@ -578,6 +618,12 @@ export type PlaytestDrawerButtonId =
   | 'next_battle'
   | 'open_store'
   | 'hit_planes'
+  | 'audio_music'
+  | 'audio_sfx'
+  | 'audio_scene'
+  | 'audio_mood'
+  | 'audio_next_sfx'
+  | 'audio_hazard'
   | 'close'
   | `ship:${string}`
   | `species:${SpeciesId}`;
@@ -594,6 +640,7 @@ export function getPlaytestDrawerLayout(): {
   readonly eventButtons: readonly LabeledButtonRect<PlaytestDrawerButtonId>[];
   readonly tacticalButtons: readonly LabeledButtonRect<PlaytestDrawerButtonId>[];
   readonly sandboxButtons: readonly LabeledButtonRect<PlaytestDrawerButtonId>[];
+  readonly audioButtons: readonly LabeledButtonRect<PlaytestDrawerButtonId>[];
   readonly buttons: readonly LabeledButtonRect<PlaytestDrawerButtonId>[];
 } {
   const panel: PixelRect = { x: 354, y: 40, w: 282, h: 256 };
@@ -721,10 +768,25 @@ export function getPlaytestDrawerLayout(): {
     label: s.label,
     rect: {
       x: panel.x + 8 + (i % 2) * (halfW + 6),
-      y: panel.y + 172 + Math.floor(i / 2) * 13,
+      y: panel.y + 172 + Math.floor(i / 2) * 11,
       w: halfW,
-      h: 11,
+      h: 10,
     },
+  }));
+
+  // Wave 4: Music/SFX volume, forced scene & biome mood, SFX audition, hazard loop audition (1x6 row)
+  const audioSpecs: readonly { readonly id: PlaytestDrawerButtonId; readonly label: string }[] = [
+    { id: 'audio_music', label: 'MUSIC' },
+    { id: 'audio_sfx', label: 'SFX' },
+    { id: 'audio_scene', label: 'SCENE' },
+    { id: 'audio_mood', label: 'MOOD' },
+    { id: 'audio_next_sfx', label: 'NEXT SFX' },
+    { id: 'audio_hazard', label: 'HAZARD' },
+  ];
+  const audioButtons = audioSpecs.map((s, i) => ({
+    id: s.id,
+    label: s.label,
+    rect: { x: panel.x + 8 + i * (hzW + hzGap), y: panel.y + 234, w: hzW, h: 10 },
   }));
 
   const buttons: LabeledButtonRect<PlaytestDrawerButtonId>[] = [
@@ -737,6 +799,7 @@ export function getPlaytestDrawerLayout(): {
     ...eventButtons,
     ...tacticalButtons,
     ...sandboxButtons,
+    ...audioButtons,
   ];
   return {
     panel,
@@ -750,6 +813,7 @@ export function getPlaytestDrawerLayout(): {
     eventButtons,
     tacticalButtons,
     sandboxButtons,
+    audioButtons,
     buttons,
   };
 }
