@@ -23,10 +23,16 @@ import {
   computeIntegerScale,
   interpolateCoord,
   type ActiveSimSpeed,
+  type FpsCapOption,
   type Point2,
   type SpeciesId,
 } from './contracts';
-import { renderGameFrame, type RenderUiOverlayState } from './render/atlasRenderer';
+import {
+  renderGameFrame,
+  sampleInterpolatedRenderState,
+  type InterpolatedRenderFrameSample,
+  type RenderUiOverlayState,
+} from './render/atlasRenderer';
 import {
   getActiveSystemColumnRects,
   getAirlockControlRects,
@@ -37,6 +43,7 @@ import {
   getDefeatModalRects,
   getDroneTrayRects,
   getEventModalLayout,
+  getFpsCapChipRect,
   getHangarScreenLayout,
   getJumpButtonRect,
   getPlaytestDrawerLayout,
@@ -86,8 +93,13 @@ interface IronVectorDebugHandle {
     readonly cssHeight: number;
     readonly integerScale: number;
     readonly hiScale: number;
+    readonly fpsCap: FpsCapOption;
+    readonly lastAlpha: number;
+    readonly renderFrameCount: number;
+    readonly renderFrame: InterpolatedRenderFrameSample;
   };
   dispatch(command: Wave1Command): void;
+  setFpsCap(cap: FpsCapOption): void;
   stepTicks(count: number): void;
   pollGamepads(): { readonly dx: number; readonly dy: number; readonly active: boolean };
 }
@@ -99,6 +111,37 @@ declare global {
 }
 
 const SPEED_LADDER: readonly ActiveSimSpeed[] = [0.5, 1, 2];
+const FPS_CAP_STORAGE_KEY = 'iron_vector_fps_cap';
+
+function loadInitialFpsCap(): FpsCapOption {
+  try {
+    const raw = window.localStorage.getItem(FPS_CAP_STORAGE_KEY);
+    if (raw === 'uncapped') return 'uncapped';
+    if (raw !== null) {
+      const parsed = Number(raw);
+      if ((SIM_CLOCK.allowedFpsCaps as readonly (number | string)[]).includes(parsed)) {
+        return parsed as FpsCapOption;
+      }
+    }
+  } catch {
+    // Ignore restricted storage contexts.
+  }
+  return 'uncapped';
+}
+
+function saveFpsCap(cap: FpsCapOption): void {
+  try {
+    window.localStorage.setItem(FPS_CAP_STORAGE_KEY, String(cap));
+  } catch {
+    // Ignore restricted storage contexts.
+  }
+}
+
+function cycleFpsCap(current: FpsCapOption): FpsCapOption {
+  const ladder = SIM_CLOCK.allowedFpsCaps;
+  const idx = ladder.indexOf(current);
+  return ladder[(idx + 1 + ladder.length) % ladder.length] ?? 'uncapped';
+}
 
 function readConnectedGamepads(): readonly (GamepadLike | null)[] {
   if (typeof navigator === 'undefined' || typeof navigator.getGamepads !== 'function') {
@@ -157,11 +200,24 @@ function bootstrap(): void {
   let hoveredDoorId: number | null = null;
   let renderFps = 60;
   let simHz: number = SIM_CLOCK.tickHz;
+  let fpsCap: FpsCapOption = loadInitialFpsCap();
   let framesInWindow = 0;
   let ticksInWindow = 0;
+  let renderFrameCount = 0;
   let telemetryStartMs = performance.now();
   let lastAlpha = 1;
+  let uiDirty = true;
+  let lastRenderSample: InterpolatedRenderFrameSample = sampleInterpolatedRenderState(state, 1);
   const commandQueue: Wave1Command[] = [];
+  canvas.dataset.fpsCap = String(fpsCap);
+
+  const setFpsCap = (cap: FpsCapOption): void => {
+    if (!(SIM_CLOCK.allowedFpsCaps as readonly (number | string)[]).includes(cap)) return;
+    fpsCap = cap;
+    canvas.dataset.fpsCap = String(cap);
+    saveFpsCap(cap);
+    uiDirty = true;
+  };
 
   const getUiState = (): RenderUiOverlayState => ({
     pointerX: guard.pointerX,
@@ -174,6 +230,7 @@ function bootstrap(): void {
     beamDragStart,
     renderFps,
     simHz,
+    fpsCap,
     inputMode: guard.inputMode,
   });
 
@@ -246,11 +303,16 @@ function bootstrap(): void {
   };
 
   const dispatchImmediate = (cmd: Wave1Command): void => {
+    if (cmd.type === 'debug' && cmd.action.type === 'set_fps_cap') {
+      setFpsCap(cmd.action.cap);
+      return;
+    }
     const wasDrawerVisible = state.playtest.visible;
     state = stepSim(state, [cmd], false).state;
     flushDrawerTransition(wasDrawerVisible);
     refreshHoverTargets();
     applyCursorStyle();
+    uiDirty = true;
   };
 
   const clientToLogical = (clientX: number, clientY: number): Point2 => {
@@ -309,6 +371,9 @@ function bootstrap(): void {
     switch (id) {
       case 'open_hangar':
         dispatchImmediate({ type: 'open_hangar' });
+        break;
+      case 'fps_cap':
+        setFpsCap(cycleFpsCap(fpsCap));
         break;
       case 'boss_sec8_map':
         dispatchImmediate({ type: 'debug_warp_sector8_citadel' });
@@ -439,6 +504,7 @@ function bootstrap(): void {
     }
     refreshHoverTargets();
     applyCursorStyle();
+    uiDirty = true;
   };
 
   canvas.addEventListener('pointermove', (ev) => handlePointerMove(ev.clientX, ev.clientY));
@@ -448,6 +514,7 @@ function bootstrap(): void {
     hoveredEnemyRoomId = null;
     hoveredPlayerRoomId = null;
     hoveredDoorId = null;
+    uiDirty = true;
   });
 
   canvas.addEventListener('contextmenu', (ev) => {
@@ -493,6 +560,10 @@ function bootstrap(): void {
         cycleHangarShip(1);
         return;
       }
+      if (pointInRect(pt.x, pt.y, hangar.fpsButton)) {
+        setFpsCap(cycleFpsCap(fpsCap));
+        return;
+      }
       if (pointInRect(pt.x, pt.y, hangar.launchButton)) {
         dispatchImmediate({ type: 'launch_hangar_ship' });
         return;
@@ -500,8 +571,12 @@ function bootstrap(): void {
       return;
     }
 
-    // 2. Top bar speed & jump buttons (always accessible)
+    // 2. Top bar speed, FPS cap cycle & jump buttons (always accessible)
     if (!isRight) {
+      if (pointInRect(pt.x, pt.y, getFpsCapChipRect())) {
+        setFpsCap(cycleFpsCap(fpsCap));
+        return;
+      }
       for (const chip of getSpeedChipRects()) {
         if (pointInRect(pt.x, pt.y, chip.rect)) {
           dispatchImmediate(chip.id === 'pause' ? { type: 'toggle_pause' } : { type: 'set_speed', speed: chip.id });
@@ -824,6 +899,7 @@ function bootstrap(): void {
           if (slot && getWeaponBlueprint(slot.blueprintId).family === 'beam') {
             beamDragStart = pt;
             state = { ...state, selectedWeaponSlot: slotIdx };
+            uiDirty = true;
             return;
           }
           dispatchImmediate({ type: 'target_weapon', slotIndex: slotIdx, roomId: enemyRoomId });
@@ -888,6 +964,7 @@ function bootstrap(): void {
     draggingCrewIds = [];
     beamDragStart = null;
     applyCursorStyle();
+    uiDirty = true;
   };
 
   window.addEventListener('pointerup', (ev) => handlePointerUp(ev.clientX, ev.clientY));
@@ -1036,9 +1113,12 @@ function bootstrap(): void {
   });
 
   const render = (alpha: number): void => {
-    // Keep interpolation contract locked even on paused frames
-    lastAlpha = Math.round(interpolateCoord(0, 1000, alpha)) / 1000;
+    // Preserve full continuous sub-tick alpha inside [0, 1] while sprites quantize strictly to 640x360
+    lastAlpha = interpolateCoord(0, 1, alpha);
+    lastRenderSample = sampleInterpolatedRenderState(state, lastAlpha);
     renderGameFrame(ctx, state, getUiState(), lastAlpha);
+    renderFrameCount += 1;
+    uiDirty = false;
   };
 
   window.__IRON_VECTOR__ = {
@@ -1057,10 +1137,18 @@ function bootstrap(): void {
       cssHeight: currentScale.cssHeight,
       integerScale: currentScale.scale,
       hiScale: DISPLAY_CONTRACT.hiScale,
+      fpsCap,
+      lastAlpha,
+      renderFrameCount,
+      renderFrame: lastRenderSample,
     }),
     dispatch: (command: Wave1Command) => {
       dispatchImmediate(command);
-      render(1);
+      render(state.paused ? 1 : accumulator / SIM_CLOCK.fixedDtSec);
+    },
+    setFpsCap: (cap: FpsCapOption) => {
+      setFpsCap(cap);
+      render(state.paused ? 1 : accumulator / SIM_CLOCK.fixedDtSec);
     },
     stepTicks: (count: number) => {
       let remaining = Math.max(0, Math.min(7200, Math.trunc(count)));
@@ -1069,6 +1157,7 @@ function bootstrap(): void {
         state = stepSim(state, [{ type: 'debug', action: { type: 'step_ticks', count: chunk } }], false).state;
         remaining -= chunk;
       }
+      accumulator = 0;
       refreshHoverTargets();
       render(1);
     },
@@ -1084,6 +1173,7 @@ function bootstrap(): void {
   });
 
   let lastMs = performance.now();
+  let lastRenderMs = lastMs;
   let accumulator = 0;
 
   const frame = (nowMs: number): void => {
@@ -1097,6 +1187,7 @@ function bootstrap(): void {
       guard.pointerY = Math.max(0, Math.min(DISPLAY_CONTRACT.logicalHeight - 1, Math.round(guard.pointerY + padMove.dy * 220 * rawDelta)));
       guard.pointerInside = true;
       refreshHoverTargets();
+      uiDirty = true;
     }
 
     const speed = state.paused ? 0 : state.activeSpeed;
@@ -1106,14 +1197,28 @@ function bootstrap(): void {
       const wasVisible = state.playtest.visible;
       state = stepSim(state, batch, false).state;
       flushDrawerTransition(wasVisible);
+      uiDirty = true;
     }
+    let steppedTicks = 0;
     while (accumulator >= SIM_CLOCK.fixedDtSec) {
       state = stepSim(state, [], true).state;
       accumulator -= SIM_CLOCK.fixedDtSec;
       ticksInWindow += 1;
+      steppedTicks += 1;
+    }
+    if (steppedTicks > 0) {
+      refreshHoverTargets();
+      applyCursorStyle();
     }
 
-    framesInWindow += 1;
+    const minFrameMs = fpsCap === 'uncapped' ? 0 : 1000 / fpsCap - 0.35;
+    const dueForRender = fpsCap === 'uncapped' || uiDirty || nowMs - lastRenderMs >= minFrameMs;
+    if (dueForRender) {
+      lastRenderMs = nowMs;
+      framesInWindow += 1;
+      render(speed === 0 ? 1 : accumulator / SIM_CLOCK.fixedDtSec);
+    }
+
     const elapsedMs = nowMs - telemetryStartMs;
     if (elapsedMs >= 500) {
       renderFps = Math.max(1, Math.round((framesInWindow * 1000) / elapsedMs));
@@ -1123,7 +1228,6 @@ function bootstrap(): void {
       telemetryStartMs = nowMs;
     }
 
-    render(speed === 0 ? 1 : accumulator / SIM_CLOCK.fixedDtSec);
     requestAnimationFrame(frame);
   };
 

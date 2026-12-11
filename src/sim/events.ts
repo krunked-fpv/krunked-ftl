@@ -1114,7 +1114,7 @@ export function computeScaledScrap(
   if (tier === 'none') return { scrap: 0, rng };
   const idx = Math.max(0, Math.min(7, sectorIndex));
   const mid = SECTOR_ECONOMY_SPEC.scrapMidBySector[tier][idx] ?? 18;
-  const jitter = nextInt(rng, -2, 5);
+  const jitter = nextInt(rng, -3, 3);
   const mult = SECTOR_ECONOMY_SPEC.difficultyScrapMultiplier[difficulty];
   return {
     scrap: Math.max(6, Math.round((mid + jitter.value) * mult)),
@@ -1125,7 +1125,7 @@ export function computeScaledScrap(
 const CAPTIVE_SPECIES_POOL: readonly SpeciesId[] = ['vexil', 'chitin', 'basalt', 'aether', 'mycel', 'ferric', 'terran'];
 const CLEAN_CAPTIVE_CALLSIGNS: readonly string[] = ['Kael', 'Nori', 'Tarek', 'Bram', 'Lyra', 'Orin', 'Sable', 'Voss', 'Dax', 'Mina'];
 const DROP_WEAPON_POOL: readonly string[] = ['pulse_repeater_1', 'anvil_cannon_1', 'shrapnel_flak_1', 'arc_disruptor_2', 'phase_charge_1', 'cleaver_beam'];
-const DROP_DRONE_POOL: readonly string[] = ['combat_1', 'defense_1', 'sys_repair', 'beam_1', 'shield_1'];
+const DROP_DRONE_POOL: readonly string[] = ['combat_1', 'defense_1', 'sys_repair', 'beam_1', 'shield_overcharger'];
 
 export function pickCaptiveCallsign(rng: SimRngState): { readonly callsign: string; readonly rng: SimRngState } {
   const r = nextInt(rng, 0, CLEAN_CAPTIVE_CALLSIGNS.length - 1);
@@ -1159,9 +1159,9 @@ export function generateSurrenderOffer(
   initialRng: SimRngState,
 ): { readonly offer: SurrenderOfferState; readonly rng: SimRngState } {
   let rng = initialRng;
-  const sc = computeScaledScrap(isSlaver ? 'low' : 'medium', sectorIndex, difficulty, rng);
+  const sc = computeScaledScrap('low', sectorIndex, difficulty, rng);
   rng = sc.rng;
-  const ransom = computeScaledScrap('high', sectorIndex, difficulty, rng);
+  const ransom = computeScaledScrap('medium', sectorIndex, difficulty, rng);
   rng = ransom.rng;
   const fuel = nextInt(rng, 1, 3);
   rng = fuel.rng;
@@ -1186,7 +1186,7 @@ export function generateSurrenderOffer(
   } else {
     const gearRoll = nextInt(rng, 0, 99);
     rng = gearRoll.rng;
-    if (gearRoll.value < 25) {
+    if (gearRoll.value < 12) {
       const drop = pickBonusGearDrop(rng);
       rng = drop.rng;
       bonusWeaponId = drop.weaponId;
@@ -1222,7 +1222,7 @@ export function generateSurrenderOffer(
       bonusAugmentId,
       captiveSpecies,
       captiveCallsign,
-      ransomScrap: ransom.scrap + 6,
+      ransomScrap: ransom.scrap,
     },
     rng,
   };

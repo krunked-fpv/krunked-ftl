@@ -66,6 +66,7 @@ export interface ActiveDroneEntity {
   readonly blueprintId: string;
   readonly kind: 'orbital' | 'interior' | 'boarding_pod';
   readonly orbitTargetShip: ShipSide;
+  readonly prevAngleRad?: number;
   readonly angleRad: number;
   readonly aboardShip: ShipSide;
   readonly roomId: number;
@@ -168,6 +169,8 @@ export type VisualEffectKind =
 export interface VisualEffectState {
   readonly id: number;
   readonly kind: VisualEffectKind;
+  readonly prevX?: number;
+  readonly prevY?: number;
   readonly x: number;
   readonly y: number;
   readonly endX?: number;
@@ -176,6 +179,7 @@ export interface VisualEffectState {
   readonly flipX: boolean;
   readonly text: string;
   readonly color: string;
+  readonly prevAgeSec?: number;
   readonly ageSec: number;
   readonly durationSec: number;
 }
@@ -311,8 +315,12 @@ export interface SimState {
   readonly effects: readonly VisualEffectState[];
   readonly battleStations: BattleStationPreset;
   readonly playtest: PlaytestOverlayFlags;
+  readonly prevScreenShake?: Point2;
   readonly screenShake: Point2;
   readonly screenShakeTimerSec: number;
+  readonly beamPrevProgressById?: Readonly<Record<number, number>>;
+  readonly weaponPrevRecoil?: Readonly<Record<ShipSide, readonly number[]>>;
+  readonly hullRecoil?: Readonly<Record<ShipSide, { readonly prevX: number; readonly x: number }>>;
   readonly selectedCrewIds: readonly string[];
   readonly selectedWeaponSlot: number | null;
   readonly hangarShipId: string;

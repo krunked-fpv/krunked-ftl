@@ -28,10 +28,12 @@ import {
   SYSTEM_PARITY_TABLE,
   interpolateCoord,
   type CrewActionState,
+  type FpsCapOption,
   type PixelRect,
   type Point2,
   type RoomBlueprint,
   type ShipRenderSnapshot,
+  type ShipSide,
   type SpeciesId,
   type SystemId,
   type WeaponSlotState,
@@ -63,6 +65,8 @@ import {
   isBeaconIntelVisible,
   isFlagshipBlueprintId,
   isNebulaHazard,
+  segmentIntersectsRectClosed,
+  type ActiveDroneEntity,
   type HackingLinkState,
   type SimState,
   type VisualEffectState,
@@ -77,6 +81,7 @@ import {
   getDefeatModalRects,
   getDroneTrayRects,
   getEventModalLayout,
+  getFpsCapChipRect,
   getHangarScreenLayout,
   getJumpButtonRect,
   getPlaytestDrawerLayout,
@@ -105,7 +110,331 @@ export interface RenderUiOverlayState {
   readonly beamDragStart: Point2 | null;
   readonly renderFps: number;
   readonly simHz: number;
+  readonly fpsCap: FpsCapOption;
   readonly inputMode: 'mouse' | 'gamepad';
+}
+
+export interface InterpolatedPointSample {
+  readonly rawX: number;
+  readonly rawY: number;
+  readonly x: number;
+  readonly y: number;
+}
+
+export interface InterpolatedRenderFrameSample {
+  readonly tick: number;
+  readonly alpha: number;
+  readonly screenShake: InterpolatedPointSample;
+  readonly hullRecoil: Readonly<Record<ShipSide, { readonly rawX: number; readonly x: number }>>;
+  readonly projectiles: readonly (InterpolatedPointSample & {
+    readonly id: number;
+    readonly family: string;
+    readonly cosmeticOnly: boolean;
+  })[];
+  readonly beams: readonly {
+    readonly id: number;
+    readonly progress: number;
+    readonly tipRawX: number;
+    readonly tipRawY: number;
+    readonly tipX: number;
+    readonly tipY: number;
+  }[];
+  readonly drones: readonly (InterpolatedPointSample & {
+    readonly id: number;
+    readonly kind: ActiveDroneEntity['kind'];
+    readonly angleRad: number;
+  })[];
+  readonly hackingPods: readonly (InterpolatedPointSample & {
+    readonly side: ShipSide;
+    readonly phase: HackingLinkState['phase'];
+  })[];
+  readonly crew: readonly (InterpolatedPointSample & {
+    readonly id: string;
+    readonly side: ShipSide;
+    readonly action: CrewActionState;
+  })[];
+  readonly effects: readonly {
+    readonly id: number;
+    readonly kind: VisualEffectState['kind'];
+    readonly rawX: number;
+    readonly rawY: number;
+    readonly screenX: number;
+    readonly screenY: number;
+    readonly w: number;
+    readonly h: number;
+    readonly ageSec: number;
+    readonly textAlpha: number;
+    readonly outlineAlpha: number;
+  }[];
+}
+
+export function quantizeToGrid(value: number): number {
+  return Math.round(value) || 0;
+}
+
+export function interpolateAngleRad(prev: number, curr: number, alpha: number): number {
+  const clamped = alpha < 0 ? 0 : alpha > 1 ? 1 : alpha;
+  const tau = Math.PI * 2;
+  let delta = (curr - prev) % tau;
+  if (delta > Math.PI) delta -= tau;
+  if (delta < -Math.PI) delta += tau;
+  return prev + delta * clamped;
+}
+
+function formatFpsCapShort(cap: FpsCapOption): string {
+  return cap === 'uncapped' ? 'MAX' : String(cap);
+}
+
+export function getInterpolatedScreenShake(state: SimState, alpha: number): InterpolatedPointSample {
+  const prev = state.prevScreenShake ?? state.screenShake;
+  const rawX = interpolateCoord(prev.x, state.screenShake.x, alpha);
+  const rawY = interpolateCoord(prev.y, state.screenShake.y, alpha);
+  return { rawX, rawY, x: quantizeToGrid(rawX), y: quantizeToGrid(rawY) };
+}
+
+export function getInterpolatedHullRecoilX(
+  state: SimState,
+  side: ShipSide,
+  alpha: number,
+): { readonly rawX: number; readonly x: number } {
+  const entry = state.hullRecoil?.[side];
+  if (!entry) return { rawX: 0, x: 0 };
+  const rawX = interpolateCoord(entry.prevX, entry.x, alpha);
+  return { rawX, x: quantizeToGrid(rawX) };
+}
+
+function getInterpolatedWeaponRecoilShift(
+  state: SimState,
+  ship: ShipRenderSnapshot,
+  slot: WeaponSlotState,
+  facing: 1 | -1,
+  alpha: number,
+): number {
+  const prevRecoil = state.weaponPrevRecoil?.[ship.side]?.[slot.slotIndex] ?? slot.recoilFrame;
+  const interpRecoil = interpolateCoord(prevRecoil, slot.recoilFrame, alpha);
+  if (interpRecoil <= 0.05) return 0;
+  return quantizeToGrid(-facing * (interpRecoil / 3.2));
+}
+
+function getInterpolatedDronePose(
+  state: SimState,
+  drone: ActiveDroneEntity,
+  alpha: number,
+): InterpolatedPointSample & { readonly angleRad: number } {
+  if (drone.kind === 'orbital') {
+    const host = drone.orbitTargetShip === 'player' ? state.player : state.enemy;
+    const recoilDx = host ? getInterpolatedHullRecoilX(state, host.side, alpha).rawX : 0;
+    if (host && drone.prevAngleRad !== undefined && Math.abs(drone.angleRad - drone.prevAngleRad) > 1e-6) {
+      const dbp = getDroneBlueprint(drone.blueprintId);
+      const e = host.boundary.shieldEllipse;
+      const offensive = dbp.role === 'combat';
+      const rx = e.rx + (offensive ? 6 : 5);
+      const ry = e.ry + (offensive ? 5 : 4);
+      const angleRad = interpolateAngleRad(drone.prevAngleRad, drone.angleRad, alpha);
+      const rawX = Math.max(82, Math.min(624, e.cx + recoilDx + Math.cos(angleRad) * rx));
+      const rawY = e.cy + Math.sin(angleRad) * ry;
+      return { rawX, rawY, x: quantizeToGrid(rawX), y: quantizeToGrid(rawY), angleRad };
+    }
+    const rawX = Math.max(82, Math.min(624, interpolateCoord(drone.pos.prevX, drone.pos.x, alpha) + recoilDx));
+    const rawY = interpolateCoord(drone.pos.prevY, drone.pos.y, alpha);
+    return { rawX, rawY, x: quantizeToGrid(rawX), y: quantizeToGrid(rawY), angleRad: drone.angleRad };
+  }
+  const rawX = interpolateCoord(drone.pos.prevX, drone.pos.x, alpha);
+  const rawY = interpolateCoord(drone.pos.prevY, drone.pos.y, alpha);
+  return { rawX, rawY, x: quantizeToGrid(rawX), y: quantizeToGrid(rawY), angleRad: drone.angleRad };
+}
+
+export function computeClampedCalloutRect(
+  rawCenterX: number,
+  rawTopY: number,
+  labelW: number,
+  labelH: number,
+  isBossEncounter: boolean,
+  shakeX: number = 0,
+  shakeY: number = 0,
+): {
+  readonly x: number;
+  readonly y: number;
+  readonly screenX: number;
+  readonly screenY: number;
+  readonly w: number;
+  readonly h: number;
+} {
+  const pane = isBossEncounter ? HUD_LAYOUT.combatModes.boss : HUD_LAYOUT.combatModes.standard;
+  const padX = 6;
+  const minScreenX = HUD_LAYOUT.combatField.x + padX;
+  const maxScreenX = Math.max(minScreenX, DISPLAY_CONTRACT.logicalWidth - padX - labelW);
+  const desiredScreenLeft = quantizeToGrid(rawCenterX - Math.floor(labelW / 2)) + shakeX;
+  const screenX = Math.max(minScreenX, Math.min(maxScreenX, desiredScreenLeft));
+
+  const overlapsEnemyHeader =
+    screenX + labelW > pane.enemyHeader.x && screenX < pane.enemyHeader.x + pane.enemyHeader.w;
+  const minScreenY = overlapsEnemyHeader
+    ? pane.enemyHeader.y + pane.enemyHeader.h + 4
+    : HUD_LAYOUT.combatField.y + 6;
+  const maxScreenY = Math.max(minScreenY, HUD_LAYOUT.bottomBar.y - 6 - labelH);
+  const desiredScreenTop = quantizeToGrid(rawTopY) + shakeY;
+  const screenY = Math.max(minScreenY, Math.min(maxScreenY, desiredScreenTop));
+
+  return {
+    x: screenX - shakeX,
+    y: screenY - shakeY,
+    screenX,
+    screenY,
+    w: labelW,
+    h: labelH,
+  };
+}
+
+/**
+ * Keeps world-space callout labels crisp while readable, then eases the drop-shadow
+ * outline down into the `0.35..0.50` band before fading smoothly to zero with zero pop.
+ */
+export function computeCalloutAlphas(progressRatio: number): {
+  readonly textAlpha: number;
+  readonly outlineAlpha: number;
+  readonly shadowRelativeAlpha: number;
+} {
+  const r = Math.max(0, Math.min(1, progressRatio));
+  if (r <= 0.55) {
+    return { textAlpha: 1, outlineAlpha: 1, shadowRelativeAlpha: 1 };
+  }
+  if (r <= 0.70) {
+    const k = (r - 0.55) / 0.15;
+    const textAlpha = 1 - 0.10 * k;
+    const outlineAlpha = 1 - 0.58 * k;
+    return { textAlpha, outlineAlpha, shadowRelativeAlpha: outlineAlpha / textAlpha };
+  }
+  const rem = (1 - r) / 0.30;
+  const textAlpha = 0.90 * rem;
+  const outlineAlpha = 0.42 * rem;
+  return {
+    textAlpha,
+    outlineAlpha,
+    shadowRelativeAlpha: textAlpha > 0.001 ? outlineAlpha / textAlpha : 0,
+  };
+}
+
+export function sampleInterpolatedRenderState(
+  state: SimState,
+  alpha: number,
+): InterpolatedRenderFrameSample {
+  const clamped = alpha < 0 ? 0 : alpha > 1 ? 1 : alpha;
+  const screenShake = getInterpolatedScreenShake(state, clamped);
+  const playerRecoil = getInterpolatedHullRecoilX(state, 'player', clamped);
+  const enemyRecoil = getInterpolatedHullRecoilX(state, 'enemy', clamped);
+  const projectiles = state.projectiles.map((p) => {
+    const rawX = interpolateCoord(p.pos.prevX, p.pos.x, clamped);
+    const rawY = interpolateCoord(p.pos.prevY, p.pos.y, clamped);
+    return {
+      id: p.id,
+      family: p.family,
+      cosmeticOnly: p.cosmeticOnly,
+      rawX,
+      rawY,
+      x: quantizeToGrid(rawX),
+      y: quantizeToGrid(rawY),
+    };
+  });
+  const beams = state.beams.map((b) => {
+    const prevProg = state.beamPrevProgressById?.[b.id] ?? b.progress;
+    const progress = interpolateCoord(prevProg, b.progress, clamped);
+    const targetShift = b.targetSide === 'player' ? playerRecoil.x : enemyRecoil.x;
+    const tipRawX = targetShift + b.startPoint.x + (b.endPoint.x - b.startPoint.x) * progress;
+    const tipRawY = b.startPoint.y + (b.endPoint.y - b.startPoint.y) * progress;
+    return {
+      id: b.id,
+      progress,
+      tipRawX,
+      tipRawY,
+      tipX: quantizeToGrid(tipRawX),
+      tipY: quantizeToGrid(tipRawY),
+    };
+  });
+  const drones = state.activeDrones.map((d) => {
+    const pose = getInterpolatedDronePose(state, d, clamped);
+    return {
+      id: d.id,
+      kind: d.kind,
+      rawX: pose.rawX,
+      rawY: pose.rawY,
+      x: pose.x,
+      y: pose.y,
+      angleRad: pose.angleRad,
+    };
+  });
+  const hackingPods: (InterpolatedPointSample & {
+    readonly side: ShipSide;
+    readonly phase: HackingLinkState['phase'];
+  })[] = [];
+  for (const side of ['player', 'enemy'] as const) {
+    const link = state.hackingState[side];
+    if (!link) continue;
+    const rawX = interpolateCoord(link.pos.prevX, link.pos.x, clamped);
+    const rawY = interpolateCoord(link.pos.prevY, link.pos.y, clamped);
+    hackingPods.push({ side, phase: link.phase, rawX, rawY, x: quantizeToGrid(rawX), y: quantizeToGrid(rawY) });
+  }
+  const crew: (InterpolatedPointSample & {
+    readonly id: string;
+    readonly side: ShipSide;
+    readonly action: CrewActionState;
+  })[] = [];
+  for (const ship of [state.player, state.enemy]) {
+    if (!ship) continue;
+    const recoilDx = ship.side === 'player' ? playerRecoil.rawX : enemyRecoil.rawX;
+    for (const c of ship.crew) {
+      if (c.hp <= 0) continue;
+      const rawX = interpolateCoord(c.pos.prevX, c.pos.x, clamped) + recoilDx;
+      const rawY = interpolateCoord(c.pos.prevY, c.pos.y, clamped);
+      crew.push({ id: c.id, side: ship.side, action: c.action, rawX, rawY, x: quantizeToGrid(rawX), y: quantizeToGrid(rawY) });
+    }
+  }
+  const effects = state.effects.map((fx) => {
+    const rawX = interpolateCoord(fx.prevX ?? fx.x, fx.x, clamped);
+    const rawY = interpolateCoord(fx.prevY ?? fx.y, fx.y, clamped);
+    const ageSec = interpolateCoord(fx.prevAgeSec ?? fx.ageSec, fx.ageSec, clamped);
+    const ratio = Math.max(0, Math.min(0.999, ageSec / Math.max(0.01, fx.durationSec)));
+    const isCallout = fx.kind === 'miss' || fx.text.length > 0;
+    const missSprite = fx.kind === 'miss' ? getSprite('vfx_miss_callout') : undefined;
+    const labelW = missSprite ? missSprite.frameWidth : fx.text.length > 0 ? measurePixelText(fx.text) + 1 : 0;
+    const labelH = missSprite ? missSprite.frameHeight : fx.text.length > 0 ? 6 : 0;
+    const rect = isCallout
+      ? computeClampedCalloutRect(rawX, rawY, labelW, labelH, state.isBossEncounter, screenShake.x, screenShake.y)
+      : {
+          x: quantizeToGrid(rawX),
+          y: quantizeToGrid(rawY),
+          screenX: quantizeToGrid(rawX) + screenShake.x,
+          screenY: quantizeToGrid(rawY) + screenShake.y,
+          w: labelW,
+          h: labelH,
+        };
+    const alphas = isCallout ? computeCalloutAlphas(ratio) : { textAlpha: 1, outlineAlpha: 1, shadowRelativeAlpha: 1 };
+    return {
+      id: fx.id,
+      kind: fx.kind,
+      rawX,
+      rawY,
+      screenX: rect.screenX,
+      screenY: rect.screenY,
+      w: rect.w,
+      h: rect.h,
+      ageSec,
+      textAlpha: alphas.textAlpha,
+      outlineAlpha: alphas.outlineAlpha,
+    };
+  });
+  return {
+    tick: state.tick,
+    alpha: clamped,
+    screenShake,
+    hullRecoil: { player: playerRecoil, enemy: enemyRecoil },
+    projectiles,
+    beams,
+    drones,
+    hackingPods,
+    crew,
+    effects,
+  };
 }
 
 const SYSTEM_INDEX_MAP: Readonly<Record<SystemId, number>> = Object.fromEntries(
@@ -679,6 +1008,11 @@ function drawShip(
   const hullCy = oy + Math.floor(deckH / 2);
   const desiredFacing: 'right' | 'left' = ship.side === 'player' ? 'right' : 'left';
   const hullFlipX = shouldFlipXForFacing(bp.spriteSlotId, desiredFacing);
+  const hullRecoilDx = getInterpolatedHullRecoilX(state, ship.side, alpha).x;
+  ctx.save();
+  if (hullRecoilDx !== 0) {
+    ctx.translate(hullRecoilDx, 0);
+  }
 
   // Layer 2A: Thruster plumes
   const engines = ship.systems.find((s) => s.id === 'engines');
@@ -1025,12 +1359,22 @@ function drawShip(
       !state.playtest.visible;
 
     if (isHoveredPlayer) {
+      const rw = room.cols * tile;
+      const rh = room.rows * tile;
+      ctx.fillStyle = 'rgba(99, 226, 107, 0.12)';
+      ctx.fillRect(rxPx + 1, ryPx + 1, rw - 2, rh - 2);
       ctx.fillStyle = PALETTE.reactorGreen;
-      ctx.fillRect(rxPx + 1, ryPx + 1, room.cols * tile - 2, 1);
-      ctx.fillRect(rxPx + 1, ryPx + room.rows * tile - 2, room.cols * tile - 2, 1);
-      ctx.fillRect(rxPx + 1, ryPx + 1, 1, room.rows * tile - 2);
-      ctx.fillRect(rxPx + room.cols * tile - 2, ryPx + 1, 1, room.rows * tile - 2);
+      ctx.fillRect(rxPx + 1, ryPx + 1, rw - 2, 1);
+      ctx.fillRect(rxPx + 1, ryPx + rh - 2, rw - 2, 1);
+      ctx.fillRect(rxPx + 1, ryPx + 1, 1, rh - 2);
+      ctx.fillRect(rxPx + rw - 2, ryPx + 1, 1, rh - 2);
+      ctx.fillRect(rxPx + 2, ryPx + 2, 3, 1);
+      ctx.fillRect(rxPx + rw - 5, ryPx + 2, 3, 1);
+      ctx.fillRect(rxPx + 2, ryPx + rh - 3, 3, 1);
+      ctx.fillRect(rxPx + rw - 5, ryPx + rh - 3, 3, 1);
     } else if (isHoveredEnemy) {
+      const rw = room.cols * tile;
+      const rh = room.rows * tile;
       const col =
         state.activeTargetMode === 'hacking'
           ? PALETTE.volleyLinkViolet
@@ -1043,11 +1387,17 @@ function drawShip(
                 : state.selectedWeaponSlot !== null
                   ? PALETTE.readyHot
                   : PALETTE.autoFireGold;
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
+      ctx.fillRect(rxPx + 1, ryPx + 1, rw - 2, rh - 2);
       ctx.fillStyle = col;
-      ctx.fillRect(rxPx + 1, ryPx + 1, room.cols * tile - 2, 1);
-      ctx.fillRect(rxPx + 1, ryPx + room.rows * tile - 2, room.cols * tile - 2, 1);
-      ctx.fillRect(rxPx + 1, ryPx + 1, 1, room.rows * tile - 2);
-      ctx.fillRect(rxPx + room.cols * tile - 2, ryPx + 1, 1, room.rows * tile - 2);
+      ctx.fillRect(rxPx + 1, ryPx + 1, rw - 2, 1);
+      ctx.fillRect(rxPx + 1, ryPx + rh - 2, rw - 2, 1);
+      ctx.fillRect(rxPx + 1, ryPx + 1, 1, rh - 2);
+      ctx.fillRect(rxPx + rw - 2, ryPx + 1, 1, rh - 2);
+      ctx.fillRect(rxPx + 2, ryPx + 2, 3, 1);
+      ctx.fillRect(rxPx + rw - 5, ryPx + 2, 3, 1);
+      ctx.fillRect(rxPx + 2, ryPx + rh - 3, 3, 1);
+      ctx.fillRect(rxPx + rw - 5, ryPx + rh - 3, 3, 1);
     }
   }
 
@@ -1106,8 +1456,10 @@ function drawShip(
     }
   }
 
-  // Layer 5A: Crew (`20x24` calibrated species sheets, sorted by Y for clean foot overlap)
-  const sortedCrew = [...ship.crew].sort((a, b) => a.pos.y - b.pos.y);
+  // Layer 5A: Crew (`20x24` calibrated species sheets, sorted by interpolated Y for clean foot overlap)
+  const sortedCrew = [...ship.crew].sort(
+    (a, b) => interpolateCoord(a.pos.prevY, a.pos.y, alpha) - interpolateCoord(b.pos.prevY, b.pos.y, alpha),
+  );
   const selectedSet = new Set(state.selectedCrewIds);
   for (const member of sortedCrew) {
     if (member.hp <= 0) continue;
@@ -1116,8 +1468,8 @@ function drawShip(
       if (rm && !rm.crewVisibleToPlayer) continue;
     }
     const key = `crew_${member.species}_sheet`;
-    const cx = Math.round(interpolateCoord(member.pos.prevX, member.pos.x, alpha));
-    const cy = Math.round(interpolateCoord(member.pos.prevY, member.pos.y, alpha));
+    const cx = quantizeToGrid(interpolateCoord(member.pos.prevX, member.pos.x, alpha));
+    const cy = quantizeToGrid(interpolateCoord(member.pos.prevY, member.pos.y, alpha));
     const isSelected = member.owner === 'player' && selectedSet.has(member.id);
     const isMindControlled = member.mindControlledSec > 0;
     const isHostileMarker = isMindControlled || (member.owner === 'enemy' && ship.side === 'player');
@@ -1251,9 +1603,9 @@ function drawShip(
     if (!sprite || !hasSprite(wbp.spriteSlotId)) continue;
     const mnt = getHardpointMountPx(bp, ox, oy, slot.slotIndex);
     const flipX = shouldFlipXForFacing(wbp.spriteSlotId, desiredFacing);
-    const recoilShift = slot.recoilFrame > 0 ? -bp.facing * Math.ceil(slot.recoilFrame / 4) : 0;
-    const drawX = Math.round(mnt.x + recoilShift);
-    const drawY = Math.round(mnt.y);
+    const recoilShift = getInterpolatedWeaponRecoilShift(state, ship, slot, bp.facing, alpha);
+    const drawX = quantizeToGrid(mnt.x + recoilShift);
+    const drawY = quantizeToGrid(mnt.y);
     const frame = weaponFrameForSlot(slot, sprite.frames);
 
     // Armored pylon strut connecting turret mount base toward hull centerline (boss artillery bolts flush horizontally)
@@ -1351,6 +1703,7 @@ function drawShip(
     }
     drawPixelText(ctx, 'HITX', ship.side === 'player' ? planeX - 18 : planeX + 3, pane.y + 6, col);
   }
+  ctx.restore();
 }
 
 function drawOrbitalDronesAndHackingPods(
@@ -1361,9 +1714,9 @@ function drawOrbitalDronesAndHackingPods(
   // Orbital drones & in-flight boarding pods
   for (const drone of state.activeDrones) {
     if (drone.kind === 'interior') continue;
-    const rawDx = Math.round(interpolateCoord(drone.pos.prevX, drone.pos.x, alpha));
-    const dx = drone.kind === 'orbital' ? Math.max(82, Math.min(624, rawDx)) : rawDx;
-    const dy = Math.round(interpolateCoord(drone.pos.prevY, drone.pos.y, alpha));
+    const pose = getInterpolatedDronePose(state, drone, alpha);
+    const dx = pose.x;
+    const dy = pose.y;
     const dbp = getDroneBlueprint(drone.blueprintId);
     const desired: 'right' | 'left' = drone.facing === 'w' ? 'left' : 'right';
     if (drone.kind === 'boarding_pod') {
@@ -1396,13 +1749,15 @@ function drawOrbitalDronesAndHackingPods(
     }
     const tag = drone.isSurgeDrone ? 'SRG' : dbp.shortCode;
     const tw = measurePixelText(tag);
+    const tagX = Math.max(78, Math.min(DISPLAY_CONTRACT.logicalWidth - 6 - tw, dx - Math.floor(tw / 2)));
+    const tagY = Math.max(HUD_LAYOUT.combatField.y + 5, Math.min(HUD_LAYOUT.bottomBar.y - 12, dy + 8));
     ctx.fillStyle = 'rgba(0, 0, 0, 0.78)';
-    ctx.fillRect(dx - Math.floor(tw / 2) - 1, dy + 8, tw + 2, 7);
+    ctx.fillRect(tagX - 1, tagY, tw + 2, 7);
     drawPixelText(
       ctx,
       tag,
-      dx - Math.floor(tw / 2),
-      dy + 9,
+      tagX,
+      tagY + 1,
       drone.isSurgeDrone ? PALETTE.autoFireGold : drone.owner === 'player' ? PALETTE.shieldCyan : PALETTE.readyHot,
       false,
     );
@@ -1411,8 +1766,8 @@ function drawOrbitalDronesAndHackingPods(
   // Hacking pods (`drone_hacking_pod` — flight cone, latched arms, pulsing arc)
   const drawHackPod = (link: HackingLinkState | null, flipX: boolean): void => {
     if (!link || !hasSprite('drone_hacking_pod')) return;
-    const hx = Math.round(interpolateCoord(link.pos.prevX, link.pos.x, alpha));
-    const hy = Math.round(interpolateCoord(link.pos.prevY, link.pos.y, alpha));
+    const hx = quantizeToGrid(interpolateCoord(link.pos.prevX, link.pos.x, alpha));
+    const hy = quantizeToGrid(interpolateCoord(link.pos.prevY, link.pos.y, alpha));
     const frame =
       link.phase === 'in_flight'
         ? 0
@@ -1427,9 +1782,11 @@ function drawOrbitalDronesAndHackingPods(
     if (link.phase === 'pulsing' || link.phase === 'latched') {
       const lbl = link.phase === 'pulsing' ? 'HACK!' : 'LOCK';
       const lw = measurePixelText(lbl);
+      const lx = Math.max(78, Math.min(DISPLAY_CONTRACT.logicalWidth - 6 - lw, hx - Math.floor(lw / 2)));
+      const ly = Math.max(HUD_LAYOUT.combatField.y + 5, hy - 14);
       ctx.fillStyle = 'rgba(0, 0, 0, 0.85)';
-      ctx.fillRect(hx - Math.floor(lw / 2) - 1, hy - 14, lw + 2, 7);
-      drawPixelText(ctx, lbl, hx - Math.floor(lw / 2), hy - 13, PALETTE.volleyLinkViolet, false);
+      ctx.fillRect(lx - 1, ly, lw + 2, 7);
+      drawPixelText(ctx, lbl, lx, ly + 1, PALETTE.volleyLinkViolet, false);
     }
   };
   drawHackPod(state.hackingState.player, false);
@@ -1440,46 +1797,64 @@ function drawProjectilesBeamsAndEffects(
   ctx: CanvasRenderingContext2D,
   state: SimState,
   alpha: number,
+  shakeX: number,
+  shakeY: number,
 ): void {
   drawOrbitalDronesAndHackingPods(ctx, state, alpha);
 
-  // Active beam sweeps
+  // Active beam sweeps (sub-tick interpolated tip progress + coupled hull/turret recoil)
   for (const beam of state.beams) {
     const attacker = beam.sourceSide === 'player' ? state.player : state.enemy;
-    const beamSlot = attacker
+    const attackerBp = attacker ? getHullBlueprint(attacker.blueprintId) : null;
+    const beamSlotIdx = attacker
       ? Math.max(0, attacker.weapons.findIndex((w) => getWeaponBlueprint(w.blueprintId).family === 'beam'))
       : 0;
-    const muzzle: Point2 = attacker
-      ? getHardpointMuzzlePx(getHullBlueprint(attacker.blueprintId), attacker.originX, attacker.originY, beamSlot)
-      : { x: beam.sourceSide === 'player' ? 320 : 440, y: 150 };
-    const tipX = beam.startPoint.x + (beam.endPoint.x - beam.startPoint.x) * beam.progress;
-    const tipY = beam.startPoint.y + (beam.endPoint.y - beam.startPoint.y) * beam.progress;
+    const beamSlot = attacker?.weapons[beamSlotIdx];
+    const attackerRecoilX = attacker ? getInterpolatedHullRecoilX(state, attacker.side, alpha).x : 0;
+    const turretRecoilX =
+      attacker && attackerBp && beamSlot
+        ? getInterpolatedWeaponRecoilShift(state, attacker, beamSlot, attackerBp.facing, alpha)
+        : 0;
+    const rawMuzzle: Point2 =
+      attacker && attackerBp
+        ? getHardpointMuzzlePx(attackerBp, attacker.originX, attacker.originY, beamSlotIdx)
+        : { x: beam.sourceSide === 'player' ? 320 : 440, y: 150 };
+    const muzzleX = quantizeToGrid(rawMuzzle.x + attackerRecoilX + turretRecoilX);
+    const muzzleY = quantizeToGrid(rawMuzzle.y);
+    const targetRecoilX = getInterpolatedHullRecoilX(state, beam.targetSide, alpha).x;
+    const prevProg = state.beamPrevProgressById?.[beam.id] ?? beam.progress;
+    const interpProg = interpolateCoord(prevProg, beam.progress, alpha);
+    const startX = beam.startPoint.x + targetRecoilX;
+    const startY = beam.startPoint.y;
+    const tipX = startX + (beam.endPoint.x - beam.startPoint.x) * interpProg;
+    const tipY = startY + (beam.endPoint.y - beam.startPoint.y) * interpProg;
 
     // Drawn path scar along swept segment
-    drawPixelLine(ctx, beam.startPoint.x, beam.startPoint.y, tipX, tipY, '#7a1f16', 3);
-    drawPixelLine(ctx, beam.startPoint.x, beam.startPoint.y, tipX, tipY, '#ff6838', 1);
+    drawPixelLine(ctx, startX, startY, tipX, tipY, '#7a1f16', 3);
+    drawPixelLine(ctx, startX, startY, tipX, tipY, '#ff6838', 1);
     // Emitter beam ribbon from hull muzzle to active cutting tip
-    drawPixelLine(ctx, muzzle.x, muzzle.y, tipX, tipY, '#d93626', 5);
-    drawPixelLine(ctx, muzzle.x, muzzle.y, tipX, tipY, '#ff9d3b', 3);
-    drawPixelLine(ctx, muzzle.x, muzzle.y, tipX, tipY, '#fff6c7', 1);
+    drawPixelLine(ctx, muzzleX, muzzleY, tipX, tipY, '#d93626', 5);
+    drawPixelLine(ctx, muzzleX, muzzleY, tipX, tipY, '#ff9d3b', 3);
+    drawPixelLine(ctx, muzzleX, muzzleY, tipX, tipY, '#fff6c7', 1);
     // Cutting flash square
     ctx.fillStyle = '#ffffff';
-    ctx.fillRect(Math.round(tipX) - 2, Math.round(tipY) - 2, 5, 5);
+    ctx.fillRect(quantizeToGrid(tipX) - 2, quantizeToGrid(tipY) - 2, 5, 5);
   }
 
   // Teleporting bomb fuses
   for (const bomb of state.bombs) {
     if (hasSprite('proj_bomb_core')) {
+      const targetRecoilX = getInterpolatedHullRecoilX(state, bomb.targetSide, alpha).x;
       const ratio = 1 - bomb.fuseSec / Math.max(0.01, bomb.maxFuseSec);
       const frame = Math.min(5, Math.floor(ratio * 6));
-      drawSprite1x(ctx, 'proj_bomb_core', bomb.x, bomb.y, { frame });
+      drawSprite1x(ctx, 'proj_bomb_core', bomb.x + targetRecoilX, bomb.y, { frame });
     }
   }
 
   // In-flight projectiles snapped strictly to integer framebuffer coordinates
   for (const proj of state.projectiles) {
-    const px = Math.round(interpolateCoord(proj.pos.prevX, proj.pos.x, alpha));
-    const py = Math.round(interpolateCoord(proj.pos.prevY, proj.pos.y, alpha));
+    const px = quantizeToGrid(interpolateCoord(proj.pos.prevX, proj.pos.x, alpha));
+    const py = quantizeToGrid(interpolateCoord(proj.pos.prevY, proj.pos.y, alpha));
     if (!hasSprite(proj.spriteSlotId)) continue;
     const desired: 'right' | 'left' = proj.vx >= 0 ? 'right' : 'left';
     const flipX = shouldFlipXForFacing(proj.spriteSlotId, desired);
@@ -1500,16 +1875,26 @@ function drawProjectilesBeamsAndEffects(
     }
   }
 
-  // Timed explosions, shield hex ripples, ion sparks & pixel floating callouts
+  // Timed explosions, shield hex ripples, ion sparks & clamped floating pixel callouts
   for (const fx of state.effects) {
-    drawEffect(ctx, fx);
+    drawEffect(ctx, fx, alpha, state.isBossEncounter, shakeX, shakeY);
   }
 }
 
-function drawEffect(ctx: CanvasRenderingContext2D, fx: VisualEffectState): void {
-  const ratio = Math.max(0, Math.min(0.999, fx.ageSec / Math.max(0.01, fx.durationSec)));
-  const x = Math.round(fx.x);
-  const y = Math.round(fx.y);
+function drawEffect(
+  ctx: CanvasRenderingContext2D,
+  fx: VisualEffectState,
+  alpha: number,
+  isBossEncounter: boolean,
+  shakeX: number,
+  shakeY: number,
+): void {
+  const iAge = interpolateCoord(fx.prevAgeSec ?? fx.ageSec, fx.ageSec, alpha);
+  const ratio = Math.max(0, Math.min(0.999, iAge / Math.max(0.01, fx.durationSec)));
+  const rawX = interpolateCoord(fx.prevX ?? fx.x, fx.x, alpha);
+  const rawY = interpolateCoord(fx.prevY ?? fx.y, fx.y, alpha);
+  const x = quantizeToGrid(rawX);
+  const y = quantizeToGrid(rawY);
   if (fx.kind === 'shield_ripple' && hasSprite('vfx_shield_ripple')) {
     drawSprite1x(ctx, 'vfx_shield_ripple', x, y, { frame: Math.floor(ratio * 4), flipX: fx.flipX });
     return;
@@ -1532,12 +1917,25 @@ function drawEffect(ctx: CanvasRenderingContext2D, fx: VisualEffectState): void 
     return;
   }
   if (fx.kind === 'miss' && hasSprite('vfx_miss_callout')) {
-    drawSprite1x(ctx, 'vfx_miss_callout', x, y, { frame: 0 });
+    const sp = getSprite('vfx_miss_callout')!;
+    const rect = computeClampedCalloutRect(rawX, rawY, sp.frameWidth, sp.frameHeight, isBossEncounter, shakeX, shakeY);
+    const { textAlpha } = computeCalloutAlphas(ratio);
+    if (textAlpha <= 0.01) return;
+    ctx.save();
+    ctx.globalAlpha = textAlpha;
+    drawSprite1x(ctx, 'vfx_miss_callout', rect.x, rect.y, { frame: 0, useAnchor: false });
+    ctx.restore();
     return;
   }
   if (fx.text.length > 0) {
     const tw = measurePixelText(fx.text);
-    drawPixelText(ctx, fx.text, x - Math.floor(tw / 2), y, fx.color, true);
+    const rect = computeClampedCalloutRect(rawX, rawY, tw + 1, 6, isBossEncounter, shakeX, shakeY);
+    const { textAlpha, shadowRelativeAlpha } = computeCalloutAlphas(ratio);
+    if (textAlpha <= 0.01) return;
+    ctx.save();
+    ctx.globalAlpha = textAlpha;
+    drawPixelText(ctx, fx.text, rect.x, rect.y, fx.color, true, shadowRelativeAlpha);
+    ctx.restore();
   }
 }
 
@@ -1615,10 +2013,29 @@ function drawTopBar(ctx: CanvasRenderingContext2D, state: SimState, ui: RenderUi
     drawPixelText(ctx, String(state.scrap).padStart(4, '0'), s.scrapPanel.x + 6, s.scrapPanel.y + 17, PALETTE.autoFireGold);
   }
 
-  // Speed & tactical pause buttons
+  // Speed, FPS cap cycle (`30/60/90/120/MAX`), & tactical pause buttons
   drawBevelPanel(ctx, s.speedPanel);
-  const modeLabel = state.paused ? 'PAUSED' : `${state.activeSpeed}X RUN`;
-  drawPixelText(ctx, modeLabel, s.speedPanel.x + 6, s.speedPanel.y + 5, state.paused ? PALETTE.hullWarn : PALETTE.reactorGreen);
+  const modeLabel = state.paused ? 'PAUSED' : state.activeSpeed === 0.5 ? '.5X RUN' : `${state.activeSpeed}X RUN`;
+  drawPixelText(ctx, modeLabel, s.speedPanel.x + 5, s.speedPanel.y + 5, state.paused ? PALETTE.hullWarn : PALETTE.reactorGreen);
+  const fpsRect = getFpsCapChipRect();
+  const fpsHovered = pointInRect(ui.pointerX, ui.pointerY, fpsRect);
+  const isHighCap = ui.fpsCap === 'uncapped' || ui.fpsCap >= 90;
+  drawRetroButton(ctx, fpsRect, {
+    fill: isHighCap ? '#1b3545' : '#252d3a',
+    topEdge: isHighCap ? PALETTE.shieldCyan : PALETTE.ironLight,
+    hovered: fpsHovered,
+    shadowPx: 1,
+    outlinePx: 1,
+  });
+  const fpsLbl = `FPS:${formatFpsCapShort(ui.fpsCap)}`;
+  drawPixelText(
+    ctx,
+    fpsLbl,
+    fpsRect.x + Math.floor((fpsRect.w - measurePixelText(fpsLbl)) / 2),
+    fpsRect.y + 2,
+    isHighCap ? PALETTE.textBlueOption : PALETTE.textPrimary,
+    false,
+  );
   for (const chip of getSpeedChipRects()) {
     const active =
       (chip.id === 'pause' && state.paused) ||
@@ -3632,7 +4049,7 @@ function drawHangarScreen(ctx: CanvasRenderingContext2D, state: SimState, ui: Re
     })),
   };
   const emptyUi: RenderUiOverlayState = { ...ui, hoveredPlayerRoomId: null, hoveredEnemyRoomId: null, hoveredDoorId: null };
-  drawShip(ctx, shiftedPlayer, { ...state, selectedCrewIds: [], activeDrones: [] }, emptyUi, 1);
+  drawShip(ctx, shiftedPlayer, { ...state, selectedCrewIds: [], activeDrones: [], hullRecoil: undefined, weaponPrevRecoil: undefined }, emptyUi, 1);
 
   drawPixelText(ctx, `BAY 0${PLAYER_HULL_POOL.findIndex((h) => h.id === bp.id) + 1} // ${bp.displayName.toUpperCase()}`, layout.previewPane.x + 10, layout.previewPane.y + 8, meta.accentColor);
   const gridTag = `${bp.gridCols}X${bp.gridRows} DECK  ${bp.rooms.length} ROOMS  ${bp.weaponSlots}W/${bp.droneSlots}D`;
@@ -3737,8 +4154,26 @@ function drawHangarScreen(ctx: CanvasRenderingContext2D, state: SimState, ui: Re
   });
   drawPixelText(ctx, 'NEXT [D] >', layout.nextButton.x + 16, layout.nextButton.y + 8, PALETTE.textPrimary);
 
-  const midTip = '8 SPECIES // 7 TACTICAL SYSTEMS // [F9] PLAYTEST';
-  drawPixelText(ctx, midTip, 218, layout.footerBar.y + 19, PALETTE.textMuted, false);
+  const midTip = '8 SPECIES // 60HZ SIM // [F9] DEV';
+  drawPixelText(ctx, midTip, 212, layout.footerBar.y + 19, PALETTE.textMuted, false);
+
+  const hangarHighCap = ui.fpsCap === 'uncapped' || ui.fpsCap >= 90;
+  drawRetroButton(ctx, layout.fpsButton, {
+    fill: hangarHighCap ? '#1a3547' : PALETTE.ironMid,
+    topEdge: hangarHighCap ? PALETTE.shieldCyan : PALETTE.ironLight,
+    bottomEdge: '#0f1c26',
+    hovered: pointInRect(ui.pointerX, ui.pointerY, layout.fpsButton),
+    shadowPx: 3,
+    outlinePx: 2,
+  });
+  const hangarFpsLbl = ui.fpsCap === 'uncapped' ? 'FPS: UNCAPPED' : `FPS: ${ui.fpsCap} CAP`;
+  drawPixelText(
+    ctx,
+    hangarFpsLbl,
+    layout.fpsButton.x + Math.floor((layout.fpsButton.w - measurePixelText(hangarFpsLbl)) / 2),
+    layout.fpsButton.y + 8,
+    hangarHighCap ? PALETTE.textBlueOption : PALETTE.textPrimary,
+  );
 
   drawRetroButton(ctx, layout.launchButton, {
     fill: '#235941',
@@ -3760,7 +4195,7 @@ function drawHangarScreen(ctx: CanvasRenderingContext2D, state: SimState, ui: Re
 
 function drawPlaytestDrawer(ctx: CanvasRenderingContext2D, state: SimState, ui: RenderUiOverlayState): void {
   const layout = getPlaytestDrawerLayout();
-  const { panel, closeButton, hangarButton, shipButtons, speciesButtons, bossButtons, hazardButtons, eventButtons, tacticalButtons, sandboxButtons } = layout;
+  const { panel, closeButton, fpsCapButton, hangarButton, shipButtons, speciesButtons, bossButtons, hazardButtons, eventButtons, tacticalButtons, sandboxButtons } = layout;
   drawBevelPanel(ctx, panel, '#101620', PALETTE.shieldCyan, PALETTE.ink);
   ctx.fillStyle = '#1b2636';
   ctx.fillRect(panel.x + 2, panel.y + 2, panel.w - 4, 13);
@@ -3775,8 +4210,26 @@ function drawPlaytestDrawer(ctx: CanvasRenderingContext2D, state: SimState, ui: 
   });
   drawPixelText(ctx, 'X', closeButton.x + 5, closeButton.y + 3, PALETTE.textPrimary, false);
 
-  // Live telemetry row + open Hangar button
-  drawPixelText(ctx, `FPS:${ui.renderFps} ${ui.simHz}HZ T:${state.tick} ${ui.inputMode.toUpperCase()}`, panel.x + 8, panel.y + 19, PALETTE.reactorGreen, false);
+  // Live telemetry row + FPS cap cycle + open Hangar button
+  const modeShort = ui.inputMode === 'mouse' ? 'MSE' : 'PAD';
+  drawPixelText(ctx, `${ui.renderFps}FPS ${ui.simHz}HZ T:${state.tick} ${modeShort}`, panel.x + 8, panel.y + 19, PALETTE.reactorGreen, false);
+  const drawerHighCap = ui.fpsCap === 'uncapped' || ui.fpsCap >= 90;
+  drawRetroButton(ctx, fpsCapButton, {
+    fill: drawerHighCap ? '#1b3d4f' : '#252e3c',
+    topEdge: drawerHighCap ? PALETTE.textBlueOption : PALETTE.ironLight,
+    hovered: pointInRect(ui.pointerX, ui.pointerY, fpsCapButton),
+    shadowPx: 1,
+    outlinePx: 1,
+  });
+  const drawerFpsLbl = `CAP:${formatFpsCapShort(ui.fpsCap)}`;
+  drawPixelText(
+    ctx,
+    drawerFpsLbl,
+    fpsCapButton.x + Math.floor((fpsCapButton.w - measurePixelText(drawerFpsLbl)) / 2),
+    fpsCapButton.y + 3,
+    drawerHighCap ? PALETTE.textBlueOption : PALETTE.textPrimary,
+    false,
+  );
   drawRetroButton(ctx, hangarButton, {
     fill: '#263a4f',
     topEdge: PALETTE.shieldCyan,
@@ -3908,14 +4361,22 @@ function drawPlaytestDrawer(ctx: CanvasRenderingContext2D, state: SimState, ui: 
   drawPixelText(ctx, '[ESC/F9] CLOSE & RESUME AIM', panel.x + 8, panel.y + panel.h - 10, PALETTE.textMuted, false);
 }
 
-function drawPointerReticle(ctx: CanvasRenderingContext2D, state: SimState, ui: RenderUiOverlayState): void {
+function drawPointerReticle(
+  ctx: CanvasRenderingContext2D,
+  state: SimState,
+  ui: RenderUiOverlayState,
+  alpha: number,
+): void {
   if (!ui.pointerInside || state.mode !== 'combat' || state.playtest.visible || state.victoryReward) return;
 
-  // Crew drag line feedback
+  // Crew drag line feedback anchored to interpolated crew position
   if (ui.draggingCrewIds.length > 0) {
     const lead = state.player.crew.find((c) => c.id === ui.draggingCrewIds[0]);
     if (lead) {
-      drawDashedPixelLine(ctx, lead.pos.x, lead.pos.y - 10, ui.pointerX, ui.pointerY, PALETTE.reactorGreen, 3, 2);
+      const recoilDx = getInterpolatedHullRecoilX(state, 'player', alpha).x;
+      const lx = quantizeToGrid(interpolateCoord(lead.pos.prevX, lead.pos.x, alpha)) + recoilDx;
+      const ly = quantizeToGrid(interpolateCoord(lead.pos.prevY, lead.pos.y, alpha)) - 10;
+      drawDashedPixelLine(ctx, lx, ly, ui.pointerX, ui.pointerY, PALETTE.reactorGreen, 3, 2);
       ctx.fillStyle = PALETTE.reactorGreen;
       ctx.fillRect(Math.round(ui.pointerX) - 2, Math.round(ui.pointerY) - 2, 5, 5);
     }
@@ -3957,7 +4418,29 @@ function drawPointerReticle(ctx: CanvasRenderingContext2D, state: SimState, ui: 
       const clamped = Math.min(len, wbp.beamLengthPx);
       const ex = ui.beamDragStart.x + (dx / len) * clamped;
       const ey = ui.beamDragStart.y + (dy / len) * clamped;
-      drawPixelLine(ctx, ui.beamDragStart.x, ui.beamDragStart.y, ex, ey, PALETTE.readyHot, 1);
+      if (state.enemy) {
+        const enemyBp = getHullBlueprint(state.enemy.blueprintId);
+        const enemyRecoilX = getInterpolatedHullRecoilX(state, 'enemy', alpha).x;
+        for (const room of enemyBp.rooms) {
+          const rect = getRoomRectPx(state.enemy.originX + enemyRecoilX, state.enemy.originY, room);
+          if (segmentIntersectsRectClosed(ui.beamDragStart.x, ui.beamDragStart.y, ex, ey, rect)) {
+            ctx.fillStyle = 'rgba(255, 79, 79, 0.22)';
+            ctx.fillRect(rect.x + 1, rect.y + 1, rect.w - 2, rect.h - 2);
+          }
+        }
+      }
+      drawPixelLine(ctx, ui.beamDragStart.x, ui.beamDragStart.y, ex, ey, PALETTE.readyHot, 2);
+      drawPixelLine(ctx, ui.beamDragStart.x, ui.beamDragStart.y, ex, ey, '#fff6c7', 1);
+      ctx.fillStyle = PALETTE.readyHot;
+      ctx.fillRect(quantizeToGrid(ui.beamDragStart.x) - 2, quantizeToGrid(ui.beamDragStart.y) - 2, 5, 5);
+      ctx.fillRect(quantizeToGrid(ex) - 1, quantizeToGrid(ey) - 1, 3, 3);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(quantizeToGrid(ui.beamDragStart.x), quantizeToGrid(ui.beamDragStart.y), 1, 1);
+    } else if (wbp?.family === 'flak_burst' && wbp.scatterRadiusPx > 0 && state.enemy) {
+      const paneLayout = state.isBossEncounter ? HUD_LAYOUT.combatModes.boss : HUD_LAYOUT.combatModes.standard;
+      if (pointInRect(px, py, paneLayout.enemyPane)) {
+        drawPixelCircleDashed(ctx, px, py, wbp.scatterRadiusPx, PALETTE.autoFireGold, paneLayout.enemyPane);
+      }
     }
     const col = ui.hoveredEnemyRoomId !== null ? PALETTE.readyHot : PALETTE.autoFireGold;
     ctx.fillStyle = col;
@@ -4005,8 +4488,9 @@ export function renderGameFrame(
 
   const paneLayout = state.isBossEncounter ? HUD_LAYOUT.combatModes.boss : HUD_LAYOUT.combatModes.standard;
 
+  const shake = getInterpolatedScreenShake(state, alpha);
   ctx.save();
-  ctx.translate(Math.round(state.screenShake.x), Math.round(state.screenShake.y));
+  ctx.translate(shake.x, shake.y);
 
   // Player nameplate + active cloak badge + quick Prism Lockdown button when Prism crew is aboard
   const nameColor = state.player.cloakedSec > 0 ? PALETTE.textBlueOption : PALETTE.textPrimary;
@@ -4111,7 +4595,7 @@ export function renderGameFrame(
   }
 
   // Layer 8: Projectiles, beams, explosions, hex ripples & floating callouts
-  drawProjectilesBeamsAndEffects(ctx, state, alpha);
+  drawProjectilesBeamsAndEffects(ctx, state, alpha, shake.x, shake.y);
 
   // Layer 8B: Foreground environmental hazard reticle, flash wave & telegraph banner + Boss Power Surges
   drawHazardForegroundOverlay(ctx, state);
@@ -4143,9 +4627,13 @@ export function renderGameFrame(
     const hasChips = state.player.systems.some(
       (s) => s.id === 'cloaking' || s.id === 'teleporter' || s.id === 'hacking' || s.id === 'mind_control',
     );
+    const hasBossSurgeBanner =
+      state.isBossEncounter &&
+      ((state.flagship.surgeWarningRatio > 0 && state.flagship.pendingSurgeKind !== 'none') ||
+        (state.flagship.activeSurgeTimerSec > 0 && state.flagship.activeSurgeLabel.length > 0));
     const bw = measurePixelText(state.statusBanner) + 10;
     const bx = 76;
-    const by = hasChips ? (state.hazard !== 'none' ? 70 : 55) : 282;
+    const by = hasChips ? (state.hazard !== 'none' || hasBossSurgeBanner ? 71 : 55) : 282;
     ctx.fillStyle = PALETTE.ink;
     ctx.fillRect(bx, by, bw, 11);
     ctx.fillStyle = '#18202c';
@@ -4155,9 +4643,13 @@ export function renderGameFrame(
     const hasChips = state.player.systems.some(
       (s) => s.id === 'cloaking' || s.id === 'teleporter' || s.id === 'hacking' || s.id === 'mind_control',
     );
+    const hasBossSurgeBanner =
+      state.isBossEncounter &&
+      ((state.flagship.surgeWarningRatio > 0 && state.flagship.pendingSurgeKind !== 'none') ||
+        (state.flagship.activeSurgeTimerSec > 0 && state.flagship.activeSurgeLabel.length > 0));
     const pauseMsg = 'TACTICAL PAUSE - ASSIGN POWER, DOORS, CREW & TARGETS [SPACE]';
     const bw = measurePixelText(pauseMsg) + 10;
-    const by = hasChips ? (state.hazard !== 'none' ? 70 : 55) : 282;
+    const by = hasChips ? (state.hazard !== 'none' || hasBossSurgeBanner ? 71 : 55) : 282;
     ctx.fillStyle = PALETTE.ink;
     ctx.fillRect(76, by, bw, 11);
     ctx.fillStyle = '#332814';
@@ -4196,5 +4688,5 @@ export function renderGameFrame(
   if (state.playtest.visible) {
     drawPlaytestDrawer(ctx, state, ui);
   }
-  drawPointerReticle(ctx, state, ui);
+  drawPointerReticle(ctx, state, ui, alpha);
 }

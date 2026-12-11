@@ -519,7 +519,7 @@ export function generateStoreInventory(
     if (!picks.includes(candidate)) picks.push(candidate);
   }
 
-  const dronePool = ['defense_1', 'combat_1', 'sys_repair', 'beam_1', 'shield_1', 'defense_2'];
+  const dronePool = ['defense_1', 'combat_1', 'sys_repair', 'beam_1', 'shield_overcharger', 'defense_2'];
   const dOff = nextInt(rng, 0, dronePool.length - 1);
   rng = dOff.rng;
   const dronePicks: string[] = [dronePool[dOff.value]!, dronePool[(dOff.value + 2) % dronePool.length]!];

@@ -47,6 +47,7 @@ export interface HangarScreenLayout {
   readonly footerBar: PixelRect;
   readonly prevButton: PixelRect;
   readonly nextButton: PixelRect;
+  readonly fpsButton: PixelRect;
   readonly launchButton: PixelRect;
 }
 
@@ -68,8 +69,14 @@ export function getHangarScreenLayout(): HangarScreenLayout {
     footerBar: { x: 10, y: 308, w: 620, h: 44 },
     prevButton: { x: 18, y: 318, w: 86, h: 22 },
     nextButton: { x: 110, y: 318, w: 86, h: 22 },
+    fpsButton: { x: 368, y: 318, w: 92, h: 22 },
     launchButton: { x: 468, y: 315, w: 152, h: 26 },
   };
+}
+
+export function getFpsCapChipRect(): PixelRect {
+  const sp = HUD_LAYOUT.topSections.speedPanel;
+  return { x: sp.x + 41, y: sp.y + 3, w: 37, h: 9 };
 }
 
 export function getSpeedChipRects(): readonly { readonly id: 'pause' | ActiveSimSpeed; readonly label: string; readonly rect: PixelRect }[] {
@@ -533,6 +540,7 @@ export function getStoreModalLayout(state: SimState): {
 
 export type PlaytestDrawerButtonId =
   | 'open_hangar'
+  | 'fps_cap'
   | 'boss_sec8_map'
   | 'boss_phase_1'
   | 'boss_phase_2'
@@ -577,6 +585,7 @@ export type PlaytestDrawerButtonId =
 export function getPlaytestDrawerLayout(): {
   readonly panel: PixelRect;
   readonly closeButton: PixelRect;
+  readonly fpsCapButton: PixelRect;
   readonly hangarButton: PixelRect;
   readonly shipButtons: readonly { readonly id: `ship:${string}`; readonly shipId: string; readonly label: string; readonly rect: PixelRect }[];
   readonly speciesButtons: readonly { readonly id: `species:${SpeciesId}`; readonly species: SpeciesId; readonly label: string; readonly rect: PixelRect }[];
@@ -589,6 +598,7 @@ export function getPlaytestDrawerLayout(): {
 } {
   const panel: PixelRect = { x: 354, y: 40, w: 282, h: 256 };
   const closeButton: PixelRect = { x: panel.x + panel.w - 18, y: panel.y + 3, w: 13, h: 10 };
+  const fpsCapButton: PixelRect = { x: panel.x + panel.w - 118, y: panel.y + 16, w: 51, h: 10 };
   const hangarButton: PixelRect = { x: panel.x + panel.w - 64, y: panel.y + 16, w: 56, h: 10 };
 
   // 7 live hangar cruiser switcher buttons
@@ -718,6 +728,7 @@ export function getPlaytestDrawerLayout(): {
   }));
 
   const buttons: LabeledButtonRect<PlaytestDrawerButtonId>[] = [
+    { id: 'fps_cap', label: 'CAP:MAX', rect: fpsCapButton },
     { id: 'open_hangar', label: 'HANGAR', rect: hangarButton },
     ...shipButtons,
     ...speciesButtons,
@@ -730,6 +741,7 @@ export function getPlaytestDrawerLayout(): {
   return {
     panel,
     closeButton,
+    fpsCapButton,
     hangarButton,
     shipButtons,
     speciesButtons,

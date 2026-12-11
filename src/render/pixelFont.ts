@@ -79,12 +79,18 @@ export function drawPixelText(
   y: number,
   color: string,
   shadow = true,
+  shadowAlpha = 1,
 ): void {
   const ox = Math.trunc(x);
   const oy = Math.trunc(y);
   const upper = text.toUpperCase();
 
-  if (shadow) {
+  if (shadow && shadowAlpha > 0) {
+    const clampedShadow = shadowAlpha >= 1 ? 1 : shadowAlpha;
+    const prevAlpha = ctx.globalAlpha;
+    if (clampedShadow < 1) {
+      ctx.globalAlpha = prevAlpha * clampedShadow;
+    }
     ctx.fillStyle = '#000000';
     for (let i = 0; i < upper.length; i += 1) {
       const ch = upper.charAt(i);
@@ -97,6 +103,9 @@ export function drawPixelText(
         if (mask & 0b010) ctx.fillRect(gx + 2, oy + r + 1, 1, 1);
         if (mask & 0b001) ctx.fillRect(gx + 3, oy + r + 1, 1, 1);
       }
+    }
+    if (clampedShadow < 1) {
+      ctx.globalAlpha = prevAlpha;
     }
   }
 
