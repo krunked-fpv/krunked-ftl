@@ -114,9 +114,11 @@ export function getAudioControlChips(mode: SimState['mode']): readonly AudioCont
     rect: { x, y, w, h },
     pips: ([1, 2, 3, 4] as const).map((level, i) => ({ level, rect: { x: x + iconW + i * pipPitch, y, w: pipPitch, h } })),
   });
-  return mode === 'hangar'
-    ? [at('music', 438, 8), at('sfx', 467, 8)]
-    : [at('music', sp.x + 38, sp.y + 3), at('sfx', sp.x + 38, sp.y + 16)];
+  return mode === 'title'
+    ? [at('music', 574, 8), at('sfx', 603, 8)]
+    : mode === 'hangar'
+      ? [at('music', 438, 8), at('sfx', 467, 8)]
+      : [at('music', sp.x + 38, sp.y + 3), at('sfx', sp.x + 38, sp.y + 16)];
 }
 
 /** `level === null` means the mute icon. */
@@ -136,6 +138,215 @@ export function hitTestAudioControl(
 
 export function getJumpButtonRect(): PixelRect {
   return HUD_LAYOUT.topSections.jumpButton;
+}
+
+export function getTopBarShipButtonRect(): PixelRect {
+  const hp = HUD_LAYOUT.topSections.hullPanel;
+  return { x: hp.x + 74, y: hp.y + 2, w: 40, h: 10 };
+}
+
+export function getTopBarHelpButtonRect(): PixelRect {
+  const hp = HUD_LAYOUT.topSections.hullPanel;
+  return { x: hp.x + 117, y: hp.y + 2, w: 40, h: 10 };
+}
+
+export function getTopBarScrapClickRect(): PixelRect {
+  const sp = HUD_LAYOUT.topSections.scrapPanel;
+  return { x: sp.x, y: sp.y, w: 37, h: sp.h };
+}
+
+export function getTitleScreenLayout(): {
+  readonly newVoyageButton: PixelRect;
+  readonly tutorialToggleButton: PixelRect;
+  readonly controlsButton: PixelRect;
+} {
+  return {
+    newVoyageButton: { x: 224, y: 248, w: 192, h: 26 },
+    tutorialToggleButton: { x: 224, y: 282, w: 192, h: 20 },
+    controlsButton: { x: 224, y: 310, w: 192, h: 20 },
+  };
+}
+
+export function getHangarHeaderExtras(): {
+  readonly titleButton: PixelRect;
+  readonly helpButton: PixelRect;
+} {
+  return {
+    titleButton: { x: 346, y: 8, w: 42, h: 11 },
+    helpButton: { x: 392, y: 8, w: 42, h: 11 },
+  };
+}
+
+export function getHangarHoverRects(state: SimState): {
+  readonly systemPills: readonly { readonly systemId: SystemId; readonly level: number; readonly rect: PixelRect }[];
+  readonly weaponRows: readonly { readonly weaponId: string; readonly rect: PixelRect }[];
+  readonly crewRows: readonly { readonly callsign: string; readonly species: SpeciesId; readonly rect: PixelRect }[];
+} {
+  const ip = getHangarScreenLayout().infoPane;
+  const bp = getHullBlueprint(state.hangarShipId);
+  const systemPills = state.player.systems.slice(0, 12).map((sys, i) => {
+    const col = i % 4;
+    const row = Math.floor(i / 4);
+    return {
+      systemId: sys.id,
+      level: sys.level,
+      rect: { x: ip.x + 8 + col * 56, y: ip.y + 58 + row * 14, w: 54, h: 12 },
+    };
+  });
+  const gearY = ip.y + 104;
+  const weaponRows = bp.startWeaponIds.slice(0, 3).map((weaponId, i) => ({
+    weaponId,
+    rect: { x: ip.x + 8, y: gearY + 8 + i * 13, w: ip.w - 16, h: 13 },
+  }));
+  const crewY = ip.y + 157;
+  const crewRows = bp.startCrew.slice(0, 4).map((entry, i) => ({
+    callsign: entry.callsign,
+    species: entry.species,
+    rect: { x: ip.x + 8, y: crewY + 8 + i * 18, w: ip.w - 16, h: 17 },
+  }));
+  return { systemPills, weaponRows, crewRows };
+}
+
+export function getSubsystemColumnRects(
+  player: ShipRenderSnapshot,
+): readonly { readonly systemId: SystemId; readonly rect: PixelRect }[] {
+  const b = HUD_LAYOUT.bottomSections.subsystemsPanel;
+  const hasBat = player.systems.some((s) => s.id === 'backup_battery');
+  const subs: readonly SystemId[] = hasBat
+    ? ['piloting', 'sensors', 'doors', 'backup_battery']
+    : ['piloting', 'sensors', 'doors'];
+  const subStep = hasBat ? 15 : 20;
+  const subBarW = hasBat ? 12 : 16;
+  return subs.map((systemId, i) => ({
+    systemId,
+    rect: { x: b.x + (hasBat ? 5 : 6) + i * subStep, y: b.y + 20, w: subBarW, h: 32 },
+  }));
+}
+
+export function getBeaconBriefingLayout(): {
+  readonly panel: PixelRect;
+  readonly jumpButton: PixelRect;
+  readonly upgradeButton: PixelRect;
+  readonly dismissButton: PixelRect;
+} {
+  const pane = HUD_LAYOUT.combatModes.standard;
+  const panel: PixelRect = {
+    x: pane.enemyHeader.x,
+    y: pane.enemyHeader.y + 2,
+    w: pane.enemyHeader.w,
+    h: pane.enemyHeader.h + pane.enemyPane.h - 4,
+  };
+  return {
+    panel,
+    jumpButton: { x: panel.x + 14, y: panel.y + panel.h - 62, w: panel.w - 28, h: 24 },
+    upgradeButton: { x: panel.x + 14, y: panel.y + panel.h - 31, w: 122, h: 20 },
+    dismissButton: { x: panel.x + 142, y: panel.y + panel.h - 31, w: panel.w - 156, h: 20 },
+  };
+}
+
+export function getTutorialStripLayout(placement: 'top_playfield' | 'bottom_playfield' | 'below_map'): {
+  readonly panel: PixelRect;
+  readonly nextButton: PixelRect;
+  readonly skipButton: PixelRect;
+} {
+  if (placement === 'below_map') {
+    const panel: PixelRect = { x: 40, y: 319, w: 560, h: 22 };
+    return {
+      panel,
+      skipButton: { x: panel.x + panel.w - 70, y: panel.y + 5, w: 64, h: 12 },
+      nextButton: { x: panel.x + panel.w - 108, y: panel.y + 5, w: 34, h: 12 },
+    };
+  }
+  const panel: PixelRect =
+    placement === 'bottom_playfield'
+      ? { x: 76, y: 257, w: 318, h: 33 }
+      : { x: 76, y: 51, w: 318, h: 33 };
+  return {
+    panel,
+    skipButton: { x: panel.x + panel.w - 66, y: panel.y + 3, w: 62, h: 10 },
+    nextButton: { x: panel.x + panel.w - 101, y: panel.y + 3, w: 32, h: 10 },
+  };
+}
+
+export function getHelpModalLayout(): {
+  readonly panel: PixelRect;
+  readonly closeButton: PixelRect;
+  readonly autoPauseToggleButton: PixelRect;
+  readonly tutorialToggleButton: PixelRect;
+} {
+  const panel: PixelRect = { x: 36, y: 32, w: 568, h: 296 };
+  return {
+    panel,
+    closeButton: { x: panel.x + panel.w - 68, y: panel.y + 7, w: 60, h: 14 },
+    autoPauseToggleButton: { x: panel.x + 14, y: panel.y + panel.h - 28, w: 184, h: 18 },
+    tutorialToggleButton: { x: panel.x + 206, y: panel.y + panel.h - 28, w: 158, h: 18 },
+  };
+}
+
+export type ShipUpgradeTabId = 'systems' | 'gear' | 'crew';
+
+export function getShipUpgradeModalLayout(state: SimState): {
+  readonly panel: PixelRect;
+  readonly closeButton: PixelRect;
+  readonly tabs: readonly { readonly id: ShipUpgradeTabId; readonly label: string; readonly rect: PixelRect }[];
+  readonly reactorButton: PixelRect;
+  readonly systemButtons: readonly { readonly systemId: SystemId; readonly isSubsystem: boolean; readonly rect: PixelRect }[];
+  readonly cargoWeaponButtons: readonly { readonly cargoIndex: number; readonly rect: PixelRect }[];
+  readonly cargoDroneButtons: readonly { readonly cargoIndex: number; readonly rect: PixelRect }[];
+} {
+  const panel: PixelRect = { x: 42, y: 42, w: 556, h: 250 };
+  const closeButton: PixelRect = { x: panel.x + panel.w - 66, y: panel.y + 6, w: 58, h: 15 };
+  const tabs: readonly { readonly id: ShipUpgradeTabId; readonly label: string; readonly rect: PixelRect }[] = [
+    { id: 'systems', label: 'SYSTEMS', rect: { x: panel.x + 12, y: panel.y + 26, w: 88, h: 15 } },
+    { id: 'gear', label: 'GEAR & CARGO', rect: { x: panel.x + 104, y: panel.y + 26, w: 102, h: 15 } },
+    { id: 'crew', label: 'CREW ROSTER', rect: { x: panel.x + 210, y: panel.y + 26, w: 96, h: 15 } },
+  ];
+  const reactorButton: PixelRect = { x: panel.x + panel.w - 122, y: panel.y + 49, w: 110, h: 19 };
+
+  const activeSystems = state.player.systems.filter((s) => !SYSTEM_PARITY_TABLE[s.id].isSubsystem);
+  const subSystems = state.player.systems.filter((s) => SYSTEM_PARITY_TABLE[s.id].isSubsystem);
+  const systemButtons: { readonly systemId: SystemId; readonly isSubsystem: boolean; readonly rect: PixelRect }[] = [];
+
+  const twoColActive = activeSystems.length > 6;
+  activeSystems.forEach((sys, i) => {
+    const col = twoColActive ? i % 2 : 0;
+    const row = twoColActive ? Math.floor(i / 2) : i;
+    const cardW = twoColActive ? 174 : 344;
+    const cardH = 22;
+    systemButtons.push({
+      systemId: sys.id,
+      isSubsystem: false,
+      rect: { x: panel.x + 12 + col * (cardW + 6), y: panel.y + 84 + row * (cardH + 3), w: cardW, h: cardH },
+    });
+  });
+
+  subSystems.forEach((sys, i) => {
+    systemButtons.push({
+      systemId: sys.id,
+      isSubsystem: true,
+      rect: { x: panel.x + 372, y: panel.y + 84 + i * 28, w: 172, h: 24 },
+    });
+  });
+
+  const cargoWeaponButtons = state.cargoWeaponIds.slice(0, 4).map((_, cargoIndex) => ({
+    cargoIndex,
+    rect: { x: panel.x + 196, y: panel.y + 162 + cargoIndex * 20, w: 72, h: 15 },
+  }));
+
+  const cargoDroneButtons = state.cargoDroneIds.slice(0, 3).map((_, cargoIndex) => ({
+    cargoIndex,
+    rect: { x: panel.x + 470, y: panel.y + 132 + cargoIndex * 18, w: 70, h: 14 },
+  }));
+
+  return {
+    panel,
+    closeButton,
+    tabs,
+    reactorButton,
+    systemButtons,
+    cargoWeaponButtons,
+    cargoDroneButtons,
+  };
 }
 
 export function getCrewStationButtonRects(): { readonly save: PixelRect; readonly recall: PixelRect } {

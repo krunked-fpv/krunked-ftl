@@ -703,12 +703,24 @@ describe('GameAudio — end-to-end wiring', () => {
 
     const cmds: readonly Wave1Command[] = [{ type: 'launch_hangar_ship' }];
     const res = stepSim(hangar, cmds, false);
+    expect(res.state.enemy).toBeNull();
     const before = ctx.sources.length;
     audio.onSimStep(hangar, res.state, res.events, cmds);
     expect(ctx.sources.length).toBeGreaterThan(before);
     for (let i = 0; i < 60; i += 1) {
       ctx.currentTime += 0.05;
       audio.onFrame(res.state);
+      audio.pump();
+    }
+    // Peaceful Sector 1 Beacon 0 launchpad remains in calm explore music until first hostile arrives
+    expect(audio.getSnapshot().music!.scene).toBe('explore');
+
+    const engageCmds: readonly Wave1Command[] = [{ type: 'debug_jump_next_battle' }];
+    const battleRes = stepSim(res.state, engageCmds, false);
+    audio.onSimStep(res.state, battleRes.state, battleRes.events, engageCmds);
+    for (let i = 0; i < 60; i += 1) {
+      ctx.currentTime += 0.05;
+      audio.onFrame(battleRes.state);
       audio.pump();
     }
     expect(audio.getSnapshot().music!.scene).toBe('battle');

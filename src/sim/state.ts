@@ -224,7 +224,14 @@ export type Wave1Command =
   | SimCommand
   | { readonly type: 'select_hangar_ship'; readonly shipId: string }
   | { readonly type: 'launch_hangar_ship' }
+  | { readonly type: 'open_title' }
   | { readonly type: 'open_hangar' }
+  | { readonly type: 'open_ship_upgrade' }
+  | { readonly type: 'upgrade_player_reactor' }
+  | { readonly type: 'upgrade_player_system'; readonly systemId: SystemId }
+  | { readonly type: 'equip_cargo_weapon'; readonly cargoIndex: number; readonly slotIndex?: number }
+  | { readonly type: 'equip_cargo_drone'; readonly cargoIndex: number; readonly slotIndex?: number }
+  | { readonly type: 'set_paused'; readonly paused: boolean }
   | { readonly type: 'set_target_mode'; readonly mode: ActiveTargetMode }
   | { readonly type: 'order_boarder_move'; readonly crewIds: readonly string[]; readonly targetRoomId: number }
   | { readonly type: 'select_crew'; readonly crewIds: readonly string[] }
@@ -267,7 +274,7 @@ export type Wave1Command =
   | { readonly type: 'debug_trigger_boss_surge'; readonly phase?: 2 | 3; readonly surgeKind?: 'drone_overload' | 'laser_volley' | 'super_shield' }
   | { readonly type: 'debug_kill_all_boss_crew' }
   | { readonly type: 'debug_instant_victory' }
-  | { readonly type: 'restart_run'; readonly seed?: number; readonly shipId?: string; readonly startMode?: 'combat' | 'hangar' };
+  | { readonly type: 'restart_run'; readonly seed?: number; readonly shipId?: string; readonly startMode?: 'combat' | 'hangar' | 'title'; readonly peaceful?: boolean };
 
 export interface SimEvent {
   readonly tick: number;

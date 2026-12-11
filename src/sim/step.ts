@@ -2366,7 +2366,8 @@ export function createInitialSimState(
   seed: number = 0x51a7f00d,
   difficulty: DifficultyId = 'standard',
   shipId: string = VANGUARD_A_BLUEPRINT.id,
-  startMode: 'combat' | 'hangar' = 'combat',
+  startMode: 'combat' | 'hangar' | 'title' = 'combat',
+  peaceful: boolean = false,
 ): SimState {
   const rng0 = createRng(seed);
   const { tree: sectorTree, rng: rngTree } = generateSectorTree(rng0);
@@ -2375,7 +2376,8 @@ export function createInitialSimState(
   const playerBp = getHullBlueprint(shipId);
   const meta = getPlayerHullMeta(playerBp.id);
   const player = buildShipFromBlueprint('player', playerBp, false, meta.initialReactorAlloc);
-  const enemy = buildShipFromBlueprint('enemy', CORSAIR_RAIDER_BLUEPRINT, false);
+  const spawnInitialEnemy = startMode === 'combat' && !peaceful;
+  const enemy = spawnInitialEnemy ? buildShipFromBlueprint('enemy', CORSAIR_RAIDER_BLUEPRINT, false) : null;
 
   // Pre-seed starting battle stations from spawn positions so Recall works immediately
   const initialBindings: BattleStationBinding[] = player.crew.map((c) => ({
@@ -2408,7 +2410,7 @@ export function createInitialSimState(
     hazardFlashSec: 0,
     hazardNextTargetSide: 'player',
     asbTargetRoomId: null,
-    warpChargeSec: 0,
+    warpChargeSec: spawnInitialEnemy ? 0 : WARP_CHARGE_GOAL_SEC,
     warpChargeRequiredSec: WARP_CHARGE_GOAL_SEC,
     installedAugmentIds: [...playerBp.startAugmentIds],
     cargoWeaponIds: [],
@@ -4416,38 +4418,116 @@ function applyStorePurchase(state: SimState, item: StorePurchaseKind): SimState 
         2.2,
       );
     }
-    case 'upgrade_reactor': {
-      const cost = REACTOR_SPEC.costForNextBar(state.player.reactorTotal);
-      if (cost === null || state.scrap < cost) return state;
-      const player = reconcileShipDerived(
-        { ...state.player, reactorTotal: state.player.reactorTotal + 1 },
-        state.hazard,
-        false,
-      );
-      return setBanner(
-        { ...state, scrap: state.scrap - cost, player },
-        `REACTOR UPGRADED TO ${player.reactorTotal}`,
-        1.8,
-      );
-    }
-    case 'upgrade_system': {
-      const sys = findSystem(state.player, item.systemId);
-      if (!sys) return state;
-      const spec = SYSTEM_PARITY_TABLE[item.systemId];
-      if (sys.level >= spec.maxPower) return state;
-      const cost = spec.stepUpgradeCosts[sys.level - 1];
-      if (cost === undefined || state.scrap < cost) return state;
-      const systems = state.player.systems.map((s) =>
-        s.id === item.systemId ? { ...s, level: s.level + 1 } : s,
-      );
-      const player = reconcileShipDerived({ ...state.player, systems }, state.hazard, false);
-      return setBanner(
-        { ...state, scrap: state.scrap - cost, player },
-        `${spec.label.toUpperCase()} UPGRADED TO L${sys.level + 1}`,
-        1.8,
-      );
-    }
+    case 'upgrade_reactor':
+      return applyReactorUpgrade(state);
+    case 'upgrade_system':
+      return applySystemUpgrade(state, item.systemId);
   }
+}
+
+function applyReactorUpgrade(state: SimState): SimState {
+  const cost = REACTOR_SPEC.costForNextBar(state.player.reactorTotal);
+  if (cost === null || state.scrap < cost) return state;
+  const player = reconcileShipDerived(
+    { ...state.player, reactorTotal: state.player.reactorTotal + 1 },
+    state.hazard,
+    false,
+  );
+  return setBanner(
+    { ...state, scrap: state.scrap - cost, player },
+    `REACTOR UPGRADED TO ${player.reactorTotal}`,
+    1.8,
+  );
+}
+
+function applySystemUpgrade(state: SimState, systemId: SystemId): SimState {
+  const sys = findSystem(state.player, systemId);
+  if (!sys) return state;
+  const spec = SYSTEM_PARITY_TABLE[systemId];
+  if (sys.level >= spec.maxPower) return state;
+  const cost = spec.stepUpgradeCosts[sys.level - 1];
+  if (cost === undefined || state.scrap < cost) return state;
+  const systems = state.player.systems.map((s) =>
+    s.id === systemId ? { ...s, level: s.level + 1 } : s,
+  );
+  const player = reconcileShipDerived({ ...state.player, systems }, state.hazard, false);
+  return setBanner(
+    { ...state, scrap: state.scrap - cost, player },
+    `${spec.label.toUpperCase()} UPGRADED TO L${sys.level + 1}`,
+    1.8,
+  );
+}
+
+function applyEquipCargoWeapon(state: SimState, cargoIndex: number, slotIndex?: number): SimState {
+  if (state.enemy && state.enemy.hull > 0) {
+    return setBanner(state, 'CLEAR HOSTILE BEFORE SWAPPING WEAPONS', 2.0);
+  }
+  const weaponId = state.cargoWeaponIds[cargoIndex];
+  if (!weaponId) return state;
+  const hullBp = getHullBlueprint(state.player.blueprintId);
+  const wbp = getWeaponBlueprint(weaponId);
+  const newSlot: WeaponSlotState = {
+    slotIndex: state.player.weapons.length,
+    blueprintId: wbp.id,
+    powered: false,
+    chargeSec: 0,
+    effectiveCooldownSec: wbp.cooldownSec,
+    storedChargeLevels: 0,
+    chainStacks: 0,
+    autoFire: false,
+    volleySyncGroup: null,
+    targetRoomId: null,
+    targetPoint: null,
+    beamEndPoint: null,
+    readyLight: 'off',
+    recoilFrame: 0,
+  };
+  let weapons: WeaponSlotState[];
+  let cargoWeaponIds: string[];
+  if (state.player.weapons.length < hullBp.weaponSlots) {
+    weapons = [...state.player.weapons, newSlot];
+    cargoWeaponIds = state.cargoWeaponIds.filter((_, i) => i !== cargoIndex);
+  } else {
+    const targetIdx = clamp(slotIndex ?? state.player.weapons.length - 1, 0, Math.max(0, state.player.weapons.length - 1));
+    const replaced = state.player.weapons[targetIdx];
+    if (!replaced) return state;
+    weapons = state.player.weapons.map((w, i) => (i === targetIdx ? { ...newSlot, slotIndex: targetIdx } : w));
+    cargoWeaponIds = state.cargoWeaponIds.map((id, i) => (i === cargoIndex ? replaced.blueprintId : id));
+  }
+  const player = reconcileShipDerived({ ...state.player, weapons }, state.hazard, false);
+  return setBanner({ ...state, player, cargoWeaponIds }, `MOUNTED ${wbp.displayName.toUpperCase()}`, 1.8);
+}
+
+function applyEquipCargoDrone(state: SimState, cargoIndex: number, slotIndex?: number): SimState {
+  if (state.enemy && state.enemy.hull > 0) {
+    return setBanner(state, 'CLEAR HOSTILE BEFORE SWAPPING DRONES', 2.0);
+  }
+  const droneId = state.cargoDroneIds[cargoIndex];
+  if (!droneId) return state;
+  const hullBp = getHullBlueprint(state.player.blueprintId);
+  if (hullBp.droneSlots <= 0) return state;
+  const dbp = getDroneBlueprint(droneId);
+  const newSlot: DroneSlotState = {
+    slotIndex: state.player.drones.length,
+    blueprintId: dbp.id,
+    powered: false,
+    deployed: false,
+    destroyedCooldownSec: 0,
+  };
+  let drones: DroneSlotState[];
+  let cargoDroneIds: string[];
+  if (state.player.drones.length < hullBp.droneSlots) {
+    drones = [...state.player.drones, newSlot];
+    cargoDroneIds = state.cargoDroneIds.filter((_, i) => i !== cargoIndex);
+  } else {
+    const targetIdx = clamp(slotIndex ?? state.player.drones.length - 1, 0, Math.max(0, state.player.drones.length - 1));
+    const replaced = state.player.drones[targetIdx];
+    if (!replaced) return state;
+    drones = state.player.drones.map((d, i) => (i === targetIdx ? { ...newSlot, slotIndex: targetIdx } : d));
+    cargoDroneIds = state.cargoDroneIds.map((id, i) => (i === cargoIndex ? replaced.blueprintId : id));
+  }
+  const player = reconcileShipDerived({ ...state.player, drones }, state.hazard, false);
+  return setBanner({ ...state, player, cargoDroneIds }, `EQUIPPED ${dbp.displayName.toUpperCase()}`, 1.8);
 }
 
 function spawnBoarderInRoom(state: SimState, species: SpeciesId, roomId: number): SimState {
@@ -4613,18 +4693,20 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
   switch (cmd.type) {
     case 'select_hangar_ship':
       return switchPlayerShip(state, cmd.shipId, true);
-    case 'launch_hangar_ship':
-      return spawnBattle(
-        {
-          ...switchPlayerShip(state, state.hangarShipId, false),
-          encounterIndex: 0,
-          sectorIndex: 0,
-        },
-        CORSAIR_RAIDER_BLUEPRINT.id,
-        0,
-        'none',
-        false,
-      );
+    case 'launch_hangar_ship': {
+      const launched = createInitialSimState(state.rng.seed, state.difficulty, state.hangarShipId, 'combat', true);
+      return setBanner(launched, 'SECTOR 1 BEACON 0 - SYSTEMS NOMINAL. JUMP [J] WHEN READY.', 4.5);
+    }
+    case 'open_title':
+      return {
+        ...state,
+        mode: 'title',
+        paused: true,
+        speed: 0,
+        activeTargetMode: 'none',
+        selectedWeaponSlot: null,
+        playtest: { ...state.playtest, visible: false },
+      };
     case 'open_hangar':
       return {
         ...state,
@@ -4635,6 +4717,36 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
         selectedWeaponSlot: null,
         playtest: { ...state.playtest, visible: false },
       };
+    case 'open_ship_upgrade': {
+      if (state.mode === 'title' || state.mode === 'hangar' || state.mode === 'victory' || state.mode === 'defeat') {
+        return state;
+      }
+      if (state.mode === 'ship_upgrade') {
+        return { ...state, mode: state.store ? 'store' : 'combat' };
+      }
+      return {
+        ...state,
+        mode: 'ship_upgrade',
+        selectedWeaponSlot: null,
+        activeTargetMode: 'none',
+      };
+    }
+    case 'upgrade_player_reactor':
+      if (state.enemy && state.enemy.hull > 0) {
+        return setBanner(state, 'CLEAR HOSTILE BEFORE UPGRADING SHIP', 2.0);
+      }
+      return applyReactorUpgrade(state);
+    case 'upgrade_player_system':
+      if (state.enemy && state.enemy.hull > 0) {
+        return setBanner(state, 'CLEAR HOSTILE BEFORE UPGRADING SHIP', 2.0);
+      }
+      return applySystemUpgrade(state, cmd.systemId);
+    case 'equip_cargo_weapon':
+      return applyEquipCargoWeapon(state, cmd.cargoIndex, cmd.slotIndex);
+    case 'equip_cargo_drone':
+      return applyEquipCargoDrone(state, cmd.cargoIndex, cmd.slotIndex);
+    case 'set_paused':
+      return { ...state, paused: cmd.paused, speed: cmd.paused ? 0 : state.activeSpeed };
     case 'set_target_mode':
       return {
         ...state,
@@ -5172,10 +5284,10 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
     case 'set_store_page':
       return { ...state, storePage: cmd.page };
     case 'open_sector_map': {
-      if (state.mode === 'sector_map') {
+      if (state.mode === 'sector_map' || state.mode === 'ship_upgrade') {
         return { ...state, mode: state.store ? 'store' : 'combat' };
       }
-      if (state.mode === 'event' || state.surrenderOffer) return state;
+      if (state.mode === 'title' || state.mode === 'hangar' || state.mode === 'event' || state.surrenderOffer) return state;
       if (state.victoryReward) {
         return applySingleCommand(state, { type: 'claim_victory_reward' }, events);
       }
@@ -5194,7 +5306,7 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
       if (state.playtest.visible) {
         return { ...state, playtest: { ...state.playtest, visible: false } };
       }
-      if (state.mode === 'sector_map') {
+      if (state.mode === 'sector_map' || state.mode === 'ship_upgrade') {
         return { ...state, mode: state.store ? 'store' : 'combat' };
       }
       if (state.mode === 'sector_tree') {
@@ -5715,6 +5827,7 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
         state.difficulty,
         cmd.shipId ?? state.hangarShipId,
         cmd.startMode ?? 'combat',
+        cmd.peaceful ?? false,
       );
     case 'debug': {
       const action = cmd.action;

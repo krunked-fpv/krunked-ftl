@@ -19,6 +19,29 @@ import {
   syncDrawerCapture,
   type GamepadLike,
 } from './app/inputGuard';
+import {
+  TransitionController,
+  type AudioTransitionHooks,
+  type TransitionRenderState,
+} from './app/transitions';
+import {
+  TUTORIAL_STEP_COPY,
+  advanceTutorialStep,
+  beginTutorialForNewVoyage,
+  buildTutorialViewState,
+  createTutorialState,
+  notifyTutorialCrewOrdered,
+  notifyTutorialCrewSelected,
+  notifyTutorialEnemyArrived,
+  notifyTutorialJumpInitiated,
+  notifyTutorialPowerAdjusted,
+  notifyTutorialUnpausedInCombat,
+  notifyTutorialWeaponTargeted,
+  setAutoPauseOnEnemy,
+  setTutorialEnabled,
+  skipTutorial,
+  type TutorialControllerState,
+} from './app/tutorial';
 import { getLoadedSpriteCount, loadAtlases } from './assets/atlasLoader';
 import { GameAudio, type AudioSnapshot } from './audio/gameAudio';
 import { AUDIO_LEVEL_MAX, type AudioLevel } from './audio/settings';
@@ -45,22 +68,31 @@ import {
   getAirlockControlRects,
   getAllOwnedPlayerCrew,
   getBatteryButtonRect,
+  getBeaconBriefingLayout,
   getCrewCardRects,
   getCrewStationButtonRects,
   getDefeatModalRects,
   getDroneTrayRects,
   getEventModalLayout,
   getFpsCapChipRect,
+  getHangarHeaderExtras,
   getHangarScreenLayout,
+  getHelpModalLayout,
   getJumpButtonRect,
   getPlaytestDrawerLayout,
   getPrismLockdownBannerRect,
   getRunVictoryLayout,
   getSectorMapModalRects,
   getSectorTreeModalLayout,
+  getShipUpgradeModalLayout,
   getSpeedChipRects,
   getStoreModalLayout,
   getSurrenderModalLayout,
+  getTitleScreenLayout,
+  getTopBarHelpButtonRect,
+  getTopBarScrapClickRect,
+  getTopBarShipButtonRect,
+  getTutorialStripLayout,
   getVictoryModalRects,
   getWeaponTrayRects,
   hitTestAudioControl,
@@ -72,11 +104,15 @@ import {
   hitTestSectorTreeNode,
   pointInRect,
   type PlaytestDrawerButtonId,
+  type ShipUpgradeTabId,
 } from './render/hitTest';
+import { resolveHoverTooltip, type HoverTooltipSpec } from './render/tooltips';
 import {
   PLAYER_HULL_POOL,
   canPlayerOpenJumpMap,
   createInitialSimState,
+  getFlagshipPhaseFromBlueprintId,
+  getHullBlueprint,
   getWeaponBlueprint,
   hashSimState,
   hasUsableFuelStore,
@@ -106,9 +142,16 @@ interface IronVectorDebugHandle {
     readonly renderFrameCount: number;
     readonly renderFrame: InterpolatedRenderFrameSample;
     readonly audio: AudioSnapshot;
+    readonly transition: TransitionRenderState;
+    readonly tutorial: TutorialControllerState;
+    readonly helpOpen: boolean;
+    readonly briefingVisible: boolean;
+    readonly hoverTooltip: HoverTooltipSpec | null;
   };
   dispatch(command: Wave1Command): void;
   setFpsCap(cap: FpsCapOption): void;
+  setTransitionHooks(hooks: AudioTransitionHooks): void;
+  advanceTransitionMs(ms: number): void;
   stepTicks(count: number): void;
   pollGamepads(): { readonly dx: number; readonly dy: number; readonly active: boolean };
 }
@@ -226,9 +269,24 @@ function bootstrap(): void {
   applyScale();
   window.addEventListener('resize', applyScale);
 
-  let state: SimState = createInitialSimState(0x51a7f00d, 'standard', 'vanguard_a', 'hangar');
+  let storage: Storage | null = null;
+  try {
+    storage = window.localStorage;
+  } catch {
+    // Ignore restricted storage contexts.
+  }
+  let state: SimState = createInitialSimState(0x51a7f00d, 'standard', 'vanguard_a', 'title');
   let atlasLoaded = false;
   const guard = createInputGuard();
+  const transitions = new TransitionController();
+  let tutorial: TutorialControllerState = createTutorialState(storage);
+  let helpOpen = false;
+  let helpAutoPausedCombat = false;
+  let briefingVisible = false;
+  let shipUpgradeTab: ShipUpgradeTabId = 'systems';
+  let pendingJumpCommand: Wave1Command | null = null;
+  let currentTooltip: HoverTooltipSpec | null = null;
+  let lastHoverTargetId: string | null = null;
   let pendingCrewDragId: string | null = null;
   let pendingDragOrigin: Point2 | null = null;
   let draggingCrewIds: readonly string[] = [];
@@ -261,21 +319,106 @@ function bootstrap(): void {
     uiDirty = true;
   };
 
-  const getUiState = (): RenderUiOverlayState => ({
-    pointerX: guard.pointerX,
-    pointerY: guard.pointerY,
-    pointerInside: guard.pointerInside,
-    hoveredEnemyRoomId,
-    hoveredPlayerRoomId,
-    hoveredDoorId,
-    draggingCrewIds,
-    beamDragStart,
-    renderFps,
-    simHz,
-    fpsCap,
-    inputMode: guard.inputMode,
-    audio: audio.getHudState(),
-  });
+  const getActiveTutorialView = () =>
+    buildTutorialViewState(tutorial, {
+      screenMode: state.mode,
+      hasLiveEnemy: Boolean(state.enemy && state.enemy.hull > 0),
+      hasSelectedWeapon: state.selectedWeaponSlot !== null,
+      hasTargetedWeapon: state.player.weapons.some((w) => w.powered && w.targetRoomId !== null),
+      isPaused: state.paused,
+      overlayBlocking:
+        state.playtest.visible ||
+        helpOpen ||
+        Boolean(state.victoryReward) ||
+        Boolean(state.surrenderOffer) ||
+        transitions.isJumpActive ||
+        transitions.isHullBreakupActive,
+    });
+
+  const emitTutorialStep = (prevStep: TutorialControllerState['step'], next: TutorialControllerState): void => {
+    if (next.phase === 'active' && next.step !== null && next.step !== prevStep) {
+      audio.emitTransition('onTutorialStep', {
+        step: next.step,
+        title: TUTORIAL_STEP_COPY[next.step].title,
+      });
+    }
+  };
+
+  const resolveActiveModalId = (): string | null => {
+    if (helpOpen) return 'help';
+    if (transitions.isJumpActive) return null;
+    if (state.victoryReward && !transitions.isHullBreakupActive) return 'victory_reward';
+    if (state.surrenderOffer) return 'surrender';
+    if (
+      state.mode === 'sector_map' ||
+      state.mode === 'sector_tree' ||
+      state.mode === 'event' ||
+      state.mode === 'store' ||
+      state.mode === 'ship_upgrade' ||
+      state.mode === 'victory' ||
+      state.mode === 'defeat'
+    ) {
+      return state.mode;
+    }
+    return null;
+  };
+
+  const syncModalTransition = (): void => {
+    const modalId = resolveActiveModalId();
+    if (transitions.syncActiveModal(modalId) && modalId !== null) {
+      audio.emitTransition('onModalOpen', { modalId });
+    }
+  };
+
+  const toggleHelpModal = (): void => {
+    if (!helpOpen) {
+      if (state.mode === 'combat' && !state.paused && !state.victoryReward && !state.surrenderOffer) {
+        helpAutoPausedCombat = true;
+        advanceSim([{ type: 'set_paused', paused: true }], false);
+      } else {
+        helpAutoPausedCombat = false;
+      }
+      helpOpen = true;
+    } else {
+      helpOpen = false;
+      if (helpAutoPausedCombat && state.mode === 'combat' && state.paused && tutorial.step !== 4) {
+        advanceSim([{ type: 'set_paused', paused: false }], false);
+      }
+      helpAutoPausedCombat = false;
+    }
+    syncModalTransition();
+    refreshHoverTargets();
+    applyCursorStyle();
+    uiDirty = true;
+  };
+
+  const getUiState = (): RenderUiOverlayState => {
+    const tr = transitions.getRenderState();
+    return {
+      pointerX: guard.pointerX,
+      pointerY: guard.pointerY,
+      pointerInside: guard.pointerInside,
+      hoveredEnemyRoomId,
+      hoveredPlayerRoomId,
+      hoveredDoorId,
+      draggingCrewIds,
+      beamDragStart,
+      renderFps,
+      simHz,
+      fpsCap,
+      inputMode: guard.inputMode,
+      audio: audio.getHudState(),
+      visualTimeSec: tr.visualTimeSec,
+      transition: tr,
+      tutorial: getActiveTutorialView(),
+      hoverTooltip: currentTooltip,
+      helpOpen,
+      briefingVisible: briefingVisible && state.mode === 'combat' && !state.enemy && state.sectorIndex === 0 && state.encounterIndex === 0,
+      tutorialEnabled: tutorial.enabled,
+      autoPauseOnEnemy: tutorial.autoPauseOnEnemy,
+      shipUpgradeTab,
+    };
+  };
 
   /** Advances the sim and lets the audio director hear exactly what changed. */
   const advanceSim = (commands: readonly Wave1Command[], advance: boolean): void => {
@@ -283,37 +426,141 @@ function bootstrap(): void {
     const result = stepSim(prev, commands, advance);
     state = result.state;
     audio.onSimStep(prev, state, result.events, commands);
+    if (
+      advance &&
+      prev.enemy &&
+      prev.enemy.hull > 0 &&
+      !prev.victoryReward &&
+      state.victoryReward &&
+      (state.victoryReward.reason === 'hull_destroyed' || state.victoryReward.reason === 'flagship_phase_cleared')
+    ) {
+      const bp = getHullBlueprint(prev.enemy.blueprintId);
+      const isBoss = getFlagshipPhaseFromBlueprintId(prev.enemy.blueprintId) !== null;
+      transitions.startHullBreakup(prev.enemy, bp.spriteSlotId, bp.gridCols, bp.gridRows, isBoss, state.tick);
+      audio.emitTransition('onHullBreakup', {
+        blueprintId: prev.enemy.blueprintId,
+        displayName: prev.enemy.displayName,
+        isBoss,
+      });
+    }
+  };
+
+  const processTransitionEvents = (dtSec: number): void => {
+    const trEvents = transitions.advance(dtSec);
+    for (const ev of trEvents) {
+      if (ev.type === 'jump_warp') {
+        audio.emitTransition('onJumpWarp', { sectorIndex: ev.sectorIndex });
+      } else if (ev.type === 'commit_jump' && pendingJumpCommand) {
+        const cmd = pendingJumpCommand;
+        pendingJumpCommand = null;
+        const prevEnemy = state.enemy;
+        const prevEnc = state.encounterIndex;
+        advanceSim([cmd], false);
+        briefingVisible = false;
+        const spawnedHostile =
+          state.mode === 'combat' &&
+          state.enemy &&
+          state.enemy.hull > 0 &&
+          (!prevEnemy || prevEnemy.hull <= 0 || prevEnc !== state.encounterIndex);
+        if (spawnedHostile && state.enemy) {
+          transitions.startEnemyIntro();
+          audio.emitTransition('onEnemyArrive', {
+            blueprintId: state.enemy.blueprintId,
+            displayName: state.enemy.displayName,
+            isBoss: getFlagshipPhaseFromBlueprintId(state.enemy.blueprintId) !== null,
+          });
+        }
+      } else if (ev.type === 'jump_arrive') {
+        audio.emitTransition('onJumpArrive', {
+          beaconId: state.sectorMap.currentBeaconId,
+          sectorIndex: state.sectorIndex,
+          hazard: state.hazard,
+        });
+      } else if (ev.type === 'enemy_intro_done') {
+        if (state.mode === 'combat' && state.enemy && state.enemy.hull > 0) {
+          const prevStep = tutorial.step;
+          const res = notifyTutorialEnemyArrived(tutorial);
+          tutorial = res.next;
+          if (res.shouldAutoPause && !state.paused) {
+            advanceSim([{ type: 'set_paused', paused: true }], false);
+          }
+          if (res.enteredStep4) {
+            emitTutorialStep(prevStep, tutorial);
+          }
+        }
+      } else if (ev.type === 'hull_breakup_done') {
+        syncModalTransition();
+      }
+      uiDirty = true;
+    }
+    syncModalTransition();
+  };
+
+  const startSmoothJump = (cmd: Wave1Command, fromBeaconId: string, toBeaconId?: string): void => {
+    pendingJumpCommand = cmd;
+    briefingVisible = false;
+    if (state.mode === 'sector_map' || state.mode === 'sector_tree') {
+      state = { ...state, mode: 'combat', selectedWeaponSlot: null, activeTargetMode: 'none' };
+    }
+    const prevStep = tutorial.step;
+    tutorial = notifyTutorialJumpInitiated(tutorial);
+    emitTutorialStep(prevStep, tutorial);
+    transitions.startFullJump(state.sectorIndex);
+    audio.emitTransition('onJumpSpool', { fromBeaconId, toBeaconId, sectorIndex: state.sectorIndex });
+    refreshHoverTargets();
+    applyCursorStyle();
+    uiDirty = true;
   };
 
   const refreshHoverTargets = (): void => {
-    if (state.playtest.visible || !guard.pointerInside) {
+    if (state.playtest.visible || helpOpen || !guard.pointerInside) {
       hoveredEnemyRoomId = null;
       hoveredPlayerRoomId = null;
       hoveredDoorId = null;
+      currentTooltip = null;
+      lastHoverTargetId = null;
       return;
     }
-    if (state.mode === 'sector_map') {
+    if (state.mode === 'sector_map' && !transitions.isJumpActive) {
       hoveredEnemyRoomId = null;
       hoveredPlayerRoomId = null;
       hoveredDoorId = null;
       const beaconId = hitTestSectorBeacon(state, guard.pointerX, guard.pointerY);
       if (beaconId !== state.sectorMap.hoveredBeaconId) {
         state = stepSim(state, [{ type: 'hover_beacon', beaconId }], false).state;
+        if (beaconId) {
+          audio.emitTransition('onUiHover', { targetId: `beacon:${beaconId}` });
+        }
       }
-      return;
-    }
-    if (state.mode !== 'combat' || state.victoryReward) {
+    } else if (state.mode !== 'combat' || state.victoryReward || transitions.isJumpActive || transitions.isHullBreakupActive) {
       hoveredEnemyRoomId = null;
       hoveredPlayerRoomId = null;
       hoveredDoorId = null;
-      return;
+    } else {
+      const briefingCoversRight =
+        briefingVisible && !state.enemy && state.sectorIndex === 0 && state.encounterIndex === 0;
+      hoveredEnemyRoomId = state.enemy && !briefingCoversRight ? hitTestRoom(state.enemy, guard.pointerX, guard.pointerY) : null;
+      hoveredDoorId =
+        state.selectedWeaponSlot === null && state.activeTargetMode === 'none'
+          ? hitTestDoor(state.player, guard.pointerX, guard.pointerY)
+          : null;
+      hoveredPlayerRoomId = hoveredDoorId === null ? hitTestRoom(state.player, guard.pointerX, guard.pointerY) : null;
     }
-    hoveredEnemyRoomId = state.enemy ? hitTestRoom(state.enemy, guard.pointerX, guard.pointerY) : null;
-    hoveredDoorId =
-      state.selectedWeaponSlot === null && state.activeTargetMode === 'none'
-        ? hitTestDoor(state.player, guard.pointerX, guard.pointerY)
-        : null;
-    hoveredPlayerRoomId = hoveredDoorId === null ? hitTestRoom(state.player, guard.pointerX, guard.pointerY) : null;
+
+    currentTooltip = resolveHoverTooltip(state, guard.pointerX, guard.pointerY, audio.getHudState(), {
+      pointerInside: guard.pointerInside,
+      helpOpen,
+      hoveredDoorId,
+      hoveredPlayerRoomId,
+      hoveredEnemyRoomId,
+      draggingCrew: draggingCrewIds.length > 0,
+      jumpActive: transitions.isJumpActive,
+    });
+    const nextHoverId = currentTooltip?.id ?? null;
+    if (nextHoverId !== null && nextHoverId !== lastHoverTargetId) {
+      audio.emitTransition('onUiHover', { targetId: nextHoverId });
+    }
+    lastHoverTargetId = nextHoverId;
   };
 
   const applyCursorStyle = (): void => {
@@ -353,14 +600,99 @@ function bootstrap(): void {
     }
   };
 
-  const dispatchImmediate = (cmd: Wave1Command): void => {
+  const dispatchImmediate = (cmd: Wave1Command, instant: boolean = false): void => {
     if (cmd.type === 'debug' && cmd.action.type === 'set_fps_cap') {
       setFpsCap(cmd.action.cap);
       return;
     }
+    if (instant) {
+      pendingJumpCommand = null;
+      transitions.cancelAll();
+    } else if (cmd.type === 'jump_to_beacon') {
+      const curNode = state.sectorMap.nodes.find((n) => n.id === state.sectorMap.currentBeaconId);
+      const destNode = state.sectorMap.nodes.find((n) => n.id === cmd.beaconId);
+      if (
+        curNode &&
+        destNode &&
+        destNode.id !== curNode.id &&
+        curNode.neighborIds.includes(destNode.id) &&
+        canPlayerOpenJumpMap(state) &&
+        state.fuel > 0
+      ) {
+        startSmoothJump(cmd, curNode.id, destNode.id);
+        return;
+      }
+    } else if (cmd.type === 'select_next_sector') {
+      const curTree = state.sectorTree.nodes.find((n) => n.id === state.sectorTree.currentNodeId);
+      const nextTree = state.sectorTree.nodes.find((n) => n.id === cmd.nodeId);
+      if (curTree && nextTree && curTree.nextIds.includes(nextTree.id)) {
+        startSmoothJump(cmd, state.sectorMap.currentBeaconId, nextTree.id);
+        return;
+      }
+    }
+
+    const prevMode = state.mode;
+    const prevEnemy = state.enemy;
+    const prevEnc = state.encounterIndex;
+    const prevPaused = state.paused;
+    const prevStep = tutorial.step;
     const wasDrawerVisible = state.playtest.visible;
+
     advanceSim([cmd], false);
+
+    if (cmd.type === 'launch_hangar_ship' || (cmd.type === 'restart_run' && cmd.peaceful)) {
+      briefingVisible = true;
+      shipUpgradeTab = 'systems';
+      tutorial = beginTutorialForNewVoyage(tutorial);
+      emitTutorialStep(prevStep, tutorial);
+      if (!instant) {
+        transitions.startArrivalGlide(0);
+        audio.emitTransition('onJumpSpool', { fromBeaconId: 'hangar', toBeaconId: state.sectorMap.currentBeaconId, sectorIndex: 0 });
+        audio.emitTransition('onJumpArrive', { beaconId: state.sectorMap.currentBeaconId, sectorIndex: 0, hazard: 'none' });
+      }
+    } else if (cmd.type === 'open_title' || cmd.type === 'open_hangar') {
+      briefingVisible = false;
+      if (!instant && prevMode !== state.mode) {
+        transitions.startScreenFade();
+      }
+    } else if (!instant && (prevMode === 'title' || prevMode === 'hangar') && state.mode !== prevMode) {
+      transitions.startScreenFade();
+    }
+
+    if (cmd.type === 'open_ship_upgrade') {
+      shipUpgradeTab = 'systems';
+    }
+    if (cmd.type === 'adjust_system_power') {
+      tutorial = notifyTutorialPowerAdjusted(tutorial);
+    } else if (cmd.type === 'select_crew' && cmd.crewIds.length > 0) {
+      tutorial = notifyTutorialCrewSelected(tutorial);
+    } else if (cmd.type === 'order_crew_move' || cmd.type === 'recall_battle_stations') {
+      tutorial = notifyTutorialCrewOrdered(tutorial);
+    } else if (cmd.type === 'target_weapon' && cmd.roomId !== null) {
+      tutorial = notifyTutorialWeaponTargeted(tutorial);
+    } else if (prevPaused && !state.paused && state.mode === 'combat' && state.enemy && state.enemy.hull > 0) {
+      tutorial = notifyTutorialUnpausedInCombat(tutorial);
+    }
+    emitTutorialStep(prevStep, tutorial);
+
+    const newHostileEntered =
+      !instant &&
+      state.mode === 'combat' &&
+      state.enemy &&
+      state.enemy.hull > 0 &&
+      (!prevEnemy || prevEnemy.hull <= 0 || prevEnc !== state.encounterIndex);
+    if (newHostileEntered && state.enemy) {
+      briefingVisible = false;
+      transitions.startEnemyIntro();
+      audio.emitTransition('onEnemyArrive', {
+        blueprintId: state.enemy.blueprintId,
+        displayName: state.enemy.displayName,
+        isBoss: getFlagshipPhaseFromBlueprintId(state.enemy.blueprintId) !== null,
+      });
+    }
+
     flushDrawerTransition(wasDrawerVisible);
+    syncModalTransition();
     refreshHoverTargets();
     applyCursorStyle();
     uiDirty = true;
@@ -411,132 +743,133 @@ function bootstrap(): void {
   };
 
   const handlePlaytestButton = (id: PlaytestDrawerButtonId): void => {
+    const dispatchDebug = (cmd: Wave1Command): void => dispatchImmediate(cmd, true);
     uiDirty = true;
     if (id.startsWith('ship:')) {
-      dispatchImmediate({ type: 'debug_switch_ship', shipId: id.slice(5) });
+      dispatchDebug({ type: 'debug_switch_ship', shipId: id.slice(5) });
       return;
     }
     if (id.startsWith('species:')) {
-      dispatchImmediate({ type: 'debug_spawn_species', species: id.slice(8) as SpeciesId });
+      dispatchDebug({ type: 'debug_spawn_species', species: id.slice(8) as SpeciesId });
       return;
     }
     switch (id) {
       case 'open_hangar':
-        dispatchImmediate({ type: 'open_hangar' });
+        dispatchDebug({ type: 'open_hangar' });
         break;
       case 'fps_cap':
         setFpsCap(cycleFpsCap(fpsCap));
         break;
       case 'boss_sec8_map':
-        dispatchImmediate({ type: 'debug_warp_sector8_citadel' });
+        dispatchDebug({ type: 'debug_warp_sector8_citadel' });
         break;
       case 'boss_phase_1':
-        dispatchImmediate({ type: 'debug', action: { type: 'jump_flagship_phase', phase: 1 } });
+        dispatchDebug({ type: 'debug', action: { type: 'jump_flagship_phase', phase: 1 } });
         break;
       case 'boss_phase_2':
-        dispatchImmediate({ type: 'debug', action: { type: 'jump_flagship_phase', phase: 2 } });
+        dispatchDebug({ type: 'debug', action: { type: 'jump_flagship_phase', phase: 2 } });
         break;
       case 'boss_p2_surge':
-        dispatchImmediate({ type: 'debug_trigger_boss_surge', phase: 2, surgeKind: 'drone_overload' });
+        dispatchDebug({ type: 'debug_trigger_boss_surge', phase: 2, surgeKind: 'drone_overload' });
         break;
       case 'boss_phase_3':
-        dispatchImmediate({ type: 'debug', action: { type: 'jump_flagship_phase', phase: 3 } });
+        dispatchDebug({ type: 'debug', action: { type: 'jump_flagship_phase', phase: 3 } });
         break;
       case 'boss_p3_surge':
-        dispatchImmediate({ type: 'debug_trigger_boss_surge', phase: 3 });
+        dispatchDebug({ type: 'debug_trigger_boss_surge', phase: 3 });
         break;
       case 'boss_kill_crew':
-        dispatchImmediate({ type: 'debug_kill_all_boss_crew' });
+        dispatchDebug({ type: 'debug_kill_all_boss_crew' });
         break;
       case 'boss_victory':
-        dispatchImmediate({ type: 'debug_instant_victory' });
+        dispatchDebug({ type: 'debug_instant_victory' });
         break;
       case 'grant_all_systems':
-        dispatchImmediate({ type: 'debug_grant_all_systems' });
+        dispatchDebug({ type: 'debug_grant_all_systems' });
         break;
       case 'drone_test':
-        dispatchImmediate({ type: 'debug_trigger_drone_test' });
+        dispatchDebug({ type: 'debug_trigger_drone_test' });
         break;
       case 'cloak_test':
-        dispatchImmediate({ type: 'debug_trigger_cloak_test' });
+        dispatchDebug({ type: 'debug_trigger_cloak_test' });
         break;
       case 'hack_test':
-        dispatchImmediate({ type: 'debug_trigger_hack_test' });
+        dispatchDebug({ type: 'debug_trigger_hack_test' });
         break;
       case 'teleporter_test':
-        dispatchImmediate({ type: 'debug_trigger_teleporter_test' });
+        dispatchDebug({ type: 'debug_trigger_teleporter_test' });
         break;
       case 'mind_control_test':
-        dispatchImmediate({ type: 'debug_trigger_mind_control_test' });
+        dispatchDebug({ type: 'debug_trigger_mind_control_test' });
         break;
       case 'lockdown_test':
-        dispatchImmediate({ type: 'debug_trigger_lockdown' });
+        dispatchDebug({ type: 'debug_trigger_lockdown' });
         break;
       case 'battery_test':
-        dispatchImmediate({ type: 'debug_trigger_battery_test' });
+        dispatchDebug({ type: 'debug_trigger_battery_test' });
         break;
       case 'hazard_asteroids':
-        dispatchImmediate({ type: 'debug_trigger_hazard', hazard: 'asteroids', primed: true });
+        dispatchDebug({ type: 'debug_trigger_hazard', hazard: 'asteroids', primed: true });
         break;
       case 'hazard_solar_flare':
-        dispatchImmediate({ type: 'debug_trigger_hazard', hazard: 'solar_flare', primed: true });
+        dispatchDebug({ type: 'debug_trigger_hazard', hazard: 'solar_flare', primed: true });
         break;
       case 'hazard_pulsar':
-        dispatchImmediate({ type: 'debug_trigger_hazard', hazard: 'pulsar', primed: true });
+        dispatchDebug({ type: 'debug_trigger_hazard', hazard: 'pulsar', primed: true });
         break;
       case 'hazard_ion_storm':
-        dispatchImmediate({ type: 'debug_trigger_hazard', hazard: 'ion_storm', primed: true });
+        dispatchDebug({ type: 'debug_trigger_hazard', hazard: 'ion_storm', primed: true });
         break;
       case 'hazard_asb':
-        dispatchImmediate({ type: 'debug_trigger_hazard', hazard: 'anti_ship_battery', primed: true });
+        dispatchDebug({ type: 'debug_trigger_hazard', hazard: 'anti_ship_battery', primed: true });
         break;
       case 'hazard_clear':
-        dispatchImmediate({ type: 'debug', action: { type: 'set_hazard', hazard: 'none' } });
+        dispatchDebug({ type: 'debug', action: { type: 'set_hazard', hazard: 'none' } });
         break;
       case 'open_blue_event':
-        dispatchImmediate({ type: 'debug_open_blue_event' });
+        dispatchDebug({ type: 'debug_open_blue_event' });
         break;
       case 'grant_scanner':
-        dispatchImmediate({ type: 'debug_grant_scanner', toggle: true });
+        dispatchDebug({ type: 'debug_grant_scanner', toggle: true });
         break;
       case 'trigger_surrender':
-        dispatchImmediate({ type: 'debug_trigger_surrender', isSlaver: true });
+        dispatchDebug({ type: 'debug_trigger_surrender', isSlaver: true });
         break;
       case 'open_sector_tree':
-        dispatchImmediate({ type: 'open_sector_tree' });
+        dispatchDebug({ type: 'open_sector_tree' });
         break;
       case 'advance_sector':
-        dispatchImmediate({ type: 'debug_advance_sector' });
+        dispatchDebug({ type: 'debug_advance_sector' });
         break;
       case 'god_mode':
-        dispatchImmediate({ type: 'debug', action: { type: 'toggle_flag', flag: 'godMode' } });
+        dispatchDebug({ type: 'debug', action: { type: 'toggle_flag', flag: 'godMode' } });
         break;
       case 'max_ship':
-        dispatchImmediate({ type: 'debug_max_ship' });
+        dispatchDebug({ type: 'debug_max_ship' });
         break;
       case 'grant_scrap':
-        dispatchImmediate({ type: 'debug', action: { type: 'grant_scrap', amount: 500 } });
+        dispatchDebug({ type: 'debug', action: { type: 'grant_scrap', amount: 500 } });
         break;
       case 'instant_charge':
-        dispatchImmediate({ type: 'debug_instant_charge' });
+        dispatchDebug({ type: 'debug_instant_charge' });
         break;
       case 'spawn_boarder':
-        dispatchImmediate({ type: 'debug', action: { type: 'spawn_boarder', species: 'chitin', roomId: 2 } });
+        dispatchDebug({ type: 'debug', action: { type: 'spawn_boarder', species: 'chitin', roomId: 2 } });
         break;
       case 'ignite_fire':
-        dispatchImmediate({ type: 'debug', action: { type: 'ignite_room', side: 'player', roomId: 11 } });
+        dispatchDebug({ type: 'debug', action: { type: 'ignite_room', side: 'player', roomId: 11 } });
         break;
       case 'hull_breach':
-        dispatchImmediate({ type: 'debug', action: { type: 'breach_room', side: 'player', roomId: 12 } });
+        dispatchDebug({ type: 'debug', action: { type: 'breach_room', side: 'player', roomId: 12 } });
         break;
       case 'next_battle':
-        dispatchImmediate({ type: 'debug_jump_next_battle' });
+        dispatchDebug({ type: 'debug_jump_next_battle' });
         break;
       case 'open_store':
-        dispatchImmediate({ type: 'debug_jump_store' });
+        dispatchDebug({ type: 'debug_jump_store' });
         break;
       case 'hit_planes':
-        dispatchImmediate({ type: 'debug', action: { type: 'toggle_flag', flag: 'showHitPlanes' } });
+        dispatchDebug({ type: 'debug', action: { type: 'toggle_flag', flag: 'showHitPlanes' } });
         break;
       case 'audio_music':
         audio.setLevel('music', ((audio.getHudState().musicLevel + 1) % (AUDIO_LEVEL_MAX + 1)) as AudioLevel);
@@ -585,6 +918,8 @@ function bootstrap(): void {
     hoveredEnemyRoomId = null;
     hoveredPlayerRoomId = null;
     hoveredDoorId = null;
+    currentTooltip = null;
+    lastHoverTargetId = null;
     uiDirty = true;
   });
 
@@ -613,7 +948,37 @@ function bootstrap(): void {
       if (pointInRect(pt.x, pt.y, drawer.panel)) return;
     }
 
-    // 1A. Music / SFX chips (hangar header or top bar)
+    // 1A. Quick Controls / `[?] HELP` overlay intercepts clicks while open
+    if (helpOpen) {
+      if (isRight) {
+        toggleHelpModal();
+        return;
+      }
+      const hLayout = getHelpModalLayout();
+      if (pointInRect(pt.x, pt.y, hLayout.closeButton) || !pointInRect(pt.x, pt.y, hLayout.panel)) {
+        toggleHelpModal();
+        return;
+      }
+      if (pointInRect(pt.x, pt.y, hLayout.autoPauseToggleButton)) {
+        tutorial = setAutoPauseOnEnemy(tutorial, !tutorial.autoPauseOnEnemy, storage);
+        uiDirty = true;
+        return;
+      }
+      if (pointInRect(pt.x, pt.y, hLayout.tutorialToggleButton)) {
+        const nextOn = !tutorial.enabled;
+        tutorial = setTutorialEnabled(tutorial, nextOn, storage);
+        if (nextOn && state.mode === 'combat' && !state.enemy && state.encounterIndex === 0) {
+          const prevStep = tutorial.step;
+          tutorial = beginTutorialForNewVoyage(tutorial);
+          emitTutorialStep(prevStep, tutorial);
+        }
+        uiDirty = true;
+        return;
+      }
+      return;
+    }
+
+    // 1B. Music / SFX chips (title, hangar header, or top bar)
     const audioHit = isRight ? null : hitTestAudioControl(state.mode, pt.x, pt.y);
     if (audioHit) {
       if (audioHit.level === null) audio.toggleMute(audioHit.channel);
@@ -623,9 +988,38 @@ function bootstrap(): void {
       return;
     }
 
-    // 1B. Pre-run 7-ship Hangar select screen
+    // 1C. Serene deep-space Title Screen
+    if (state.mode === 'title') {
+      if (isRight) return;
+      const tLayout = getTitleScreenLayout();
+      if (pointInRect(pt.x, pt.y, tLayout.newVoyageButton)) {
+        dispatchImmediate({ type: 'open_hangar' });
+        return;
+      }
+      if (pointInRect(pt.x, pt.y, tLayout.tutorialToggleButton)) {
+        tutorial = setTutorialEnabled(tutorial, !tutorial.enabled, storage);
+        uiDirty = true;
+        return;
+      }
+      if (pointInRect(pt.x, pt.y, tLayout.controlsButton)) {
+        toggleHelpModal();
+        return;
+      }
+      return;
+    }
+
+    // 1D. Pre-run 7-ship Hangar select screen
     if (state.mode === 'hangar') {
       if (isRight) return;
+      const hExtras = getHangarHeaderExtras();
+      if (pointInRect(pt.x, pt.y, hExtras.titleButton)) {
+        dispatchImmediate({ type: 'open_title' });
+        return;
+      }
+      if (pointInRect(pt.x, pt.y, hExtras.helpButton)) {
+        toggleHelpModal();
+        return;
+      }
       const hangar = getHangarScreenLayout();
       for (const tab of hangar.shipTabs) {
         if (pointInRect(pt.x, pt.y, tab.rect)) {
@@ -652,8 +1046,28 @@ function bootstrap(): void {
       return;
     }
 
-    // 2. Top bar speed, FPS cap cycle & jump buttons (always accessible)
+    // Swallow playfield/modal clicks during hyperdrive jump; let hull breakup skip gently after beat
+    if (transitions.isJumpActive) {
+      return;
+    }
+    if (transitions.isHullBreakupActive) {
+      if (!isRight && transitions.skipHullBreakupIfPastMin(0.35)) {
+        audio.emitTransition('onModalOpen', { modalId: 'victory_reward' });
+        uiDirty = true;
+      }
+      return;
+    }
+
+    // 2. Top bar Ship Upgrades, Help, Scrap quick-link, speed, FPS cap cycle & jump buttons
     if (!isRight) {
+      if (pointInRect(pt.x, pt.y, getTopBarShipButtonRect()) || pointInRect(pt.x, pt.y, getTopBarScrapClickRect())) {
+        dispatchImmediate({ type: 'open_ship_upgrade' });
+        return;
+      }
+      if (pointInRect(pt.x, pt.y, getTopBarHelpButtonRect())) {
+        toggleHelpModal();
+        return;
+      }
       if (pointInRect(pt.x, pt.y, getFpsCapChipRect())) {
         setFpsCap(cycleFpsCap(fpsCap));
         return;
@@ -668,6 +1082,70 @@ function bootstrap(): void {
         dispatchImmediate({ type: 'open_sector_map' });
         return;
       }
+    }
+
+    // 2B. Guided First-Jump Tutorial strip buttons (`NEXT`/`DONE` and `SKIP TUTORIAL`)
+    const tutView = getActiveTutorialView();
+    if (tutView && !isRight) {
+      const tutLayout = getTutorialStripLayout(tutView.placement);
+      if (pointInRect(pt.x, pt.y, tutLayout.skipButton)) {
+        tutorial = skipTutorial(tutorial, storage);
+        uiDirty = true;
+        return;
+      }
+      if (pointInRect(pt.x, pt.y, tutLayout.nextButton)) {
+        const prevStep = tutorial.step;
+        tutorial = advanceTutorialStep(tutorial);
+        emitTutorialStep(prevStep, tutorial);
+        uiDirty = true;
+        return;
+      }
+    }
+
+    // 2C. Ship Upgrades, Gear/Cargo & Crew modal (`U`)
+    if (state.mode === 'ship_upgrade') {
+      if (isRight) {
+        dispatchImmediate({ type: 'close_overlay_screen' });
+        return;
+      }
+      const uLayout = getShipUpgradeModalLayout(state);
+      if (pointInRect(pt.x, pt.y, uLayout.closeButton)) {
+        dispatchImmediate({ type: 'close_overlay_screen' });
+        return;
+      }
+      for (const tab of uLayout.tabs) {
+        if (pointInRect(pt.x, pt.y, tab.rect)) {
+          shipUpgradeTab = tab.id;
+          uiDirty = true;
+          return;
+        }
+      }
+      if (shipUpgradeTab === 'systems') {
+        if (pointInRect(pt.x, pt.y, uLayout.reactorButton)) {
+          dispatchImmediate({ type: 'upgrade_player_reactor' });
+          return;
+        }
+        for (const sysBtn of uLayout.systemButtons) {
+          if (pointInRect(pt.x, pt.y, sysBtn.rect)) {
+            dispatchImmediate({ type: 'upgrade_player_system', systemId: sysBtn.systemId });
+            return;
+          }
+        }
+      } else if (shipUpgradeTab === 'gear') {
+        for (const wBtn of uLayout.cargoWeaponButtons) {
+          if (pointInRect(pt.x, pt.y, wBtn.rect)) {
+            dispatchImmediate({ type: 'equip_cargo_weapon', cargoIndex: wBtn.cargoIndex });
+            return;
+          }
+        }
+        for (const dBtn of uLayout.cargoDroneButtons) {
+          if (pointInRect(pt.x, pt.y, dBtn.rect)) {
+            dispatchImmediate({ type: 'equip_cargo_drone', cargoIndex: dBtn.cargoIndex });
+            return;
+          }
+        }
+      }
+      return;
     }
 
     // 3. Overlay screens (Sector Map, Sector Tree, Event, Surrender, Store, Victory Reward, Victory, Defeat)
@@ -755,7 +1233,7 @@ function bootstrap(): void {
       if (isRight) return;
       const vic = getRunVictoryLayout();
       if (pointInRect(pt.x, pt.y, vic.playAgainButton)) {
-        dispatchImmediate({ type: 'restart_run', startMode: 'combat' });
+        dispatchImmediate({ type: 'restart_run', startMode: 'combat', peaceful: true });
       } else if (pointInRect(pt.x, pt.y, vic.hangarButton)) {
         dispatchImmediate({ type: 'restart_run', startMode: 'hangar' });
       }
@@ -766,7 +1244,7 @@ function bootstrap(): void {
       if (isRight) return;
       const def = getDefeatModalRects();
       if (pointInRect(pt.x, pt.y, def.restartButton)) {
-        dispatchImmediate({ type: 'restart_run', startMode: 'combat' });
+        dispatchImmediate({ type: 'restart_run', startMode: 'combat', peaceful: true });
       } else if (pointInRect(pt.x, pt.y, def.hangarButton)) {
         dispatchImmediate({ type: 'restart_run', startMode: 'hangar' });
       }
@@ -797,6 +1275,31 @@ function bootstrap(): void {
         }
       }
       return;
+    }
+
+    // 3B. Peaceful Sector 1 Beacon 0 Mission Briefing card buttons
+    if (
+      !isRight &&
+      briefingVisible &&
+      state.mode === 'combat' &&
+      !state.enemy &&
+      state.sectorIndex === 0 &&
+      state.encounterIndex === 0
+    ) {
+      const bLayout = getBeaconBriefingLayout();
+      if (pointInRect(pt.x, pt.y, bLayout.jumpButton)) {
+        dispatchImmediate({ type: 'open_sector_map' });
+        return;
+      }
+      if (pointInRect(pt.x, pt.y, bLayout.upgradeButton)) {
+        dispatchImmediate({ type: 'open_ship_upgrade' });
+        return;
+      }
+      if (pointInRect(pt.x, pt.y, bLayout.dismissButton)) {
+        briefingVisible = false;
+        uiDirty = true;
+        return;
+      }
     }
 
     // 4. Right-click cancels armed tactical system / weapon targeting first
@@ -1064,7 +1567,33 @@ function bootstrap(): void {
       }
       return;
     }
+    if (ev.key === '?' || ev.key === 'F1') {
+      ev.preventDefault();
+      if (!state.playtest.visible) {
+        toggleHelpModal();
+      }
+      return;
+    }
+    if (helpOpen) {
+      if (ev.key === 'Escape' || ev.code === 'Space') {
+        ev.preventDefault();
+        toggleHelpModal();
+      }
+      return;
+    }
+    if (state.mode === 'title' && !state.playtest.visible) {
+      if (ev.key === 'Enter' || ev.code === 'Space') {
+        ev.preventDefault();
+        dispatchImmediate({ type: 'open_hangar' });
+      }
+      return;
+    }
     if (state.mode === 'hangar' && !state.playtest.visible) {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        dispatchImmediate({ type: 'open_title' });
+        return;
+      }
       const lowerH = ev.key.toLowerCase();
       if (ev.key === 'ArrowLeft' || lowerH === 'a') {
         ev.preventDefault();
@@ -1118,6 +1647,14 @@ function bootstrap(): void {
     }
     if (ev.code === 'Space') {
       ev.preventDefault();
+      if (transitions.isHullBreakupActive) {
+        if (transitions.skipHullBreakupIfPastMin(0.35)) {
+          audio.emitTransition('onModalOpen', { modalId: 'victory_reward' });
+          uiDirty = true;
+        }
+        return;
+      }
+      if (transitions.isJumpActive) return;
       dispatchImmediate({ type: 'toggle_pause' });
       return;
     }
@@ -1195,7 +1732,13 @@ function bootstrap(): void {
     } else if (lower === 'v' && state.mode === 'combat') {
       dispatchImmediate({ type: 'toggle_global_autofire' });
     } else if (lower === 'j') {
-      dispatchImmediate({ type: 'open_sector_map' });
+      if (state.mode !== 'title' && state.mode !== 'hangar' && !transitions.isJumpActive) {
+        dispatchImmediate({ type: 'open_sector_map' });
+      }
+    } else if (lower === 'u') {
+      if (!transitions.isJumpActive && !transitions.isHullBreakupActive) {
+        dispatchImmediate({ type: 'open_ship_upgrade' });
+      }
     } else if (lower === 'h') {
       dispatchImmediate({ type: 'debug', action: { type: 'toggle_flag', flag: 'showHitPlanes' } });
     }
@@ -1231,13 +1774,31 @@ function bootstrap(): void {
       renderFrameCount,
       renderFrame: lastRenderSample,
       audio: audio.getSnapshot(),
+      transition: transitions.getRenderState(),
+      tutorial,
+      helpOpen,
+      briefingVisible,
+      hoverTooltip: currentTooltip,
     }),
     dispatch: (command: Wave1Command) => {
-      dispatchImmediate(command);
+      dispatchImmediate(command, true);
       render(state.paused ? 1 : accumulator / SIM_CLOCK.fixedDtSec);
     },
     setFpsCap: (cap: FpsCapOption) => {
       setFpsCap(cap);
+      render(state.paused ? 1 : accumulator / SIM_CLOCK.fixedDtSec);
+    },
+    setTransitionHooks: (hooks: AudioTransitionHooks) => {
+      audio.setTransitionHooks(hooks);
+    },
+    advanceTransitionMs: (ms: number) => {
+      let rem = Math.max(0, ms) / 1000;
+      while (rem > 0) {
+        const chunk = Math.min(0.05, rem);
+        processTransitionEvents(chunk);
+        rem -= chunk;
+      }
+      refreshHoverTargets();
       render(state.paused ? 1 : accumulator / SIM_CLOCK.fixedDtSec);
     },
     stepTicks: (count: number) => {
@@ -1279,7 +1840,10 @@ function bootstrap(): void {
       uiDirty = true;
     }
 
-    const speed = state.paused ? 0 : state.activeSpeed;
+    processTransitionEvents(rawDelta);
+
+    const freezeForTransition = transitions.shouldFreezeCombatClock;
+    const speed = state.paused || freezeForTransition ? 0 : state.activeSpeed;
     accumulator += rawDelta * speed;
     if (commandQueue.length > 0) {
       const batch = commandQueue.splice(0, commandQueue.length);
@@ -1298,6 +1862,15 @@ function bootstrap(): void {
     if (steppedTicks > 0) {
       refreshHoverTargets();
       applyCursorStyle();
+    }
+    const passiveVisualAnim =
+      state.mode === 'title' ||
+      state.mode === 'hangar' ||
+      transitions.isAnyMotionActive ||
+      tutorial.phase === 'active' ||
+      (briefingVisible && state.mode === 'combat' && !state.enemy);
+    if (passiveVisualAnim) {
+      uiDirty = true;
     }
 
     audio.onFrame(state);

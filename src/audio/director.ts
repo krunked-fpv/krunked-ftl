@@ -215,7 +215,10 @@ export function deriveSfxCues(
   for (const cmd of commands) {
     if (cmd.type === 'toggle_pause' && prev.paused !== next.paused && isInCombatSpace(next)) {
       cues.push({ id: next.paused ? 'pause_on' : 'pause_off' });
-    } else if (cmd.type === 'buy_store_item' && next.scrap < prev.scrap) {
+    } else if (
+      (cmd.type === 'buy_store_item' || cmd.type === 'upgrade_player_reactor' || cmd.type === 'upgrade_player_system') &&
+      next.scrap < prev.scrap
+    ) {
       cues.push({ id: 'store_purchase' });
     } else if (cmd.type === 'select_event_choice' && prev.activeEvent?.choices[cmd.choiceIndex]?.isBlue && next !== prev) {
       cues.push({ id: 'blue_option' });

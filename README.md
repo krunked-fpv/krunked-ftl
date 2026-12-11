@@ -16,16 +16,46 @@ npm test           # vitest run (contracts, purity boundary, IP firewall, parity
 npm run build      # vite build -> dist/
 ```
 
-Wave 0 skeleton hotkeys:
-- `Space` — pause / resume fixed `60 Hz` loop
-- `1` / `2` / `3` — `0.5x` / `1x` / `2x` simulation speed
-- `B` — toggle `standard` (`8x7`) vs `boss` (`10x8`) native `24x24` target grid proof
-- `F9` — toggle Wave 1 Playtest Drawer overlay contract
+### Live Controls & Hotkeys (`src/main.ts`)
 
-Wave 4 audio & map hotkeys:
-- `M` — mute / unmute all audio (`Shift+M` — music only; hazard SFX stay audible)
-- `J` — open the sector map (moved from `M`)
-- Top-bar / hangar-header Music and SFX chips — click the icon to mute, click a bar to set the level (saved in `localStorage`)
+| Context | Input | Action |
+| --- | --- | --- |
+| **Title Screen** | `Enter` / `Space` | Open Orbital Cruiser Hangar |
+| **Hangar** | `ArrowLeft` / `A`, `ArrowRight` / `D` | Cycle player cruiser hulls |
+| **Hangar** | `1`–`7` | Select cruiser hull directly |
+| **Hangar** | `Enter` / `Space` | Launch Voyage onto peaceful Sector 1 Beacon 0 |
+| **Hangar** | `Esc` | Return to Title Screen |
+| **Time & Pause** | `Space` | Pause / resume fixed `60 Hz` sim (all tactical orders stay instant; skips hull breakup after `0.35s`) |
+| **Time & Pause** | `[` / `-` and `]` / `=` / `+` | Step simulation speed down / up (`0.5x` / `1x` / `2x`) |
+| **Reactor & Systems** | `L-Click` / `R-Click` system bar | Add `+1` / pull `-1` reactor power bar instantly |
+| **Active Systems** | `C` | Activate Cloaking (`+60%` evade, pauses enemy weapon charge) |
+| **Active Systems** | `T` / `G` | Teleporter target mode: send / recall boarders |
+| **Active Systems** | `K` | Launch Hacking pod (`-1` drone part) or pulse latched room |
+| **Active Systems** | `N` | Mind Control target mode (convert foe or cleanse mind-controlled ally) |
+| **Active Systems** | `B` | Activate Backup Battery temporary power surge |
+| **Active Systems** | `L` | Activate Prism crew room stasis lockdown |
+| **Weapons** | `1`–`4` (or `L-Click` slot) | Arm weapon slot (powers on if unpowered); click enemy room (drag for beams) |
+| **Weapons** | `Ctrl+1`–`4` (or `Ctrl+Click` slot) | Toggle per-weapon auto-fire independently of global `AUTO` |
+| **Weapons** | `Shift+1`–`4` (or `Shift+Click` slot) | Cycle per-weapon Volley-Sync link group |
+| **Weapons** | `R-Click` weapon slot / canvas | Depower weapon slot / cancel armed weapon or system target mode |
+| **Weapons** | `V` | Toggle global auto-fire |
+| **Drones** | `5`–`7` (or `L-Click` / `R-Click` slot) | Toggle deploy / depower drone slots `1`–`3` |
+| **Crew** | `L-Click` portrait or deck sprite | Select crew (`Shift+Click` to multi-select) |
+| **Crew** | `L-Click` / `R-Click` room (or drag) | Move selected crew to target room (right-click enemy room for boarders) |
+| **Crew** | `Enter` / `R` | Save / recall battle stations (during live bridge view) |
+| **Doors & Airlocks** | `L-Click` door or airlock | Toggle individual interior door or exterior airlock |
+| **Doors & Airlocks** | `Z` / `Shift+Z` | Open all interior doors / open all doors including outer airlocks (vent) |
+| **Doors & Airlocks** | `X` | Close and seal all interior doors and outer airlocks |
+| **Navigation & Modals** | `J` | Open / close Sector Jump Map (when clear or hyperdrive charged) |
+| **Navigation & Modals** | `U` | Open / close Ship Upgrades, Gear/Cargo & Crew modal (`ship_upgrade`) |
+| **Events & Hails** | `1`–`6`, `Enter` / `Space` | Pick event option (`1`–`6`), continue resolved event (`Enter` / `Space`) |
+| **Surrender Hail** | `1` / `2` (`3` vs slaver) | Accept surrender / ransom captive (slaver) / refuse hail |
+| **Help & Overlay** | `?` / `F1` | Toggle 1-screen Quick Controls sheet (auto-pauses combat while open) |
+| **Help & Overlay** | `Esc` | Close active drawer / overlay or cancel targeting |
+| **Audio** | `M` / `Shift+M` | Mute / unmute all audio / mute music only (hazard SFX stay audible) |
+| **Audio Chips** | Title / Hangar / Top-bar chips | Click icon to mute or pip bars (`1`–`4`) to set volume (persisted in `localStorage`) |
+| **QA / Debug** | `H` | Toggle `hitPlaneX` bow-crossing boundary overlay |
+| **QA / Debug** | `F9` | Toggle Playtest Drawer overlay (instant warps & sandbox triggers) |
 
 ---
 

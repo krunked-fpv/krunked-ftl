@@ -13,6 +13,8 @@
  * - Zero browser-antialiased `fillText` / `strokeText`, zero SVG, `imageSmoothingEnabled = false`.
  */
 
+import { IDLE_TRANSITION_RENDER_STATE, type TransitionRenderState } from '../app/transitions';
+import type { TutorialViewState } from '../app/tutorial';
 import { drawSprite1x, getSprite, hasSprite } from '../assets/atlasLoader';
 import {
   ACTIVE_SYSTEM_TIMINGS,
@@ -87,6 +89,7 @@ import {
   getDroneTrayRects,
   getEventModalLayout,
   getFpsCapChipRect,
+  getHangarHeaderExtras,
   getHangarScreenLayout,
   getJumpButtonRect,
   getPlaytestDrawerLayout,
@@ -97,11 +100,26 @@ import {
   getSpeedChipRects,
   getStoreModalLayout,
   getSurrenderModalLayout,
+  getTopBarHelpButtonRect,
+  getTopBarShipButtonRect,
   getVictoryModalRects,
   getWeaponTrayRects,
   hitTestSectorTreeNode,
   pointInRect,
+  type ShipUpgradeTabId,
 } from './hitTest';
+import {
+  drawBeaconBriefingCard,
+  drawBlackoutVeil,
+  drawHullBreakupOverlay,
+  drawHyperdriveEngineFlare,
+  drawQuickControlsModal,
+  drawShipUpgradeModal,
+  drawTitleScreen,
+  drawTutorialOverlay,
+  drawWarpStreaksOverlay,
+} from './overlays';
+import { drawHoverTooltip, type HoverTooltipSpec } from './tooltips';
 import {
   drawActiveBeamHoney,
   drawBossSurgeTelegraphBars,
@@ -138,6 +156,15 @@ export interface RenderUiOverlayState {
   readonly fpsCap: FpsCapOption;
   readonly inputMode: 'mouse' | 'gamepad';
   readonly audio: AudioHudState;
+  readonly visualTimeSec?: number;
+  readonly transition?: TransitionRenderState;
+  readonly tutorial?: TutorialViewState | null;
+  readonly hoverTooltip?: HoverTooltipSpec | null;
+  readonly helpOpen?: boolean;
+  readonly briefingVisible?: boolean;
+  readonly tutorialEnabled?: boolean;
+  readonly autoPauseOnEnemy?: boolean;
+  readonly shipUpgradeTab?: ShipUpgradeTabId;
 }
 
 export interface InterpolatedPointSample {
@@ -930,7 +957,10 @@ function drawShieldLayers(
   ship: ShipRenderSnapshot,
   tick: number,
   maxOvershieldHp: number = 0,
+  chargeSweepT: number = 1,
 ): void {
+  if (chargeSweepT <= 0.01) return;
+  const maxAngle = chargeSweepT >= 0.999 ? 360 : Math.max(8, Math.round(360 * chargeSweepT));
   const { cx, cy, rx, ry } = ship.boundary.shieldEllipse;
   const pulse = (Math.floor(tick / 12) & 1) === 0;
 
@@ -967,7 +997,7 @@ function drawShieldLayers(
     // Soft dithered hex-rim sheen strictly near outer edge (1px crisp native steps)
     if (isOuter) {
       ctx.fillStyle = 'rgba(73, 198, 242, 0.14)';
-      for (let a = 0; a < 360; a += 3) {
+      for (let a = 0; a < maxAngle; a += 3) {
         const rad = (a * Math.PI) / 180;
         const px = Math.round(cx + Math.cos(rad) * (lrx - 3));
         const py = Math.round(cy + Math.sin(rad) * (lry - 3));
@@ -978,7 +1008,7 @@ function drawShieldLayers(
     }
 
     ctx.fillStyle = isOuter ? PALETTE.shieldDeep : 'rgba(29, 105, 150, 0.65)';
-    for (let a = 0; a < 360; a += 2) {
+    for (let a = 0; a < maxAngle; a += 2) {
       const rad = (a * Math.PI) / 180;
       const px = Math.round(cx + Math.cos(rad) * (lrx - 1));
       const py = Math.round(cy + Math.sin(rad) * (lry - 1));
@@ -988,13 +1018,20 @@ function drawShieldLayers(
     }
 
     ctx.fillStyle = isOuter ? (pulse ? '#7ae0ff' : PALETTE.shieldCyan) : '#3da8d4';
-    for (let a = 0; a < 360; a += 1) {
+    for (let a = 0; a < maxAngle; a += 1) {
       const rad = (a * Math.PI) / 180;
       const px = Math.round(cx + Math.cos(rad) * lrx);
       const py = Math.round(cy + Math.sin(rad) * lry);
       if (isOuter ? a % 8 !== 7 : a % 4 < 3) {
         ctx.fillRect(px, py, 1, 1);
       }
+    }
+    if (isOuter && maxAngle < 360) {
+      const leadRad = (maxAngle * Math.PI) / 180;
+      const lx = Math.round(cx + Math.cos(leadRad) * lrx);
+      const ly = Math.round(cy + Math.sin(leadRad) * lry);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(lx - 1, ly - 1, 3, 3);
     }
   }
 }
@@ -1050,6 +1087,7 @@ function drawShip(
   state: SimState,
   ui: RenderUiOverlayState,
   alpha: number,
+  shieldChargeSweepT: number = 1,
 ): void {
   const bp = getHullBlueprint(ship.blueprintId);
   const tile = DISPLAY_CONTRACT.deckTilePx;
@@ -1562,7 +1600,7 @@ function drawShip(
     const anchor = getDoorAnchorPx(ox, oy, doorBp);
     const hovered = ship.side === 'player' && ui.hoveredDoorId === doorBp.id;
 
-    if (hovered) {
+    if (hovered && ui.hoverTooltip === undefined) {
       ctx.fillStyle = PALETTE.autoFireGold;
       if (doorBp.orientation === 'vertical') {
         ctx.fillRect(anchor.x - 4, anchor.y - 9, 8, 18);
@@ -1862,7 +1900,7 @@ function drawShip(
   }
 
   // Layer 7: Pixel-stepped concentric shield bubbles & Dreadnought Phase 3 Super-Shield lattice
-  drawShieldLayers(ctx, ship, state.tick, isFlagshipBlueprintId(ship.blueprintId) ? state.flagship.maxOvershieldHp : 0);
+  drawShieldLayers(ctx, ship, state.tick, isFlagshipBlueprintId(ship.blueprintId) ? state.flagship.maxOvershieldHp : 0, shieldChargeSweepT);
 
   // Optional `hitPlaneX` tactical boundary guide (toggled via F9 or H)
   if (state.playtest.showHitPlanes) {
@@ -2164,6 +2202,28 @@ function drawTopBar(ctx: CanvasRenderingContext2D, state: SimState, ui: RenderUi
   if (state.playtest.godMode) {
     drawPixelText(ctx, 'GOD', s.hullPanel.x + 28, s.hullPanel.y + 5, PALETTE.autoFireGold);
   }
+  const shipChip = getTopBarShipButtonRect();
+  const shipActive = state.mode === 'ship_upgrade';
+  drawRetroButton(ctx, shipChip, {
+    fill: shipActive ? '#3f3518' : '#242c3a',
+    topEdge: shipActive ? PALETTE.autoFireGold : '#9c864e',
+    hovered: ui.pointerInside && pointInRect(ui.pointerX, ui.pointerY, shipChip),
+    shadowPx: 1,
+    outlinePx: 1,
+  });
+  drawPixelText(ctx, 'SHIP[U]', shipChip.x + 6, shipChip.y + 3, shipActive ? PALETTE.autoFireGold : '#e6d39c', false);
+
+  const helpChip = getTopBarHelpButtonRect();
+  const helpActive = Boolean(ui.helpOpen);
+  drawRetroButton(ctx, helpChip, {
+    fill: helpActive ? '#1b3d4f' : '#212b38',
+    topEdge: helpActive ? PALETTE.textBlueOption : PALETTE.shieldCyan,
+    hovered: ui.pointerInside && pointInRect(ui.pointerX, ui.pointerY, helpChip),
+    shadowPx: 1,
+    outlinePx: 1,
+  });
+  drawPixelText(ctx, '[?]HELP', helpChip.x + 6, helpChip.y + 3, PALETTE.textBlueOption, false);
+
   const hullStr = `${String(p.hull).padStart(2, '0')}/${p.maxHull}`;
   drawPixelText(ctx, hullStr, s.hullPanel.x + s.hullPanel.w - measurePixelText(hullStr) - 5, s.hullPanel.y + 5, hullColor);
   for (let i = 0; i < p.maxHull; i += 1) {
@@ -2273,9 +2333,11 @@ function drawTopBar(ctx: CanvasRenderingContext2D, state: SimState, ui: RenderUi
   const inCombatEscape = canJump && Boolean(state.enemy && state.enemy.hull > 0) && state.mode === 'combat';
   const chargeRatio = Math.max(0, Math.min(1, state.warpChargeSec / Math.max(1, state.warpChargeRequiredSec)));
   const jumpHovered = pointInRect(ui.pointerX, ui.pointerY, jumpRect);
+  const beaconZeroPulse =
+    canJump && !state.enemy && state.mode === 'combat' && state.encounterIndex === 0 && Math.floor((ui.visualTimeSec ?? 0) * 2.6) % 2 === 0;
   drawRetroButton(ctx, { ...jumpRect, h: jumpRect.h - 2 }, {
-    fill: state.mode === 'sector_map' ? '#2c5a4f' : inCombatEscape ? '#204f5c' : canJump ? '#23473c' : '#262430',
-    topEdge: inCombatEscape ? PALETTE.shieldCyan : canJump ? '#56b597' : PALETTE.ironLight,
+    fill: state.mode === 'sector_map' ? '#2c5a4f' : inCombatEscape ? '#204f5c' : beaconZeroPulse ? '#2d614e' : canJump ? '#23473c' : '#262430',
+    topEdge: inCombatEscape ? PALETTE.shieldCyan : beaconZeroPulse ? '#a8f7ae' : canJump ? '#56b597' : PALETTE.ironLight,
     bottomEdge: canJump ? '#112620' : PALETTE.ironDark,
     hovered: jumpHovered && canJump,
     shadowPx: 2,
@@ -2289,7 +2351,7 @@ function drawTopBar(ctx: CanvasRenderingContext2D, state: SimState, ui: RenderUi
   } else if (inCombatEscape) {
     drawPixelText(ctx, 'JUMP ESC', jumpRect.x + 6, jumpRect.y + 15, PALETTE.shieldCyan);
   } else if (canJump) {
-    drawPixelText(ctx, 'JUMP RDY', jumpRect.x + 6, jumpRect.y + 15, PALETTE.reactorGreen);
+    drawPixelText(ctx, 'JUMP [J]', jumpRect.x + 6, jumpRect.y + 15, beaconZeroPulse ? '#c8ffcb' : PALETTE.reactorGreen);
   } else {
     const pct = Math.round(chargeRatio * 100);
     drawPixelText(ctx, `JMP ${String(pct).padStart(2, '0')}%`, jumpRect.x + 6, jumpRect.y + 13, PALETTE.hullWarn, false);
@@ -2556,7 +2618,7 @@ function drawBottomBar(ctx: CanvasRenderingContext2D, state: SimState, ui: Rende
     const sys = p.systems.find((s) => s.id === col.systemId);
     if (!sys) continue;
     const hovered = pointInRect(ui.pointerX, ui.pointerY, col.rect);
-    if (hovered) {
+    if (hovered && ui.hoverTooltip === undefined) {
       ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
       ctx.fillRect(col.rect.x, col.rect.y, col.rect.w, col.rect.h);
     }
@@ -4308,7 +4370,7 @@ function drawAudioControls(ctx: CanvasRenderingContext2D, state: SimState, ui: R
       ctx.fillStyle = pip.level > level ? PALETTE.ironMid : off ? PALETTE.ironLight : accent;
       ctx.fillRect(pip.rect.x, y + h - 2 - barH, 3, barH);
     }
-    if (hovered) {
+    if (hovered && ui.hoverTooltip === undefined) {
       const name = chip.channel === 'music' ? 'MUSIC' : 'SFX';
       const key = chip.channel === 'music' ? '[M] ALL [SHIFT+M] MUSIC' : '[M] ALL';
       const tip = `${name} ${audioLevelLabel(audio, chip.channel)}${off ? '' : `/${AUDIO_LEVEL_MAX}`}  MUTE ${key}`;
@@ -4336,6 +4398,23 @@ function drawHangarScreen(ctx: CanvasRenderingContext2D, state: SimState, ui: Re
   // Top header chrome
   drawBevelPanel(ctx, layout.headerBar, '#18202c', PALETTE.ironLight, PALETTE.ink);
   drawPixelText(ctx, 'IRON VECTOR // ORBITAL CRUISER HANGAR', 12, 10, PALETTE.textPrimary);
+  const hExtras = getHangarHeaderExtras();
+  drawRetroButton(ctx, hExtras.titleButton, {
+    fill: PALETTE.ironMid,
+    topEdge: PALETTE.ironLight,
+    hovered: ui.pointerInside && pointInRect(ui.pointerX, ui.pointerY, hExtras.titleButton),
+    shadowPx: 1,
+    outlinePx: 1,
+  });
+  drawPixelText(ctx, '< TITLE', hExtras.titleButton.x + 7, hExtras.titleButton.y + 3, PALETTE.textPrimary, false);
+  drawRetroButton(ctx, hExtras.helpButton, {
+    fill: '#1d2d3d',
+    topEdge: PALETTE.shieldCyan,
+    hovered: ui.pointerInside && pointInRect(ui.pointerX, ui.pointerY, hExtras.helpButton),
+    shadowPx: 1,
+    outlinePx: 1,
+  });
+  drawPixelText(ctx, '[?]HELP', hExtras.helpButton.x + 7, hExtras.helpButton.y + 3, PALETTE.textBlueOption, false);
   const countStr = `${PLAYER_HULL_POOL.findIndex((h) => h.id === bp.id) + 1}/${PLAYER_HULL_POOL.length} HULLS  [1-7]  1X 640X360`;
   drawPixelText(ctx, countStr, 628 - measurePixelText(countStr), 10, PALETTE.shieldCyan, false);
 
@@ -4470,8 +4549,14 @@ function drawHangarScreen(ctx: CanvasRenderingContext2D, state: SimState, ui: Re
     ctx.fillRect(ip.x + 8, rowY, ip.w - 16, 13);
     ctx.fillStyle = PALETTE.ink;
     ctx.fillRect(ip.x + 8, rowY + 12, ip.w - 16, 1);
-    drawPixelText(ctx, wbp.displayName.toUpperCase().slice(0, 22), ip.x + 12, rowY + 4, PALETTE.textPrimary, false);
-    const tag = `P${wbp.power} ${wbp.family.slice(0, 3).toUpperCase()}`;
+    drawPixelText(ctx, wbp.displayName.toUpperCase().slice(0, 19), ip.x + 12, rowY + 4, PALETTE.textPrimary, false);
+    const dmgTag =
+      wbp.family === 'beam'
+        ? `BM${wbp.hullDamage}`
+        : wbp.ionDamage > 0 && wbp.hullDamage === 0
+          ? `ION${wbp.ionDamage}`
+          : `${wbp.shots}X${wbp.hullDamage}`;
+    const tag = `${dmgTag} ${wbp.cooldownSec}S P${wbp.power}`;
     drawPixelText(ctx, tag, ip.x + ip.w - measurePixelText(tag) - 12, rowY + 4, PALETTE.batteryAmber, false);
     rowY += 13;
   }
@@ -4518,8 +4603,8 @@ function drawHangarScreen(ctx: CanvasRenderingContext2D, state: SimState, ui: Re
   });
   drawPixelText(ctx, 'NEXT [D] >', layout.nextButton.x + 16, layout.nextButton.y + 8, PALETTE.textPrimary);
 
-  const midTip = '8 SPECIES // 60HZ SIM // [F9] DEV';
-  drawPixelText(ctx, midTip, 212, layout.footerBar.y + 19, PALETTE.textMuted, false);
+  const midTip = 'SAFE BEACON 0 START // HOVER ANY ICON';
+  drawPixelText(ctx, midTip, 206, layout.footerBar.y + 19, PALETTE.textMuted, false);
 
   const hangarHighCap = ui.fpsCap === 'uncapped' || ui.fpsCap >= 90;
   drawRetroButton(ctx, layout.fpsButton, {
@@ -4547,7 +4632,7 @@ function drawHangarScreen(ctx: CanvasRenderingContext2D, state: SimState, ui: Re
     shadowPx: 3,
     outlinePx: 2,
   });
-  const launchLbl = 'LAUNCH RUN [ENTER]';
+  const launchLbl = 'LAUNCH VOYAGE [ENTER]';
   drawPixelText(
     ctx,
     launchLbl,
@@ -4872,17 +4957,70 @@ export function renderGameFrame(
     ctx.fillStyle = PALETTE.voidBg;
     ctx.fillRect(0, 0, DISPLAY_CONTRACT.logicalWidth, DISPLAY_CONTRACT.logicalHeight);
   }
+  const tr = ui.transition ?? IDLE_TRANSITION_RENDER_STATE;
+  const visualTimeSec = ui.visualTimeSec ?? state.tick / SIM_CLOCK.tickHz;
+  const animTick = state.mode === 'title' || state.mode === 'hangar' ? Math.floor(visualTimeSec * 24) : state.tick;
+
   drawHazardBackdropFX(ctx, state);
-  drawSpaceParallaxAndHazardRim(ctx, state.tick, state.hazard, state.sectorIndex, state.hazardWarningRatio, state.mode);
+  drawSpaceParallaxAndHazardRim(ctx, animTick, state.hazard, state.sectorIndex, state.hazardWarningRatio, state.mode);
+
+  if (state.mode === 'title') {
+    drawTitleScreen(ctx, {
+      visualTimeSec,
+      pointerX: ui.pointerX,
+      pointerY: ui.pointerY,
+      pointerInside: ui.pointerInside,
+      tutorialEnabled: ui.tutorialEnabled ?? true,
+    });
+    drawAudioControls(ctx, state, ui);
+    if (ui.helpOpen) {
+      drawQuickControlsModal(ctx, {
+        pointerX: ui.pointerX,
+        pointerY: ui.pointerY,
+        pointerInside: ui.pointerInside,
+        autoPauseOnEnemy: ui.autoPauseOnEnemy ?? false,
+        tutorialEnabled: ui.tutorialEnabled ?? true,
+        pausedNotice: false,
+        modalOffsetY: tr.modalOffsetY,
+        modalRevealT: tr.modalRevealT,
+      });
+    }
+    drawBlackoutVeil(ctx, tr.blackoutAlpha);
+    if (state.playtest.visible) {
+      drawPlaytestDrawer(ctx, state, ui);
+    }
+    if (ui.hoverTooltip) {
+      drawHoverTooltip(ctx, ui.hoverTooltip);
+    }
+    return;
+  }
 
   if (state.mode === 'hangar') {
     drawHangarScreen(ctx, state, ui);
     drawAudioControls(ctx, state, ui);
+    if (ui.helpOpen) {
+      drawQuickControlsModal(ctx, {
+        pointerX: ui.pointerX,
+        pointerY: ui.pointerY,
+        pointerInside: ui.pointerInside,
+        autoPauseOnEnemy: ui.autoPauseOnEnemy ?? false,
+        tutorialEnabled: ui.tutorialEnabled ?? true,
+        pausedNotice: false,
+        modalOffsetY: tr.modalOffsetY,
+        modalRevealT: tr.modalRevealT,
+      });
+    }
+    drawBlackoutVeil(ctx, tr.blackoutAlpha);
     if (state.playtest.visible) {
       drawPlaytestDrawer(ctx, state, ui);
     }
+    if (ui.hoverTooltip) {
+      drawHoverTooltip(ctx, ui.hoverTooltip);
+    }
     return;
   }
+
+  drawWarpStreaksOverlay(ctx, tr);
 
   const paneLayout = state.isBossEncounter ? HUD_LAYOUT.combatModes.boss : HUD_LAYOUT.combatModes.standard;
 
@@ -4914,10 +5052,17 @@ export function renderGameFrame(
     drawPixelText(ctx, lTxt, lockRect.x + Math.floor((lockRect.w - measurePixelText(lTxt)) / 2), lockRect.y + 4, readyPrism ? '#7be0ff' : PALETTE.textMuted, false);
   }
 
-  // Enemy target monitor frame & header
+  // Enemy target monitor frame & header (slides smoothly inward on combat arrival)
   const header = paneLayout.enemyHeader;
-  const enemy = state.enemy;
+  const enemy = tr.suppressVictoryModal || tr.jumpPhase === 'spool' || tr.jumpPhase === 'warp' || tr.jumpPhase === 'breath' ? null : state.enemy;
   if (enemy) {
+    ctx.save();
+    if (tr.enemyOffsetX !== 0) {
+      ctx.beginPath();
+      ctx.rect(header.x - 2, HUD_LAYOUT.topBar.h, DISPLAY_CONTRACT.logicalWidth - header.x + 2, HUD_LAYOUT.combatField.h);
+      ctx.clip();
+      ctx.translate(tr.enemyOffsetX, 0);
+    }
     const bossPhase = getFlagshipPhaseFromBlueprintId(enemy.blueprintId);
     const isBoss = bossPhase !== null;
     drawBevelPanel(
@@ -4981,16 +5126,45 @@ export function renderGameFrame(
       const ssCnt = `${enemy.overshieldHp}/${maxSs}`;
       drawPixelText(ctx, ssCnt, cellStartX + maxSs * 8 + 4, barY + 1, enemy.overshieldHp > 0 ? PALETTE.overshieldLime : PALETTE.damageRed, false);
     }
-  } else if (state.mode === 'combat' && !state.victoryReward) {
-    drawMonitorFrame(ctx, paneLayout.enemyPane, 'rgba(10, 14, 24, 0.25)');
-    drawPixelText(ctx, 'SECTOR CLEAR', paneLayout.enemyPane.x + 86, paneLayout.enemyPane.y + 102, PALETTE.reactorGreen);
-    drawPixelText(ctx, 'CLICK JUMP RDY', paneLayout.enemyPane.x + 82, paneLayout.enemyPane.y + 114, PALETTE.textMuted);
+    ctx.restore();
+  } else if (tr.hullBreakup) {
+    drawMonitorFrame(ctx, paneLayout.enemyPane, 'rgba(10, 14, 24, 0.34)');
+  } else if (state.mode === 'combat' && !state.victoryReward && tr.jumpPhase === 'none') {
+    if (ui.briefingVisible) {
+      drawBeaconBriefingCard(ctx, state, {
+        visualTimeSec,
+        pointerX: ui.pointerX,
+        pointerY: ui.pointerY,
+        pointerInside: ui.pointerInside,
+      });
+    } else {
+      drawMonitorFrame(ctx, paneLayout.enemyPane, 'rgba(10, 14, 24, 0.25)');
+      drawPixelText(ctx, 'BEACON CLEAR', paneLayout.enemyPane.x + 88, paneLayout.enemyPane.y + 100, PALETTE.reactorGreen);
+      drawPixelText(ctx, 'PRESS [J] TO JUMP  /  [U] REFIT', paneLayout.enemyPane.x + 56, paneLayout.enemyPane.y + 114, PALETTE.textMuted);
+    }
   }
 
-  // Ships (Layers 2..7 inside drawShip)
+  // Ships (Layers 2..7 inside drawShip) with nozzle-locked hyperdrive engine flare & glide offsets
+  const playerHullBp = getHullBlueprint(state.player.blueprintId);
+  drawHyperdriveEngineFlare(ctx, state, tr, PLAYER_THRUSTER_OFFSETS[playerHullBp.spriteSlotId]);
+  ctx.save();
+  if (tr.playerOffsetX !== 0) {
+    ctx.translate(tr.playerOffsetX, 0);
+  }
   drawShip(ctx, state.player, state, ui, alpha);
+  ctx.restore();
   if (enemy) {
-    drawShip(ctx, enemy, state, ui, alpha);
+    ctx.save();
+    if (tr.enemyOffsetX !== 0) {
+      ctx.beginPath();
+      ctx.rect(header.x - 10, HUD_LAYOUT.topBar.h, DISPLAY_CONTRACT.logicalWidth - header.x + 10, HUD_LAYOUT.combatField.h);
+      ctx.clip();
+      ctx.translate(tr.enemyOffsetX, 0);
+    }
+    drawShip(ctx, enemy, state, ui, alpha, tr.enemyShieldChargeT);
+    ctx.restore();
+  } else if (tr.hullBreakup) {
+    drawHullBreakupOverlay(ctx, tr.hullBreakup);
   }
 
   // Layer 8: Projectiles, beams, explosions, hex ripples & floating callouts
@@ -5022,7 +5196,12 @@ export function renderGameFrame(
     ctx.fillStyle = '#241c38';
     ctx.fillRect(bx + 1, by + 1, bw - 2, 9);
     drawPixelText(ctx, targetPrompt, bx + 5, by + 3, PALETTE.textBlueOption, false);
-  } else if (state.statusBannerTimerSec > 0 && state.statusBanner.length > 0 && state.mode === 'combat') {
+  } else if (
+    state.statusBannerTimerSec > 0 &&
+    state.statusBanner.length > 0 &&
+    state.mode === 'combat' &&
+    ui.tutorial?.placement !== 'bottom_playfield'
+  ) {
     const hasChips = state.player.systems.some(
       (s) => s.id === 'cloaking' || s.id === 'teleporter' || s.id === 'hacking' || s.id === 'mind_control',
     );
@@ -5038,7 +5217,12 @@ export function renderGameFrame(
     ctx.fillStyle = '#18202c';
     ctx.fillRect(bx + 1, by + 1, bw - 2, 9);
     drawPixelText(ctx, state.statusBanner, bx + 5, by + 3, PALETTE.textPrimary, false);
-  } else if (state.paused && state.mode === 'combat' && !state.victoryReward) {
+  } else if (
+    state.paused &&
+    state.mode === 'combat' &&
+    !state.victoryReward &&
+    ui.tutorial?.placement !== 'bottom_playfield'
+  ) {
     const hasChips = state.player.systems.some(
       (s) => s.id === 'cloaking' || s.id === 'teleporter' || s.id === 'hacking' || s.id === 'mind_control',
     );
@@ -5056,38 +5240,121 @@ export function renderGameFrame(
     drawPixelText(ctx, pauseMsg, 81, by + 3, PALETTE.hullWarn, false);
   }
 
+  // Deep-space breath veil across playfield behind persistent HUD rails during jump crossfade
+  if (tr.blackoutAlpha > 0.01) {
+    ctx.fillStyle = `rgba(5, 8, 15, ${Math.min(1, tr.blackoutAlpha).toFixed(2)})`;
+    ctx.fillRect(0, 0, DISPLAY_CONTRACT.logicalWidth, DISPLAY_CONTRACT.logicalHeight);
+  }
+
+  const drawSteppedModal = (drawFn: () => void): void => {
+    if (tr.modalRevealT >= 0.999 && tr.modalOffsetY === 0) {
+      drawFn();
+      return;
+    }
+    ctx.save();
+    ctx.globalAlpha = Math.max(0.2, tr.modalRevealT);
+    ctx.translate(0, tr.modalOffsetY);
+    drawFn();
+    ctx.restore();
+  };
+
   // Layer 9: Crisp 1x Retro HUD docks & active campaign modals
-  if (state.mode === 'sector_map') {
-    drawSectorMapModal(ctx, state, ui);
+  if (tr.suppressDestinationModal) {
+    drawTopBar(ctx, state, ui);
+    drawCrewRail(ctx, state, ui);
+    drawBottomBar(ctx, state, ui);
+  } else if (state.mode === 'sector_map') {
+    drawSteppedModal(() => drawSectorMapModal(ctx, state, ui));
     drawTopBar(ctx, state, ui);
   } else if (state.mode === 'sector_tree') {
-    drawSectorTreeModal(ctx, state, ui);
+    drawSteppedModal(() => drawSectorTreeModal(ctx, state, ui));
     drawTopBar(ctx, state, ui);
   } else if (state.mode === 'victory') {
-    drawVictoryScreen(ctx, state, ui);
+    drawSteppedModal(() => drawVictoryScreen(ctx, state, ui));
     drawTopBar(ctx, state, ui);
   } else {
     drawTopBar(ctx, state, ui);
     drawCrewRail(ctx, state, ui);
     drawBottomBar(ctx, state, ui);
-    if (state.mode === 'event' && state.activeEvent) {
-      drawEventModal(ctx, state, ui);
+    if (state.mode === 'ship_upgrade') {
+      drawShipUpgradeModal(ctx, state, ui.shipUpgradeTab ?? 'systems', {
+        pointerX: ui.pointerX,
+        pointerY: ui.pointerY,
+        pointerInside: ui.pointerInside,
+        modalOffsetY: tr.modalOffsetY,
+        modalRevealT: tr.modalRevealT,
+      });
+    } else if (state.mode === 'event' && state.activeEvent) {
+      drawSteppedModal(() => drawEventModal(ctx, state, ui));
     } else if (state.surrenderOffer) {
-      drawSurrenderModal(ctx, state, ui);
-    } else if (state.victoryReward) {
-      drawVictoryModal(ctx, state, ui);
+      drawSteppedModal(() => drawSurrenderModal(ctx, state, ui));
+    } else if (state.victoryReward && !tr.suppressVictoryModal) {
+      drawSteppedModal(() => drawVictoryModal(ctx, state, ui));
     } else if (state.mode === 'store') {
-      drawStoreModal(ctx, state, ui);
+      drawSteppedModal(() => drawStoreModal(ctx, state, ui));
     } else if (state.mode === 'defeat') {
-      drawDefeatModal(ctx, state, ui);
+      drawSteppedModal(() => drawDefeatModal(ctx, state, ui));
     }
   }
 
   drawAudioControls(ctx, state, ui);
 
-  // Layer 10: Collapsible F9 Playtest Drawer & crisp targeting reticle
+  // Subtle hyperdrive status pill during active jump sequence
+  if (tr.jumpPhase === 'spool' || tr.jumpPhase === 'warp' || tr.jumpPhase === 'arrive') {
+    const jumpStatus =
+      tr.jumpPhase === 'spool'
+        ? 'HYPERDRIVE SPOOLING...'
+        : tr.jumpPhase === 'warp'
+          ? 'HYPERDRIVE ENGAGED'
+          : 'DECELERATING AT BEACON...';
+    const jw = measurePixelText(jumpStatus) + 12;
+    const jx = Math.floor((DISPLAY_CONTRACT.logicalWidth - jw) / 2);
+    const jy = 46;
+    ctx.fillStyle = PALETTE.ink;
+    ctx.fillRect(jx, jy, jw, 12);
+    ctx.fillStyle = '#122436';
+    ctx.fillRect(jx + 1, jy + 1, jw - 2, 10);
+    drawPixelText(ctx, jumpStatus, jx + 6, jy + 3, PALETTE.textBlueOption, false);
+  }
+
+  // Non-blocking Guided First-Jump Tutorial strip & pulsing target highlight box
+  if (
+    ui.tutorial &&
+    !state.playtest.visible &&
+    !ui.helpOpen &&
+    tr.jumpPhase === 'none' &&
+    !tr.hullBreakup &&
+    tr.enemyOffsetX === 0 &&
+    tr.enemyShieldChargeT >= 1
+  ) {
+    drawTutorialOverlay(ctx, state, ui.tutorial, {
+      visualTimeSec,
+      pointerX: ui.pointerX,
+      pointerY: ui.pointerY,
+      pointerInside: ui.pointerInside,
+    });
+  }
+
+  // Quick Controls / `[?] HELP` 1-screen sheet
+  if (ui.helpOpen) {
+    drawQuickControlsModal(ctx, {
+      pointerX: ui.pointerX,
+      pointerY: ui.pointerY,
+      pointerInside: ui.pointerInside,
+      autoPauseOnEnemy: ui.autoPauseOnEnemy ?? false,
+      tutorialEnabled: ui.tutorialEnabled ?? true,
+      pausedNotice: state.mode === 'combat' && state.paused,
+      modalOffsetY: tr.modalOffsetY,
+      modalRevealT: tr.modalRevealT,
+    });
+  }
+
+  // Layer 10: Collapsible F9 Playtest Drawer, contextual 1x hover tooltip & crisp targeting reticle
   if (state.playtest.visible) {
     drawPlaytestDrawer(ctx, state, ui);
+  }
+  if (ui.hoverTooltip) {
+    drawHoverTooltip(ctx, ui.hoverTooltip);
   }
   drawPointerReticle(ctx, state, ui, alpha);
 }

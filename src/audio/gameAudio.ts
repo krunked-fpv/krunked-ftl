@@ -5,7 +5,11 @@
  * test overrides. Every entry point is inert until unlocked and can never throw into the frame loop.
  */
 
+import type { AudioTransitionHooks } from '../app/transitions';
 import type { SimEvent, SimState, Wave1Command } from '../sim';
+
+export type { AudioTransitionHooks };
+export type AudioTransitionHookName = keyof AudioTransitionHooks;
 import { deriveHazardLevels, deriveMusicDirective, deriveSfxCues } from './director';
 import { createAudioGraph, type AudioGraph } from './graph';
 import { MusicEngine, type BossPhase, type MusicDirective, type MusicScene, type MusicSnapshot } from './musicEngine';
@@ -41,12 +45,16 @@ export interface AudioSnapshot {
   readonly hazardGains: { readonly fire: number; readonly breach: number };
   readonly lastSfx: SfxId | null;
   readonly sfxPlayed: number;
+  readonly lastTransitionHook: AudioTransitionHookName | null;
+  readonly transitionHooksFired: readonly AudioTransitionHookName[];
   readonly lastError: string | null;
 }
 
 export interface GameAudioOptions {
   readonly createContext: () => AudioContext | null;
   readonly storage: StorageLike | null;
+  /** Optional transition foley callbacks attached cleanly by the audio pass. */
+  readonly transitionHooks?: AudioTransitionHooks;
   /** Starts the music scheduler timer and returns its canceller. Injectable for tests. */
   readonly startTimer?: (tick: () => void, ms: number) => () => void;
 }
@@ -96,6 +104,8 @@ export class GameAudio {
   private lastError: string | null = null;
   private lastSfx: SfxId | null = null;
   private sfxPlayed = 0;
+  private transitionHooks: AudioTransitionHooks = {};
+  private transitionHooksFired: AudioTransitionHookName[] = [];
   private sceneOverrideIdx = 0;
   private moodOverrideIdx = 0;
   private hazardOverrideIdx = 0;
@@ -103,6 +113,32 @@ export class GameAudio {
 
   public constructor(private readonly opts: GameAudioOptions) {
     this.settings = loadAudioSettings(opts.storage);
+    if (opts.transitionHooks) {
+      this.transitionHooks = { ...opts.transitionHooks };
+    }
+  }
+
+  /** Registers or replaces clean lifecycle callbacks for transition/UI foley wiring. */
+  public setTransitionHooks(hooks: AudioTransitionHooks): void {
+    this.transitionHooks = { ...this.transitionHooks, ...hooks };
+  }
+
+  public getTransitionHooks(): Readonly<AudioTransitionHooks> {
+    return this.transitionHooks;
+  }
+
+  /** Fires a named transition callback safely without ever throwing into the frame loop. */
+  public emitTransition<K extends AudioTransitionHookName>(
+    hook: K,
+    detail: Parameters<NonNullable<AudioTransitionHooks[K]>>[0],
+  ): void {
+    this.transitionHooksFired.push(hook);
+    if (this.transitionHooksFired.length > 32) {
+      this.transitionHooksFired.shift();
+    }
+    const fn = this.transitionHooks[hook] as ((arg: typeof detail) => void) | undefined;
+    if (!fn) return;
+    this.guard(() => fn(detail));
   }
 
   public get graph(): AudioGraph | null {
@@ -215,6 +251,8 @@ export class GameAudio {
       hazardGains: this.engines?.sfx.getHazardGains() ?? { fire: 0, breach: 0 },
       lastSfx: this.lastSfx,
       sfxPlayed: this.sfxPlayed,
+      lastTransitionHook: this.transitionHooksFired[this.transitionHooksFired.length - 1] ?? null,
+      transitionHooksFired: [...this.transitionHooksFired],
       lastError: this.lastError,
     };
   }
