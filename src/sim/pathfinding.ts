@@ -30,6 +30,8 @@ export function findRoomPath(
   startRoomId: number,
   goalRoomId: number,
   isHostileToShip: boolean,
+  canBypassHackLock: boolean = false,
+  canOpenClosedDoors: boolean = false,
 ): readonly DoorStepInfo[] {
   if (startRoomId === goalRoomId) return [];
 
@@ -48,10 +50,12 @@ export function findRoomPath(
   for (const door of blueprint.doors) {
     if (door.isAirlock || door.roomA < 0 || door.roomB < 0) continue;
     const ds = doorStateMap.get(door.id);
-    if (ds && (ds.hackLocked || ds.stasisLocked)) continue;
-    const open = isDoorOpen(ds);
-    if (!isHostileToShip && !open) continue;
-    const cost = open ? 1 : 100;
+    if (ds?.stasisLocked) continue;
+    if (ds?.hackLocked && !canBypassHackLock) continue;
+    const bypassedHack = Boolean(ds?.hackLocked && canBypassHackLock);
+    const open = bypassedHack || isDoorOpen(ds);
+    if (!isHostileToShip && !canOpenClosedDoors && !open) continue;
+    const cost = open ? 1 : canOpenClosedDoors ? 2 : 100;
     adjacency.get(door.roomA)?.push({ door, nextRoom: door.roomB, cost });
     adjacency.get(door.roomB)?.push({ door, nextRoom: door.roomA, cost });
   }
@@ -111,6 +115,8 @@ export function buildCrewWaypoints(
   goalRoomId: number,
   goalTileIndex: number,
   isHostileToShip: boolean,
+  canBypassHackLock: boolean = false,
+  canOpenClosedDoors: boolean = false,
 ): readonly Point2[] {
   const goalRoom: RoomBlueprint | undefined = blueprint.rooms.find((r) => r.id === goalRoomId);
   if (!goalRoom) return [];
@@ -120,7 +126,15 @@ export function buildCrewWaypoints(
     return [finalPt];
   }
 
-  const steps = findRoomPath(blueprint, doorStates, startRoomId, goalRoomId, isHostileToShip);
+  const steps = findRoomPath(
+    blueprint,
+    doorStates,
+    startRoomId,
+    goalRoomId,
+    isHostileToShip,
+    canBypassHackLock,
+    canOpenClosedDoors,
+  );
   if (steps.length === 0) return [];
 
   const points: Point2[] = [];

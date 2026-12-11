@@ -8,13 +8,26 @@
 import {
   DISPLAY_CONTRACT,
   HUD_LAYOUT,
+  SPECIES_IDS,
+  SPECIES_SPECS,
   SYSTEM_PARITY_TABLE,
   type ActiveSimSpeed,
+  type CrewEntityState,
   type PixelRect,
   type ShipRenderSnapshot,
+  type ShipSide,
+  type SpeciesId,
   type SystemId,
 } from '../contracts';
-import { getDoorAnchorPx, getHullBlueprint, getRoomRectPx, type SimState, type StorePurchaseKind } from '../sim';
+import {
+  PLAYER_HULL_POOL,
+  getDoorAnchorPx,
+  getHullBlueprint,
+  getPlayerHullMeta,
+  getRoomRectPx,
+  type SimState,
+  type StorePurchaseKind,
+} from '../sim';
 
 export interface LabeledButtonRect<T = string> {
   readonly id: T;
@@ -24,6 +37,39 @@ export interface LabeledButtonRect<T = string> {
 
 export function pointInRect(px: number, py: number, r: PixelRect): boolean {
   return px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h;
+}
+
+export interface HangarScreenLayout {
+  readonly headerBar: PixelRect;
+  readonly shipTabs: readonly { readonly shipId: string; readonly label: string; readonly rect: PixelRect }[];
+  readonly previewPane: PixelRect;
+  readonly infoPane: PixelRect;
+  readonly footerBar: PixelRect;
+  readonly prevButton: PixelRect;
+  readonly nextButton: PixelRect;
+  readonly launchButton: PixelRect;
+}
+
+export function getHangarScreenLayout(): HangarScreenLayout {
+  const tabW = 85;
+  const tabGap = 4;
+  const totalW = PLAYER_HULL_POOL.length * tabW + (PLAYER_HULL_POOL.length - 1) * tabGap;
+  const startX = Math.floor((DISPLAY_CONTRACT.logicalWidth - totalW) / 2);
+  const shipTabs = PLAYER_HULL_POOL.map((bp, idx) => ({
+    shipId: bp.id,
+    label: getPlayerHullMeta(bp.id).shortLabel,
+    rect: { x: startX + idx * (tabW + tabGap), y: 34, w: tabW, h: 24 },
+  }));
+  return {
+    headerBar: { x: 0, y: 0, w: 640, h: 28 },
+    shipTabs,
+    previewPane: { x: 10, y: 64, w: 374, h: 238 },
+    infoPane: { x: 390, y: 64, w: 240, h: 238 },
+    footerBar: { x: 10, y: 308, w: 620, h: 44 },
+    prevButton: { x: 18, y: 318, w: 86, h: 22 },
+    nextButton: { x: 110, y: 318, w: 86, h: 22 },
+    launchButton: { x: 468, y: 315, w: 152, h: 26 },
+  };
 }
 
 export function getSpeedChipRects(): readonly { readonly id: 'pause' | ActiveSimSpeed; readonly label: string; readonly rect: PixelRect }[] {
@@ -53,15 +99,43 @@ export function getCrewStationButtonRects(): { readonly save: PixelRect; readonl
   };
 }
 
-export function getCrewCardRects(player: ShipRenderSnapshot): readonly { readonly crewId: string; readonly rect: PixelRect }[] {
+export interface CrewCardRectEntry {
+  readonly crewId: string;
+  readonly aboardShip: ShipSide;
+  readonly rect: PixelRect;
+  readonly abilityRect?: PixelRect;
+}
+
+export function getAllOwnedPlayerCrew(state: SimState): readonly CrewEntityState[] {
+  const own = state.player.crew.filter((c) => c.owner === 'player' && c.hp > 0);
+  const boarding = state.enemy ? state.enemy.crew.filter((c) => c.owner === 'player' && c.hp > 0) : [];
+  return [...own, ...boarding];
+}
+
+export function getCrewCardRects(state: SimState): readonly CrewCardRectEntry[] {
   const m = HUD_LAYOUT.crewSlotMetrics;
-  return player.crew
-    .filter((c) => c.owner === 'player')
-    .slice(0, m.maxVisible)
-    .map((c, idx) => ({
-      crewId: c.id,
-      rect: { x: m.x, y: m.startY + idx * (m.h + m.gapY), w: m.w, h: m.h },
-    }));
+  const roster = getAllOwnedPlayerCrew(state).slice(0, m.maxVisible);
+  const compact = roster.length >= 7;
+  const cardH = compact ? 25 : m.h;
+  return roster.map((c, idx) => {
+    const rect: PixelRect = { x: m.x, y: m.startY + idx * (cardH + m.gapY), w: m.w, h: cardH };
+    if (SPECIES_SPECS[c.species].hasStasisSealAbility) {
+      return {
+        crewId: c.id,
+        aboardShip: c.aboardShip,
+        rect,
+        abilityRect: { x: rect.x + rect.w - 19, y: rect.y + 3, w: 16, h: 8 },
+      };
+    }
+    return { crewId: c.id, aboardShip: c.aboardShip, rect };
+  });
+}
+
+export function getPrismLockdownBannerRect(state: SimState): PixelRect | null {
+  const hasPrism = getAllOwnedPlayerCrew(state).some((c) => SPECIES_SPECS[c.species].hasStasisSealAbility);
+  if (!hasPrism) return null;
+  const pane = HUD_LAYOUT.combatModes.standard.playerPane;
+  return { x: pane.x + pane.w - 76, y: pane.y + 2, w: 72, h: 14 };
 }
 
 const ACTIVE_SYSTEM_DISPLAY_ORDER: readonly SystemId[] = [
@@ -70,6 +144,7 @@ const ACTIVE_SYSTEM_DISPLAY_ORDER: readonly SystemId[] = [
   'weapons',
   'oxygen',
   'medbay',
+  'clone_bay',
   'cloaking',
   'drones',
   'teleporter',
@@ -77,28 +152,54 @@ const ACTIVE_SYSTEM_DISPLAY_ORDER: readonly SystemId[] = [
   'mind_control',
 ];
 
+export interface ActiveSystemColumnRect {
+  readonly systemId: SystemId;
+  readonly rect: PixelRect;
+  readonly actionRect?: PixelRect;
+  readonly secondaryActionRect?: PixelRect;
+}
+
 export function getActiveSystemColumnRects(
   player: ShipRenderSnapshot,
-): readonly { readonly systemId: SystemId; readonly rect: PixelRect; readonly actionRect?: PixelRect }[] {
+): readonly ActiveSystemColumnRect[] {
   const panel = HUD_LAYOUT.bottomSections.systemsPanel;
   const installed = ACTIVE_SYSTEM_DISPLAY_ORDER.filter((id) =>
     player.systems.some((s) => s.id === id && !SYSTEM_PARITY_TABLE[id].isSubsystem),
   );
-  const colW = installed.length <= 5 ? 34 : 30;
-  const gap = installed.length <= 5 ? 6 : 3;
-  const startX = panel.x + 8;
+  const n = installed.length;
+  const innerW = panel.w - 10;
+  const gap = n <= 5 ? 6 : n === 6 ? 4 : n === 7 ? 3 : 2;
+  const colW = n <= 5 ? 34 : Math.max(18, Math.floor((innerW - (n - 1) * gap) / Math.max(1, n)));
+  const totalW = n * colW + Math.max(0, n - 1) * gap;
+  const startX = panel.x + Math.floor((panel.w - totalW) / 2);
+
+  const chipW = n >= 9 ? 28 : n >= 7 ? 30 : 34;
+  let lastChipRight = 40;
 
   return installed.map((systemId, idx) => {
     const x = startX + idx * (colW + gap);
     const rect: PixelRect = { x, y: panel.y + 4, w: colW, h: panel.h - 8 };
-    if (systemId === 'cloaking') {
+    const needsChip =
+      systemId === 'cloaking' ||
+      systemId === 'teleporter' ||
+      systemId === 'hacking' ||
+      systemId === 'mind_control';
+    if (!needsChip) {
+      return { systemId, rect };
+    }
+    const desiredX = x + Math.floor((colW - chipW) / 2);
+    const chipX = Math.min(422, Math.max(lastChipRight + 2, desiredX));
+    lastChipRight = chipX + chipW;
+    const actionRect: PixelRect = { x: chipX, y: panel.y - 17, w: chipW, h: 14 };
+    if (systemId === 'teleporter') {
       return {
         systemId,
         rect,
-        actionRect: { x: x - 1, y: panel.y - 17, w: colW + 2, h: 14 },
+        actionRect,
+        secondaryActionRect: { x: chipX, y: panel.y - 34, w: chipW, h: 14 },
       };
     }
-    return { systemId, rect };
+    return { systemId, rect, actionRect };
   });
 }
 
@@ -120,12 +221,27 @@ export function getWeaponTrayRects(): {
   };
 }
 
+export function getDroneTrayRects(): readonly PixelRect[] {
+  const tray = HUD_LAYOUT.bottomSections.droneTray;
+  const slots: PixelRect[] = [];
+  for (let i = 0; i < HUD_LAYOUT.droneSlotCount; i += 1) {
+    slots.push({ x: tray.x + 4 + i * 33, y: tray.y + 4, w: 30, h: 46 });
+  }
+  return slots;
+}
+
 export function getAirlockControlRects(): { readonly openAll: PixelRect; readonly closeAll: PixelRect } {
   const sub = HUD_LAYOUT.bottomSections.subsystemsPanel;
   return {
     openAll: { x: sub.x + 4, y: sub.y + 4, w: 30, h: 14 },
     closeAll: { x: sub.x + 36, y: sub.y + 4, w: 30, h: 14 },
   };
+}
+
+export function getBatteryButtonRect(player: ShipRenderSnapshot): PixelRect | null {
+  if (!player.systems.some((s) => s.id === 'backup_battery')) return null;
+  const sub = HUD_LAYOUT.bottomSections.subsystemsPanel;
+  return { x: sub.x + 2, y: sub.y - 17, w: sub.w - 4, h: 14 };
 }
 
 export function getDoorHitRect(ship: ShipRenderSnapshot, doorId: number): PixelRect | null {
@@ -157,9 +273,9 @@ export function hitTestRoom(ship: ShipRenderSnapshot, px: number, py: number): n
   return null;
 }
 
-export function hitTestPlayerCrewOnDeck(player: ShipRenderSnapshot, px: number, py: number): string | null {
-  for (let i = player.crew.length - 1; i >= 0; i -= 1) {
-    const c = player.crew[i]!;
+export function hitTestPlayerCrewOnDeck(ship: ShipRenderSnapshot, px: number, py: number): string | null {
+  for (let i = ship.crew.length - 1; i >= 0; i -= 1) {
+    const c = ship.crew[i]!;
     if (c.owner !== 'player' || c.hp <= 0) continue;
     const rect: PixelRect = {
       x: Math.round(c.pos.x) - 10,
@@ -168,6 +284,50 @@ export function hitTestPlayerCrewOnDeck(player: ShipRenderSnapshot, px: number, 
       h: DISPLAY_CONTRACT.crewSlotPx.height,
     };
     if (pointInRect(px, py, rect)) return c.id;
+  }
+  return null;
+}
+
+export function hitTestMindControlTarget(
+  state: SimState,
+  px: number,
+  py: number,
+): string | null {
+  // 1. Own mind-controlled crew member (instant counter-cleanse)
+  const ships: readonly (ShipRenderSnapshot | null)[] = [state.player, state.enemy];
+  for (const ship of ships) {
+    if (!ship) continue;
+    for (const c of ship.crew) {
+      if (c.hp <= 0) continue;
+      const isCounterTarget = c.owner === 'player' && c.mindControlledSec > 0;
+      const isHostileTarget = c.owner === 'enemy' && c.mindControlledSec <= 0;
+      if (!isCounterTarget && !isHostileTarget) continue;
+      if (ship.side === 'enemy') {
+        const rm = ship.rooms.find((r) => r.id === c.roomId);
+        if (rm && !rm.crewVisibleToPlayer) continue;
+      }
+      const rect: PixelRect = {
+        x: Math.round(c.pos.x) - 11,
+        y: Math.round(c.pos.y) - 23,
+        w: 22,
+        h: 26,
+      };
+      if (pointInRect(px, py, rect)) return c.id;
+    }
+  }
+  // 2. Fallback to first eligible target inside the clicked room
+  for (const ship of ships) {
+    if (!ship) continue;
+    const roomId = hitTestRoom(ship, px, py);
+    if (roomId === null) continue;
+    if (ship.side === 'enemy') {
+      const rm = ship.rooms.find((r) => r.id === roomId);
+      if (rm && !rm.crewVisibleToPlayer) continue;
+    }
+    const candidate =
+      ship.crew.find((c) => c.hp > 0 && c.roomId === roomId && c.owner === 'player' && c.mindControlledSec > 0) ??
+      ship.crew.find((c) => c.hp > 0 && c.roomId === roomId && c.owner === 'enemy' && c.mindControlledSec <= 0);
+    if (candidate) return candidate.id;
   }
   return null;
 }
@@ -259,6 +419,15 @@ export function getStoreModalLayout(state: SimState): {
 }
 
 export type PlaytestDrawerButtonId =
+  | 'open_hangar'
+  | 'grant_all_systems'
+  | 'drone_test'
+  | 'cloak_test'
+  | 'hack_test'
+  | 'teleporter_test'
+  | 'mind_control_test'
+  | 'lockdown_test'
+  | 'battery_test'
   | 'god_mode'
   | 'max_ship'
   | 'grant_scrap'
@@ -269,31 +438,101 @@ export type PlaytestDrawerButtonId =
   | 'next_battle'
   | 'open_store'
   | 'hit_planes'
-  | 'close';
+  | 'close'
+  | `ship:${string}`
+  | `species:${SpeciesId}`;
 
 export function getPlaytestDrawerLayout(): {
   readonly panel: PixelRect;
   readonly closeButton: PixelRect;
+  readonly hangarButton: PixelRect;
+  readonly shipButtons: readonly { readonly id: `ship:${string}`; readonly shipId: string; readonly label: string; readonly rect: PixelRect }[];
+  readonly speciesButtons: readonly { readonly id: `species:${SpeciesId}`; readonly species: SpeciesId; readonly label: string; readonly rect: PixelRect }[];
+  readonly tacticalButtons: readonly LabeledButtonRect<PlaytestDrawerButtonId>[];
+  readonly sandboxButtons: readonly LabeledButtonRect<PlaytestDrawerButtonId>[];
   readonly buttons: readonly LabeledButtonRect<PlaytestDrawerButtonId>[];
 } {
-  const panel: PixelRect = { x: 454, y: 40, w: 182, h: 208 };
-  const closeButton: PixelRect = { x: panel.x + panel.w - 18, y: panel.y + 5, w: 13, h: 11 };
-  const specs: readonly { readonly id: PlaytestDrawerButtonId; readonly label: string }[] = [
+  const panel: PixelRect = { x: 382, y: 40, w: 254, h: 256 };
+  const closeButton: PixelRect = { x: panel.x + panel.w - 18, y: panel.y + 4, w: 13, h: 11 };
+  const hangarButton: PixelRect = { x: panel.x + panel.w - 64, y: panel.y + 22, w: 57, h: 11 };
+
+  // 7 live hangar cruiser switcher buttons
+  const shipW = 32;
+  const shipGap = 2;
+  const shipButtons = PLAYER_HULL_POOL.map((bp, i) => ({
+    id: `ship:${bp.id}` as const,
+    shipId: bp.id,
+    label: getPlayerHullMeta(bp.id).shortLabel,
+    rect: { x: panel.x + 8 + i * (shipW + shipGap), y: panel.y + 44, w: shipW, h: 12 },
+  }));
+
+  // 8 clean-room species spawners (2x4 grid)
+  const spW = 58;
+  const spGap = 2;
+  const speciesButtons = SPECIES_IDS.map((species, i) => {
+    const col = i % 4;
+    const row = Math.floor(i / 4);
+    return {
+      id: `species:${species}` as const,
+      species,
+      label: SPECIES_SPECS[species].displayName.toUpperCase(),
+      rect: { x: panel.x + 8 + col * (spW + spGap), y: panel.y + 68 + row * 14, w: spW, h: 11 },
+    };
+  });
+
+  // Wave 2B tactical system & species ability test triggers (4x2 grid)
+  const halfW = 117;
+  const tacticalSpecs: readonly { readonly id: PlaytestDrawerButtonId; readonly label: string }[] = [
+    { id: 'grant_all_systems', label: 'GRANT ALL SYS' },
+    { id: 'drone_test', label: 'DRONE WING' },
+    { id: 'cloak_test', label: 'CLOAK VOLLEY' },
+    { id: 'hack_test', label: 'HACK SHIELDS' },
+    { id: 'teleporter_test', label: 'TELEPORT TEST' },
+    { id: 'mind_control_test', label: 'MIND CONTROL' },
+    { id: 'lockdown_test', label: 'PRISM LOCKDOWN' },
+    { id: 'battery_test', label: 'BATTERY +4' },
+  ];
+  const tacticalButtons = tacticalSpecs.map((s, i) => ({
+    id: s.id,
+    label: s.label,
+    rect: {
+      x: panel.x + 8 + (i % 2) * (halfW + 4),
+      y: panel.y + 108 + Math.floor(i / 2) * 14,
+      w: halfW,
+      h: 11,
+    },
+  }));
+
+  // Core sandbox toggles & scenario shortcuts (5x2 grid)
+  const sandboxSpecs: readonly { readonly id: PlaytestDrawerButtonId; readonly label: string }[] = [
     { id: 'god_mode', label: 'GOD MODE' },
-    { id: 'max_ship', label: 'MAX REACTOR+SYS' },
+    { id: 'max_ship', label: 'MAX REACTOR' },
     { id: 'grant_scrap', label: '+500 SCRAP' },
-    { id: 'instant_charge', label: 'INSTANT CHARGE' },
+    { id: 'instant_charge', label: 'INST CHARGE' },
     { id: 'spawn_boarder', label: 'SPAWN BOARDER' },
     { id: 'ignite_fire', label: 'IGNITE FIRE' },
     { id: 'hull_breach', label: 'HULL BREACH' },
+    { id: 'hit_planes', label: 'HITPLANES' },
     { id: 'next_battle', label: 'NEXT BATTLE' },
     { id: 'open_store', label: 'OPEN STORE' },
-    { id: 'hit_planes', label: 'HITPLANES OVERLAY' },
   ];
-  const buttons = specs.map((s, i) => ({
+  const sandboxButtons = sandboxSpecs.map((s, i) => ({
     id: s.id,
     label: s.label,
-    rect: { x: panel.x + 7, y: panel.y + 52 + i * 14, w: panel.w - 14, h: 11 },
+    rect: {
+      x: panel.x + 8 + (i % 2) * (halfW + 4),
+      y: panel.y + 175 + Math.floor(i / 2) * 13,
+      w: halfW,
+      h: 10,
+    },
   }));
-  return { panel, closeButton, buttons };
+
+  const buttons: LabeledButtonRect<PlaytestDrawerButtonId>[] = [
+    { id: 'open_hangar', label: 'HANGAR', rect: hangarButton },
+    ...shipButtons,
+    ...speciesButtons,
+    ...tacticalButtons,
+    ...sandboxButtons,
+  ];
+  return { panel, closeButton, hangarButton, shipButtons, speciesButtons, tacticalButtons, sandboxButtons, buttons };
 }

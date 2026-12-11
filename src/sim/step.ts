@@ -8,6 +8,7 @@
 import {
   ACTIVE_SYSTEM_TIMINGS,
   ATMOSPHERE_SPEC,
+  BOARDING_INVARIANTS,
   CONSUMABLE_PRICES,
   CREW_SKILL_XP_THRESHOLDS,
   DISPLAY_CONTRACT,
@@ -29,6 +30,7 @@ import {
   type CrewSkillId,
   type DifficultyId,
   type DoorState,
+  type DroneSlotState,
   type HazardKind,
   type PixelRect,
   type Point2,
@@ -52,8 +54,10 @@ import {
   ENEMY_HULL_POOL,
   computeHitBoundary,
   computeShipLayoutOrigin,
+  getDroneBlueprint,
   getHardpointMuzzlePx,
   getHullBlueprint,
+  getPlayerHullMeta,
   getRoomCenterPx,
   getRoomRectPx,
   getTileFootPointPx,
@@ -75,7 +79,11 @@ import {
 } from './sectorMap';
 import { createRng, nextFloat, nextInt, rollPercent } from './rng';
 import type {
+  ActiveDroneEntity,
   BombFuseEntity,
+  CloneQueueEntry,
+  HackingLinkState,
+  MindControlBonus,
   PendingVolleyShot,
   ShipRuntimeMeta,
   SimEvent,
@@ -105,15 +113,43 @@ export function getSkillRank(crew: CrewEntityState, skill: CrewSkillId): 0 | 1 |
   return 0;
 }
 
+export function getCrewXpGainMult(species: SpeciesId): number {
+  return species === 'terran' ? 1.15 : 1.0;
+}
+
+export function getCrewCombatDamageMult(species: SpeciesId): number {
+  return species === 'ferric' ? 1.1 : SPECIES_SPECS[species].combatDamageMult;
+}
+
 function addCrewXp(crew: CrewEntityState, skill: CrewSkillId, amount: number): CrewEntityState {
   if (amount <= 0) return crew;
+  const scaled = Math.round(amount * getCrewXpGainMult(crew.species) * 1000) / 1000;
   return {
     ...crew,
     xp: {
       ...crew.xp,
-      [skill]: crew.xp[skill] + amount,
+      [skill]: crew.xp[skill] + scaled,
     },
   };
+}
+
+function oppositeSide(side: ShipSide): ShipSide {
+  return side === 'player' ? 'enemy' : 'player';
+}
+
+function getEffectiveCrewOwner(crew: CrewEntityState): ShipSide {
+  return crew.mindControlledSec > 0 ? oppositeSide(crew.owner) : crew.owner;
+}
+
+function isSystemCooldownLocked(sys: SystemSlotState): boolean {
+  return sys.activeTimerSec > 0 || sys.cooldownTimerSec > 0 || sys.ionLockSec > 0;
+}
+
+function getActiveBatteryCapacity(ship: ShipRenderSnapshot): number {
+  const bat = ship.systems.find((s) => s.id === 'backup_battery');
+  if (!bat || bat.activeTimerSec <= 0) return 0;
+  const cap = clamp(getOperationalCap(bat), 0, 2);
+  return ACTIVE_SYSTEM_TIMINGS.backupBattery.bonusBarsByLevel[cap] ?? 0;
 }
 
 export function getOperationalCap(sys: SystemSlotState): number {
@@ -184,15 +220,20 @@ export function computeShipDodgePct(ship: ShipRenderSnapshot): number {
   const engCrew =
     engines?.mannedByCrewId ? ship.crew.find((c) => c.id === engines.mannedByCrewId && c.hp > 0) : undefined;
 
-  let baseDodge: number = ENGINE_DODGE_PCT_BY_POWER[engPower] ?? 0;
-  if (pilotCrew && pilotCap > 0) {
-    baseDodge += MANNED_STATION_BONUSES.dodgePctByRank[getSkillRank(pilotCrew, 'piloting')];
-    if (engCrew && engPower > 0) {
-      baseDodge += MANNED_STATION_BONUSES.dodgePctByRank[getSkillRank(engCrew, 'engines')];
+  const pilotingHacked = Boolean(piloting && piloting.hackedTimerSec > 0);
+  const enginesHacked = Boolean(engines && engines.hackedTimerSec > 0);
+  let baseDodge: number =
+    pilotingHacked || enginesHacked ? 0 : (ENGINE_DODGE_PCT_BY_POWER[engPower] ?? 0);
+  if (!pilotingHacked && !enginesHacked) {
+    if (pilotCrew && pilotCap > 0) {
+      baseDodge += MANNED_STATION_BONUSES.dodgePctByRank[getSkillRank(pilotCrew, 'piloting')];
+      if (engCrew && engPower > 0) {
+        baseDodge += MANNED_STATION_BONUSES.dodgePctByRank[getSkillRank(engCrew, 'engines')];
+      }
+    } else {
+      const retention = MANNED_STATION_BONUSES.autopilotRetentionByLevel[clamp(pilotCap, 0, 3)] ?? 0;
+      baseDodge = Math.round(baseDodge * retention);
     }
-  } else {
-    const retention = MANNED_STATION_BONUSES.autopilotRetentionByLevel[clamp(pilotCap, 0, 3)] ?? 0;
-    baseDodge = Math.round(baseDodge * retention);
   }
 
   const cloakBonus = ship.cloakedSec > 0 ? ACTIVE_SYSTEM_TIMINGS.cloaking.dodgeBonusPct : 0;
@@ -201,6 +242,7 @@ export function computeShipDodgePct(ship: ShipRenderSnapshot): number {
 }
 
 function computeReadyLight(w: WeaponSlotState, wpnSys: SystemSlotState | undefined): WeaponReadyLightState {
+  if (wpnSys && wpnSys.hackedTimerSec > 0) return 'hacked';
   if (wpnSys && wpnSys.ionLockSec > 0 && !w.powered) return 'ionized';
   if (!w.powered) return 'off';
   if (w.recoilFrame > 0) return 'firing';
@@ -216,9 +258,12 @@ function reconcileShipDerived(
   autoPowerWeapons: boolean = false,
 ): ShipRenderSnapshot {
   const effectiveReactor = getEffectiveReactor(ship, hazard);
+  const batteryTotal = getActiveBatteryCapacity(ship);
+  const batteryActive = batteryTotal > 0;
 
-  // 1. Update Aether crew bonus power & clamp reactorPower within operationalCap
+  // 1. Update Aether crew bonus power (ion/storm-immune), layered battery bars & reactorPower within cap
   let usedReactor = 0;
+  let usedBattery = 0;
   const systemsStep1 = ship.systems.map((sys) => {
     const spec = SYSTEM_PARITY_TABLE[sys.id];
     const cap = getOperationalCap(sys);
@@ -230,7 +275,27 @@ function reconcileShipDerived(
         SPECIES_SPECS[c.species].bonusSystemPower > 0,
     ).length;
     const crewBonusPower = spec.isSubsystem ? 0 : Math.min(cap, aetherCount);
-    let reactorPower = spec.isSubsystem ? 0 : clamp(sys.reactorPower, 0, Math.max(0, cap - crewBonusPower));
+    const locked = isSystemCooldownLocked(sys);
+
+    let batteryPower = 0;
+    if (!spec.isSubsystem) {
+      if (batteryActive) {
+        batteryPower = clamp(sys.batteryPower, 0, Math.max(0, cap - crewBonusPower));
+        if (usedBattery + batteryPower > batteryTotal) {
+          batteryPower = Math.max(0, batteryTotal - usedBattery);
+        }
+        usedBattery += batteryPower;
+      } else if (locked) {
+        // Cooldown/ion-locked systems retain battery-fed bars cleanly until lock completes without crediting reactorFree.
+        batteryPower = clamp(sys.batteryPower, 0, Math.max(0, cap - crewBonusPower));
+      } else {
+        batteryPower = 0;
+      }
+    }
+
+    let reactorPower = spec.isSubsystem
+      ? 0
+      : clamp(sys.reactorPower, 0, Math.max(0, cap - crewBonusPower - batteryPower));
     if (usedReactor + reactorPower > effectiveReactor) {
       reactorPower = Math.max(0, effectiveReactor - usedReactor);
     }
@@ -269,14 +334,18 @@ function reconcileShipDerived(
     return {
       ...sys,
       crewBonusPower,
+      batteryPower,
       reactorPower,
       mannedByCrewId,
     };
   });
 
   const reactorFree = Math.max(0, effectiveReactor - usedReactor);
+  const batteryBonusFree = batteryActive ? Math.max(0, batteryTotal - usedBattery) : 0;
   const wpnSys = systemsStep1.find((s) => s.id === 'weapons');
   const wpnPower = wpnSys ? getEffectiveSystemPower(wpnSys) : 0;
+  const drnSys = systemsStep1.find((s) => s.id === 'drones');
+  const drnPower = drnSys ? getEffectiveSystemPower(drnSys) : 0;
 
   // 2. Reconcile weapon slots power budget
   const weaponsMut = ship.weapons.map((w) => ({ ...w }));
@@ -302,10 +371,23 @@ function reconcileShipDerived(
     }
   }
 
+  // Reconcile drone slots power budget (shed rightmost powered slots if exceeding effective Drone power)
+  const dronesFinal = ship.drones.map((d) => ({ ...d }));
+  let usedDrn = dronesFinal.reduce((sum, d) => sum + (d.powered ? getDroneBlueprint(d.blueprintId).power : 0), 0);
+  for (let i = dronesFinal.length - 1; i >= 0 && usedDrn > drnPower; i -= 1) {
+    const d = dronesFinal[i]!;
+    if (d.powered) {
+      dronesFinal[i] = { ...d, powered: false };
+      usedDrn -= getDroneBlueprint(d.blueprintId).power;
+    }
+  }
+
   const intermediate: ShipRenderSnapshot = {
     ...ship,
     systems: systemsStep1,
+    drones: dronesFinal,
     reactorFree,
+    batteryBonusFree,
   };
 
   const reloadMult = getWeaponReloadMultiplier(intermediate);
@@ -392,11 +474,16 @@ export function buildShipFromBlueprint(
   const allocationOrder: readonly SystemId[] = [
     'shields',
     'weapons',
+    'drones',
     'engines',
     'oxygen',
     'medbay',
+    'clone_bay',
     'cloaking',
-    'drones',
+    'teleporter',
+    'hacking',
+    'mind_control',
+    'artillery',
     'piloting',
     'sensors',
     'doors',
@@ -498,6 +585,14 @@ export function buildShipFromBlueprint(
     };
   });
 
+  const drones: DroneSlotState[] = blueprint.startDroneIds.slice(0, blueprint.droneSlots).map((bpId, slotIndex) => ({
+    slotIndex,
+    blueprintId: getDroneBlueprint(bpId).id,
+    powered: false,
+    deployed: false,
+    destroyedCooldownSec: 0,
+  }));
+
   const shdSys = systems.find((s) => s.id === 'shields');
   const startBubbles = shdSys ? Math.floor(shdSys.reactorPower / 2) : 0;
 
@@ -523,12 +618,136 @@ export function buildShipFromBlueprint(
     doors,
     systems,
     weapons,
-    drones: [],
+    drones,
     crew,
     aiFallbackActive: false,
   };
 
   return reconcileShipDerived(baseShip, 'none', true);
+}
+
+function recomputeRoomVisibility(state: SimState): SimState {
+  const playerRooms = state.player.rooms.map((r) =>
+    r.visibleToPlayer && r.crewVisibleToPlayer ? r : { ...r, visibleToPlayer: true, crewVisibleToPlayer: true },
+  );
+  const player = { ...state.player, rooms: playerRooms };
+  if (!state.enemy) {
+    return { ...state, player };
+  }
+  const enemy = state.enemy;
+  const enemyBp = getHullBlueprint(enemy.blueprintId);
+  const sensors = findSystem(player, 'sensors');
+  const sensorJammed = state.hazard === 'nebula' || state.hazard === 'ion_storm';
+  const baseSensors = sensors && !sensorJammed ? getEffectiveSystemPower(sensors) : 0;
+  const effSensors =
+    baseSensors > 0 && sensors?.mannedByCrewId
+      ? baseSensors + MANNED_STATION_BONUSES.sensorManningLevelBonus
+      : baseSensors;
+  const fullVision = effSensors >= 2;
+
+  const visibleSet = new Set<number>();
+  const crewVisibleSet = new Set<number>();
+  const addAdjacent = (roomId: number, into: Set<number>): void => {
+    for (const d of enemyBp.doors) {
+      if (d.isAirlock) continue;
+      if (d.roomA === roomId && d.roomB >= 0) into.add(d.roomB);
+      if (d.roomB === roomId && d.roomA >= 0) into.add(d.roomA);
+    }
+  };
+
+  if (fullVision) {
+    for (const r of enemy.rooms) {
+      visibleSet.add(r.id);
+      crewVisibleSet.add(r.id);
+    }
+  }
+
+  for (const r of enemy.rooms) {
+    if (r.hackingDroneAttached) {
+      visibleSet.add(r.id);
+      crewVisibleSet.add(r.id);
+    }
+  }
+
+  // Friendly boarders and player-controlled enemy crew aboard the enemy hull grant room vision
+  for (const c of enemy.crew) {
+    if (c.hp <= 0) continue;
+    if (getEffectiveCrewOwner(c) === 'player') {
+      visibleSet.add(c.roomId);
+      crewVisibleSet.add(c.roomId);
+      if (c.owner === 'player' && SPECIES_SPECS[c.species].telepathicCrewSense) {
+        addAdjacent(c.roomId, visibleSet);
+        addAdjacent(c.roomId, crewVisibleSet);
+      }
+    }
+  }
+
+  // Player interior boarding drone reveals its room
+  for (const drone of state.activeDrones) {
+    if (drone.owner === 'player' && drone.kind === 'interior' && drone.aboardShip === 'enemy' && drone.hp > 0) {
+      visibleSet.add(drone.roomId);
+      crewVisibleSet.add(drone.roomId);
+    }
+  }
+
+  // Living player Mycel crew aboard the player ship telepathically reveals enemy crew rooms and adjacent rooms even without Sensors
+  const hasAboardMycel = player.crew.some(
+    (c) => c.hp > 0 && c.owner === 'player' && c.mindControlledSec <= 0 && SPECIES_SPECS[c.species].telepathicCrewSense,
+  );
+  if (hasAboardMycel) {
+    for (const ec of enemy.crew) {
+      if (ec.hp <= 0) continue;
+      visibleSet.add(ec.roomId);
+      crewVisibleSet.add(ec.roomId);
+      addAdjacent(ec.roomId, visibleSet);
+      addAdjacent(ec.roomId, crewVisibleSet);
+    }
+  }
+
+  const enemyRooms = enemy.rooms.map((r) => ({
+    ...r,
+    visibleToPlayer: visibleSet.has(r.id),
+    crewVisibleToPlayer: crewVisibleSet.has(r.id),
+  }));
+
+  return { ...state, player, enemy: { ...enemy, rooms: enemyRooms } };
+}
+
+function syncDoorLocksForShip(
+  ship: ShipRenderSnapshot,
+  incomingHack: HackingLinkState | null,
+): ShipRenderSnapshot {
+  const bp = getHullBlueprint(ship.blueprintId);
+  const hackLatchedRoom =
+    incomingHack && (incomingHack.phase === 'latched' || incomingHack.phase === 'pulsing')
+      ? incomingHack.targetRoomId
+      : null;
+  const rooms = ship.rooms.map((r) => {
+    const attached = hackLatchedRoom === r.id;
+    return r.hackingDroneAttached === attached ? r : { ...r, hackingDroneAttached: attached };
+  });
+  const stasisRooms = new Set(rooms.filter((r) => r.stasisLockSec > 0).map((r) => r.id));
+  const doors = ship.doors.map((d) => {
+    const dbp = bp.doors.find((x) => x.id === d.id);
+    if (!dbp) return d;
+    const touchesStasis = stasisRooms.has(dbp.roomA) || stasisRooms.has(dbp.roomB);
+    const touchesHack =
+      !dbp.isAirlock &&
+      hackLatchedRoom !== null &&
+      (dbp.roomA === hackLatchedRoom || dbp.roomB === hackLatchedRoom);
+    const newlyLocked = (touchesStasis && !d.stasisLocked) || (touchesHack && !d.hackLocked);
+    if (d.stasisLocked === touchesStasis && d.hackLocked === touchesHack && !newlyLocked) {
+      return d;
+    }
+    return {
+      ...d,
+      stasisLocked: touchesStasis,
+      hackLocked: touchesHack,
+      open: newlyLocked ? false : d.open,
+      forcedOpenSec: newlyLocked ? 0 : d.forcedOpenSec,
+    };
+  });
+  return { ...ship, rooms, doors };
 }
 
 function emptyMeta(): ShipRuntimeMeta {
@@ -545,18 +764,17 @@ function pickEnemyBlueprintForEncounter(encounterIndex: number, sectorIndex: num
   return ENEMY_HULL_POOL[idx] ?? CORSAIR_RAIDER_BLUEPRINT;
 }
 
-export function createInitialSimState(seed: number = 0x51a7f00d, difficulty: DifficultyId = 'standard'): SimState {
+export function createInitialSimState(
+  seed: number = 0x51a7f00d,
+  difficulty: DifficultyId = 'standard',
+  shipId: string = VANGUARD_A_BLUEPRINT.id,
+  startMode: 'combat' | 'hangar' = 'combat',
+): SimState {
   const rng0 = createRng(seed);
   const { map: sectorMap, rng: rng1 } = generateSectorMap(0, rng0);
-
-  // Start Vanguard Mk.I with 8/8 reactor allocated: SHD 2, WPN 3 (both weapons armed), ENG 2, O2 1
-  const player = buildShipFromBlueprint('player', VANGUARD_A_BLUEPRINT, false, {
-    shields: 2,
-    weapons: 3,
-    engines: 2,
-    oxygen: 1,
-    medbay: 0,
-  });
+  const playerBp = getHullBlueprint(shipId);
+  const meta = getPlayerHullMeta(playerBp.id);
+  const player = buildShipFromBlueprint('player', playerBp, false, meta.initialReactorAlloc);
   const enemy = buildShipFromBlueprint('enemy', CORSAIR_RAIDER_BLUEPRINT, false);
 
   // Pre-seed starting battle stations from spawn positions so Recall works immediately
@@ -566,9 +784,9 @@ export function createInitialSimState(seed: number = 0x51a7f00d, difficulty: Dif
     tileIndex: c.tileIndex,
   }));
 
-  return {
+  const raw: SimState = {
     tick: 0,
-    mode: 'combat',
+    mode: startMode,
     difficulty,
     isBossEncounter: false,
     paused: false,
@@ -577,9 +795,9 @@ export function createInitialSimState(seed: number = 0x51a7f00d, difficulty: Dif
     sectorIndex: 0,
     encounterIndex: 0,
     scrap: SECTOR_ECONOMY_SPEC.startingScrapByDifficulty[difficulty] + 25,
-    fuel: VANGUARD_A_BLUEPRINT.startFuel,
-    ordnance: VANGUARD_A_BLUEPRINT.startOrdnance,
-    droneParts: VANGUARD_A_BLUEPRINT.startDroneParts,
+    fuel: playerBp.startFuel,
+    ordnance: playerBp.startOrdnance,
+    droneParts: playerBp.startDroneParts,
     globalAutoFire: false,
     hazard: 'none',
     hazardWarningRatio: 0,
@@ -610,10 +828,17 @@ export function createInitialSimState(seed: number = 0x51a7f00d, difficulty: Dif
     screenShakeTimerSec: 0,
     selectedCrewIds: player.crew[0] ? [player.crew[0].id] : [],
     selectedWeaponSlot: null,
+    hangarShipId: playerBp.id,
+    activeTargetMode: 'none',
+    activeDrones: [],
+    hackingState: { player: null, enemy: null },
+    cloneQueue: { player: [], enemy: [] },
+    clonePowerLossSec: { player: 0, enemy: 0 },
+    mindControlBonusByCrewId: {},
     victoryReward: null,
     sectorMap,
     store: null,
-    statusBanner: 'CONTACT: CORSAIR RAIDER - SELECT WEAPON [1-2] TO TARGET',
+    statusBanner: `CONTACT: CORSAIR RAIDER - SELECT WEAPON [1-${Math.max(1, player.weapons.length)}] TO TARGET`,
     statusBannerTimerSec: 4.5,
     rng: rng1,
     nextEntityId: 1,
@@ -622,6 +847,7 @@ export function createInitialSimState(seed: number = 0x51a7f00d, difficulty: Dif
     shotsDodgedPlayer: 0,
     shotsDodgedEnemy: 0,
   };
+  return recomputeRoomVisibility(raw);
 }
 
 function withEffect(
@@ -632,13 +858,15 @@ function withEffect(
   text: string,
   color: string,
   durationSec: number,
-  opts?: { readonly vy?: number; readonly flipX?: boolean },
+  opts?: { readonly vy?: number; readonly flipX?: boolean; readonly endX?: number; readonly endY?: number },
 ): SimState {
   const fx: VisualEffectState = {
     id: state.nextEntityId,
     kind,
     x,
     y,
+    endX: opts?.endX,
+    endY: opts?.endY,
     vy: opts?.vy ?? (kind === 'text' || kind === 'miss' ? -16 : 0),
     flipX: opts?.flipX ?? false,
     text,
@@ -665,22 +893,35 @@ function adjustSystemPower(state: SimState, systemId: SystemId, delta: 1 | -1): 
 
   const cap = getOperationalCap(sys);
   let nextReactor = sys.reactorPower;
+  let nextBattery = sys.batteryPower;
+  const committed = sys.reactorPower + sys.batteryPower;
 
   if (delta === 1) {
     if (sys.cooldownTimerSec > 0 || sys.activeTimerSec > 0) return state;
-    if (sys.ionLockSec > 0 && sys.reactorPower >= Math.max(0, cap - sys.ionLockedBars)) return state;
-    if (sys.reactorPower + sys.batteryPower + sys.crewBonusPower >= cap) return state;
-    if (state.player.reactorFree <= 0) return state;
-    nextReactor += 1;
+    if (sys.ionLockSec > 0 && committed >= Math.max(0, cap - sys.ionLockedBars)) return state;
+    if (committed + sys.crewBonusPower >= cap) return state;
+    if (state.player.reactorFree > 0) {
+      nextReactor += 1;
+    } else if (state.player.batteryBonusFree > 0) {
+      nextBattery += 1;
+    } else {
+      return state;
+    }
   } else {
     if (sys.cooldownTimerSec > 0 || sys.activeTimerSec > 0) return state;
-    if (sys.ionLockSec > 0 && sys.reactorPower <= sys.ionLockedBars) return state;
-    if (sys.reactorPower <= 0) return state;
-    nextReactor -= 1;
+    if (sys.ionLockSec > 0 && committed <= sys.ionLockedBars) return state;
+    // Release permanent green reactor bar first so amber Backup Battery bars can remain loaded onto cooldown systems
+    if (sys.reactorPower > 0) {
+      nextReactor -= 1;
+    } else if (sys.batteryPower > 0) {
+      nextBattery -= 1;
+    } else {
+      return state;
+    }
   }
 
   const systems = state.player.systems.map((s) =>
-    s.id === systemId ? { ...s, reactorPower: nextReactor } : s,
+    s.id === systemId ? { ...s, reactorPower: nextReactor, batteryPower: nextBattery } : s,
   );
   const player = reconcileShipDerived(
     { ...state.player, systems },
@@ -688,6 +929,31 @@ function adjustSystemPower(state: SimState, systemId: SystemId, delta: 1 | -1): 
     systemId === 'weapons' && delta === 1,
   );
   return { ...state, player };
+}
+
+function addPowerToSystem(
+  sys: SystemSlotState,
+  amount: number,
+  reactorFree: number,
+  batteryBonusFree: number,
+): SystemSlotState {
+  const fromReactor = Math.min(amount, reactorFree);
+  const fromBattery = Math.min(amount - fromReactor, batteryBonusFree);
+  return {
+    ...sys,
+    reactorPower: sys.reactorPower + fromReactor,
+    batteryPower: sys.batteryPower + fromBattery,
+  };
+}
+
+function removePowerFromSystem(sys: SystemSlotState, amount: number): SystemSlotState {
+  const freeReactor = Math.min(sys.reactorPower, amount);
+  const freeBattery = Math.min(sys.batteryPower, amount - freeReactor);
+  return {
+    ...sys,
+    reactorPower: sys.reactorPower - freeReactor,
+    batteryPower: sys.batteryPower - freeBattery,
+  };
 }
 
 function setPlayerWeaponPower(state: SimState, slotIndex: number, desiredPowered: boolean): SimState {
@@ -705,13 +971,10 @@ function setPlayerWeaponPower(state: SimState, slotIndex: number, desiredPowered
     const weapons = state.player.weapons.map((w, i) =>
       i === slotIndex ? { ...w, powered: false, targetRoomId: null, targetPoint: null, beamEndPoint: null } : w,
     );
-    const freed = Math.min(wpnSys.reactorPower, bp.power);
     const systems =
       wpnSys.ionLockSec > 0
         ? state.player.systems
-        : state.player.systems.map((s) =>
-            s.id === 'weapons' ? { ...s, reactorPower: Math.max(0, s.reactorPower - freed) } : s,
-          );
+        : state.player.systems.map((s) => (s.id === 'weapons' ? removePowerFromSystem(s, bp.power) : s));
     const player = reconcileShipDerived({ ...state.player, systems, weapons }, state.hazard, false);
     return {
       ...state,
@@ -727,11 +990,13 @@ function setPlayerWeaponPower(state: SimState, slotIndex: number, desiredPowered
   }
   const currentEff = getEffectiveSystemPower(wpnSys);
   const deficit = Math.max(0, neededTotal - currentEff);
-  if (deficit > state.player.reactorFree) {
+  if (deficit > state.player.reactorFree + state.player.batteryBonusFree) {
     return setBanner(state, `NEED ${deficit} FREE REACTOR PWR`, 2.0);
   }
   const systems = state.player.systems.map((s) =>
-    s.id === 'weapons' ? { ...s, reactorPower: s.reactorPower + deficit } : s,
+    s.id === 'weapons'
+      ? addPowerToSystem(s, deficit, state.player.reactorFree, state.player.batteryBonusFree)
+      : s,
   );
   const weapons = state.player.weapons.map((w, i) => (i === slotIndex ? { ...w, powered: true } : w));
   const player = reconcileShipDerived({ ...state.player, systems, weapons }, state.hazard, false);
@@ -791,6 +1056,7 @@ function issueCrewMove(
   crewIds: readonly string[],
   targetRoomId: number,
   ownerFilter: ShipSide,
+  hackingByOppositeActive: boolean = false,
 ): ShipRenderSnapshot {
   const bp = getHullBlueprint(ship.blueprintId);
   const targetRoom = bp.rooms.find((r) => r.id === targetRoomId);
@@ -805,6 +1071,7 @@ function issueCrewMove(
     if (!movingSet.has(member.id) || member.hp <= 0 || member.owner !== ownerFilter) return member;
     if (member.mindControlledSec > 0) return member;
     const hostileToShip = isCrewHostileToShip(member, ship.side);
+    const canBypassHack = hostileToShip && hackingByOppositeActive;
     const tileIndex = pickFreeTileInRoom(targetRoom, claimedTiles, true);
     claimedTiles.push(tileIndex);
     const waypoints = buildCrewWaypoints(
@@ -816,6 +1083,7 @@ function issueCrewMove(
       targetRoomId,
       tileIndex,
       hostileToShip,
+      canBypassHack,
     );
     if (waypoints.length === 0) return member;
     return {
@@ -829,14 +1097,942 @@ function issueCrewMove(
   return { ...ship, crew };
 }
 
-function resetPlayerForNewBeacon(state: SimState): SimState {
-  const bp = getHullBlueprint(state.player.blueprintId);
-  const systems = state.player.systems.map((s) => ({
-    ...s,
+function isHackLatched(link: HackingLinkState | null): boolean {
+  return link !== null && (link.phase === 'latched' || link.phase === 'pulsing');
+}
+
+function processFallenCrew(
+  state: SimState,
+  shipSide: ShipSide,
+  initialSurvivors: CrewEntityState[],
+  initialFallen: CrewEntityState[],
+  events: SimEvent[],
+): { readonly state: SimState; readonly survivors: CrewEntityState[] } {
+  if (initialFallen.length === 0) {
+    return { state, survivors: initialSurvivors };
+  }
+  let cur = state;
+  let survivors = initialSurvivors.map((c) => ({ ...c }));
+  let activeDrones = cur.activeDrones.map((d) => ({ ...d }));
+  const mcBonuses: Record<string, MindControlBonus> = { ...cur.mindControlBonusByCrewId };
+  const playerQueue: CloneQueueEntry[] = [...cur.cloneQueue.player];
+  const enemyQueue: CloneQueueEntry[] = [...cur.cloneQueue.enemy];
+  const queueToProcess: CrewEntityState[] = [...initialFallen];
+
+  while (queueToProcess.length > 0) {
+    const dead = queueToProcess.shift()!;
+    const spec = SPECIES_SPECS[dead.species];
+    const deadEffOwner = getEffectiveCrewOwner(dead);
+    delete mcBonuses[dead.id];
+
+    // Aether area death burst damage to hostile crew & hostile interior drones in the same room
+    if (spec.deathBurstDamage > 0) {
+      const burst = spec.deathBurstDamage;
+      const nextSurvivors: CrewEntityState[] = [];
+      for (const other of survivors) {
+        if (other.roomId === dead.roomId && getEffectiveCrewOwner(other) !== deadEffOwner) {
+          const minHp = cur.playtest.godMode && other.owner === 'player' ? 1 : 0;
+          const nextHp = Math.max(minHp, other.hp - burst);
+          if (nextHp <= 0) {
+            queueToProcess.push({ ...other, hp: 0 });
+          } else {
+            nextSurvivors.push({ ...other, hp: nextHp });
+          }
+        } else {
+          nextSurvivors.push(other);
+        }
+      }
+      survivors = nextSurvivors;
+      activeDrones = activeDrones.filter((d) => {
+        if (d.kind === 'interior' && d.aboardShip === shipSide && d.roomId === dead.roomId && d.owner !== deadEffOwner) {
+          d.hp -= burst;
+          return d.hp > 0;
+        }
+        return true;
+      });
+      events.push({ tick: cur.tick, kind: 'aether_death_burst', detail: `${dead.id}:r${dead.roomId}:${burst}` });
+      cur = withEffect(cur, 'ion_spark', dead.pos.x, dead.pos.y - 10, '', '#b8f25c', 0.45);
+      cur = withEffect(cur, 'text', dead.pos.x, dead.pos.y - 18, `BURST -${burst}`, '#b8f25c', 1.0);
+    }
+
+    // Clone Bay automatic revival queue with 20% skill XP decay when powered & unhacked
+    const ownerShip = dead.owner === 'player' ? cur.player : cur.enemy;
+    const cloneSys = ownerShip ? findSystem(ownerShip, 'clone_bay') : undefined;
+    const cloneEff = cloneSys && cloneSys.hackedTimerSec <= 0 ? getEffectiveSystemPower(cloneSys) : 0;
+    if (ownerShip && cloneSys && cloneEff > 0) {
+      const decay = (v: number): number => Math.max(0, Math.round(v * 0.8 * 100) / 100);
+      const baseMaxHp = spec.maxHp;
+      const reviveSec = ACTIVE_SYSTEM_TIMINGS.cloneBay.reviveSecByLevel[clamp(cloneEff, 1, 3)] ?? 12;
+      const cloneBlueprint: CrewEntityState = {
+        ...dead,
+        aboardShip: dead.owner,
+        roomId: cloneSys.roomId,
+        hp: baseMaxHp,
+        maxHp: baseMaxHp,
+        mindControlledSec: 0,
+        stunSec: 0,
+        abilityCooldownSec: 0,
+        pathWaypoints: [],
+        action: 'cloning',
+        xp: {
+          piloting: decay(dead.xp.piloting),
+          engines: decay(dead.xp.engines),
+          shields: decay(dead.xp.shields),
+          weapons: decay(dead.xp.weapons),
+          repair: decay(dead.xp.repair),
+          combat: decay(dead.xp.combat),
+        },
+      };
+      const entry: CloneQueueEntry = { crew: cloneBlueprint, progressSec: 0, durationSec: reviveSec };
+      if (dead.owner === 'player') {
+        playerQueue.push(entry);
+        cur = setBanner(cur, `CLONING ${dead.callsign.toUpperCase()} (${reviveSec}S)`, 2.2);
+      } else {
+        enemyQueue.push(entry);
+      }
+      events.push({ tick: cur.tick, kind: 'clone_queued', detail: `${dead.owner}:${dead.id}:${reviveSec}s` });
+    }
+  }
+
+  return {
+    state: {
+      ...cur,
+      activeDrones,
+      mindControlBonusByCrewId: mcBonuses,
+      cloneQueue: { player: playerQueue, enemy: enemyQueue },
+    },
+    survivors,
+  };
+}
+
+function restoreExpiredMindControl(
+  crew: CrewEntityState,
+  bonuses: Record<string, MindControlBonus>,
+): CrewEntityState {
+  const entry = bonuses[crew.id];
+  if (!entry) return { ...crew, mindControlledSec: 0 };
+  delete bonuses[crew.id];
+  const baseMax = Math.max(SPECIES_SPECS[crew.species].maxHp, crew.maxHp - entry.bonusHp);
+  return {
+    ...crew,
+    mindControlledSec: 0,
+    maxHp: baseMax,
+    hp: Math.min(baseMax, crew.hp),
+  };
+}
+
+function activateBackupBattery(state: SimState, side: ShipSide, events: SimEvent[]): SimState {
+  const ship = side === 'player' ? state.player : state.enemy;
+  if (!ship) return state;
+  const bat = findSystem(ship, 'backup_battery');
+  if (!bat || bat.activeTimerSec > 0 || bat.cooldownTimerSec > 0 || bat.ionLockSec > 0) return state;
+  const cap = clamp(getOperationalCap(bat), 0, 2);
+  if (cap <= 0) return state;
+  const bonus = ACTIVE_SYSTEM_TIMINGS.backupBattery.bonusBarsByLevel[cap] ?? 2;
+  const dur = ACTIVE_SYSTEM_TIMINGS.backupBattery.activeDurationSec;
+  const systems = ship.systems.map((s) =>
+    s.id === 'backup_battery' ? { ...s, activeTimerSec: dur } : s,
+  );
+  const updated = reconcileShipDerived({ ...ship, systems }, state.hazard, false);
+  events.push({ tick: state.tick, kind: 'battery_on', detail: `${side}:+${bonus}:${dur}s` });
+  const next: SimState = side === 'player' ? { ...state, player: updated } : { ...state, enemy: updated };
+  return side === 'player' ? setBanner(next, `BACKUP BATTERY ONLINE [+${bonus} PWR / ${dur}S]`, 2.2) : next;
+}
+
+function activateCloakForSide(state: SimState, side: ShipSide, events: SimEvent[]): SimState {
+  const ship = side === 'player' ? state.player : state.enemy;
+  if (!ship) return state;
+  const cloak = findSystem(ship, 'cloaking');
+  if (!cloak || cloak.activeTimerSec > 0 || cloak.cooldownTimerSec > 0 || cloak.ionLockSec > 0 || cloak.hackedTimerSec > 0) {
+    return state;
+  }
+  const pwr = getEffectiveSystemPower(cloak);
+  if (pwr <= 0) {
+    return side === 'player' ? setBanner(state, 'POWER CLOAKING TO ACTIVATE', 1.8) : state;
+  }
+  const dur = ACTIVE_SYSTEM_TIMINGS.cloaking.durationSecByLevel[clamp(pwr, 0, 3)] ?? 5;
+  const systems = ship.systems.map((s) => (s.id === 'cloaking' ? { ...s, activeTimerSec: dur } : s));
+  const updated = reconcileShipDerived({ ...ship, systems }, state.hazard, false);
+  events.push({ tick: state.tick, kind: 'cloak_on', detail: `${side}:${dur}s` });
+  const next: SimState = side === 'player' ? { ...state, player: updated } : { ...state, enemy: updated };
+  return side === 'player' ? setBanner(next, `CLOAK ENGAGED [+60% EVADE / ${dur}S]`, 2.0) : next;
+}
+
+export function executeTeleport(
+  state: SimState,
+  side: ShipSide,
+  mode: 'send' | 'recall',
+  sourceRoomId: number,
+  targetRoomId: number,
+  events: SimEvent[],
+): SimState {
+  const ownShip = side === 'player' ? state.player : state.enemy;
+  const oppSide = oppositeSide(side);
+  const oppShip = oppSide === 'player' ? state.player : state.enemy;
+  if (!ownShip || !oppShip || oppShip.hull <= 0) return state;
+
+  const tlp = findSystem(ownShip, 'teleporter');
+  if (!tlp || tlp.cooldownTimerSec > 0 || tlp.ionLockSec > 0 || tlp.hackedTimerSec > 0) return state;
+  const eff = getEffectiveSystemPower(tlp);
+  if (eff <= 0) {
+    return side === 'player' ? setBanner(state, 'POWER TELEPORTER TO ENGAGE', 1.8) : state;
+  }
+
+  // Cloaking blocks enemy teleporter send AND retrieval while cloaked
+  if (oppShip.cloakedSec > 0) {
+    events.push({ tick: state.tick, kind: 'teleport_blocked_cloak', detail: `${side}:${mode}` });
+    return side === 'player'
+      ? setBanner({ ...state, activeTargetMode: 'none' }, 'TELEPORT BLOCKED - TARGET CLOAKED', 2.0)
+      : state;
+  }
+
+  const sourceShip = mode === 'send' ? ownShip : oppShip;
+  const destShip = mode === 'send' ? oppShip : ownShip;
+  const sourceBp = getHullBlueprint(sourceShip.blueprintId);
+  const destBp = getHullBlueprint(destShip.blueprintId);
+  const actualSourceRoomId = mode === 'send' ? (sourceRoomId >= 0 ? sourceRoomId : tlp.roomId) : sourceRoomId;
+  const actualTargetRoomId = mode === 'recall' ? (targetRoomId >= 0 ? targetRoomId : tlp.roomId) : targetRoomId;
+  const destRoom = destBp.rooms.find((r) => r.id === actualTargetRoomId);
+  if (!destRoom) return state;
+
+  // Capture up to 4 living owned non-mind-controlled crew — INCLUDING crew actively walking through the room
+  const tilePx = DISPLAY_CONTRACT.deckTilePx;
+  const travelers = sourceShip.crew
+    .filter((c) => {
+      if (c.hp <= 0 || c.owner !== side || c.mindControlledSec > 0) return false;
+      if (c.roomId === actualSourceRoomId) return true;
+      const atPt = findRoomAtPoint(sourceBp, sourceShip.originX, sourceShip.originY, c.pos.x, c.pos.y - 6, tilePx);
+      return atPt?.id === actualSourceRoomId;
+    })
+    .slice(0, 4);
+
+  if (travelers.length === 0) {
+    return side === 'player'
+      ? setBanner({ ...state, activeTargetMode: 'none' }, mode === 'send' ? 'NO CREW IN TELEPORTER ROOM' : 'NO ALLIED BOARDERS IN TARGET ROOM', 2.0)
+      : state;
+  }
+
+  const travelerIds = new Set(travelers.map((c) => c.id));
+  const usedTiles = destShip.crew.filter((c) => c.hp > 0 && c.roomId === destRoom.id).map((c) => c.tileIndex);
+  const departPts: Point2[] = travelers.map((c) => ({ x: c.pos.x, y: c.pos.y }));
+  const arrivePts: Point2[] = [];
+
+  const movedCrew: CrewEntityState[] = travelers.map((c) => {
+    const tileIndex = pickFreeTileInRoom(destRoom, usedTiles, false);
+    usedTiles.push(tileIndex);
+    const pt = getTileFootPointPx(destShip.originX, destShip.originY, destRoom, tileIndex);
+    arrivePts.push(pt);
+    return {
+      ...c,
+      aboardShip: destShip.side,
+      roomId: destRoom.id,
+      tileIndex,
+      pos: { prevX: pt.x, prevY: pt.y, x: pt.x, y: pt.y },
+      pathWaypoints: [],
+      action: 'idle',
+    };
+  });
+
+  const cd = ACTIVE_SYSTEM_TIMINGS.teleporter.cooldownSecByLevel[clamp(eff, 1, 3)] ?? 20;
+  const applyCooldown = (ship: ShipRenderSnapshot): ShipRenderSnapshot =>
+    ship.side === side
+      ? {
+          ...ship,
+          systems: ship.systems.map((s) => (s.id === 'teleporter' ? { ...s, cooldownTimerSec: cd } : s)),
+        }
+      : ship;
+
+  const nextSource = reconcileShipDerived(
+    applyCooldown({ ...sourceShip, crew: sourceShip.crew.filter((c) => !travelerIds.has(c.id)) }),
+    state.hazard,
+    false,
+  );
+  const nextDest = reconcileShipDerived(
+    applyCooldown({ ...destShip, crew: [...destShip.crew, ...movedCrew] }),
+    state.hazard,
+    false,
+  );
+
+  let next: SimState = {
+    ...state,
+    player: nextSource.side === 'player' ? nextSource : nextDest,
+    enemy: nextSource.side === 'enemy' ? nextSource : nextDest,
+    activeTargetMode: side === 'player' ? 'none' : state.activeTargetMode,
+  };
+  for (const pt of departPts) {
+    next = withEffect(next, 'teleport_column', pt.x, pt.y, '', '#49c6f2', 0.55);
+  }
+  for (const pt of arrivePts) {
+    next = withEffect(next, 'teleport_column', pt.x, pt.y, '', '#7be0ff', 0.55);
+  }
+  events.push({
+    tick: state.tick,
+    kind: mode === 'send' ? 'teleport_send' : 'teleport_recall',
+    detail: `${side}:${travelers.length}:r${actualSourceRoomId}->r${actualTargetRoomId}`,
+  });
+  next = recomputeRoomVisibility(next);
+  return side === 'player'
+    ? setBanner(next, `${mode === 'send' ? 'BEAMED' : 'RECALLED'} ${travelers.length} CREW [CD ${cd}S]`, 2.2)
+    : next;
+}
+
+function createDroneEntity(
+  id: number,
+  owner: ShipSide,
+  slotIndex: number,
+  blueprintId: string,
+  ownerShip: ShipRenderSnapshot,
+  oppShip: ShipRenderSnapshot | null,
+  rng: SimRngState,
+): { readonly entity: ActiveDroneEntity; readonly rng: SimRngState } {
+  const dbp = getDroneBlueprint(blueprintId);
+  const oppSide = oppositeSide(owner);
+  if (dbp.subRole === 'sys_repair') {
+    const bp = getHullBlueprint(ownerShip.blueprintId);
+    const drnSys = findSystem(ownerShip, 'drones');
+    const homeRoom = bp.rooms.find((r) => r.id === drnSys?.roomId) ?? bp.rooms[0]!;
+    const pt = getTileFootPointPx(ownerShip.originX, ownerShip.originY, homeRoom, 0);
+    return {
+      entity: {
+        id,
+        owner,
+        slotIndex,
+        blueprintId: dbp.id,
+        kind: 'interior',
+        orbitTargetShip: owner,
+        angleRad: 0,
+        aboardShip: owner,
+        roomId: homeRoom.id,
+        tileIndex: 0,
+        pathWaypoints: [],
+        hp: 80,
+        maxHp: 80,
+        action: 'idle',
+        pos: { prevX: pt.x, prevY: pt.y, x: pt.x, y: pt.y },
+        targetPoint: null,
+        vx: 0,
+        vy: 0,
+        cooldownSec: 0,
+        fireFlashSec: 0,
+        hullRepairsRemaining: 0,
+        facing: owner === 'player' ? 'e' : 'w',
+      },
+      rng,
+    };
+  }
+  if (dbp.subRole === 'boarding' && oppShip) {
+    const oppBp = getHullBlueprint(oppShip.blueprintId);
+    const pick = nextInt(rng, 0, Math.max(0, oppBp.rooms.length - 1));
+    const targetRoom = oppBp.rooms[pick.value] ?? oppBp.rooms[0]!;
+    const dest = getTileFootPointPx(oppShip.originX, oppShip.originY, targetRoom, 0);
+    const startX = owner === 'player' ? ownerShip.boundary.hullHitPlaneX : ownerShip.boundary.hullHitPlaneX;
+    const startY = ownerShip.boundary.shieldEllipse.cy + (slotIndex - 1) * 18;
+    const dx = dest.x - startX;
+    const dy = dest.y - startY;
+    const dist = Math.hypot(dx, dy) || 1;
+    const speed = 195;
+    return {
+      entity: {
+        id,
+        owner,
+        slotIndex,
+        blueprintId: dbp.id,
+        kind: 'boarding_pod',
+        orbitTargetShip: oppSide,
+        angleRad: 0,
+        aboardShip: oppSide,
+        roomId: targetRoom.id,
+        tileIndex: 0,
+        pathWaypoints: [],
+        hp: 150,
+        maxHp: 150,
+        action: 'orbit',
+        pos: { prevX: startX, prevY: startY, x: startX, y: startY },
+        targetPoint: dest,
+        vx: (dx / dist) * speed,
+        vy: (dy / dist) * speed,
+        cooldownSec: 0,
+        fireFlashSec: 0,
+        hullRepairsRemaining: 0,
+        facing: owner === 'player' ? 'e' : 'w',
+      },
+      rng: pick.rng,
+    };
+  }
+  const offensive = dbp.role === 'combat';
+  const orbitTargetShip: ShipSide = offensive && oppShip ? oppSide : owner;
+  const host = orbitTargetShip === owner ? ownerShip : oppShip!;
+  const angleRad = slotIndex * 2.1 + (owner === 'player' ? -0.6 : 2.5);
+  const rx = host.boundary.shieldEllipse.rx + (offensive ? 6 : 5);
+  const ry = host.boundary.shieldEllipse.ry + (offensive ? 5 : 4);
+  const x = host.boundary.shieldEllipse.cx + Math.cos(angleRad) * rx;
+  const y = host.boundary.shieldEllipse.cy + Math.sin(angleRad) * ry;
+  return {
+    entity: {
+      id,
+      owner,
+      slotIndex,
+      blueprintId: dbp.id,
+      kind: 'orbital',
+      orbitTargetShip,
+      angleRad,
+      aboardShip: owner,
+      roomId: 0,
+      tileIndex: 0,
+      pathWaypoints: [],
+      hp: 60,
+      maxHp: 60,
+      action: 'orbit',
+      pos: { prevX: x, prevY: y, x, y },
+      targetPoint: null,
+      vx: 0,
+      vy: 0,
+      cooldownSec: Math.max(0.4, (dbp.cooldownMs || 2500) / 1000 * 0.5),
+      fireFlashSec: 0,
+      hullRepairsRemaining: dbp.subRole === 'hull_repair' ? 4 : 0,
+      facing: Math.sin(angleRad) >= 0 ? 'w' : 'e',
+    },
+    rng,
+  };
+}
+
+function setDroneSlotPower(
+  state: SimState,
+  side: ShipSide,
+  slotIndex: number,
+  desiredPowered: boolean,
+  events: SimEvent[],
+): SimState {
+  const ship = side === 'player' ? state.player : state.enemy;
+  const oppShip = side === 'player' ? state.enemy : state.player;
+  if (!ship) return state;
+  const slot = ship.drones[slotIndex];
+  const drnSys = findSystem(ship, 'drones');
+  if (!slot || !drnSys) return state;
+  if (slot.powered === desiredPowered) return state;
+  const dbp = getDroneBlueprint(slot.blueprintId);
+
+  if (!desiredPowered) {
+    const drones = ship.drones.map((d, i) => (i === slotIndex ? { ...d, powered: false } : d));
+    const systems =
+      drnSys.ionLockSec > 0
+        ? ship.systems
+        : ship.systems.map((s) => (s.id === 'drones' ? removePowerFromSystem(s, dbp.power) : s));
+    const updated = reconcileShipDerived({ ...ship, systems, drones }, state.hazard, false);
+    return side === 'player' ? { ...state, player: updated } : { ...state, enemy: updated };
+  }
+
+  if (slot.destroyedCooldownSec > 0) {
+    return side === 'player' ? setBanner(state, `DRONE REBUILDING (${Math.ceil(slot.destroyedCooldownSec)}S)`, 1.6) : state;
+  }
+  const usedDrn = ship.drones.reduce((sum, d) => sum + (d.powered ? getDroneBlueprint(d.blueprintId).power : 0), 0);
+  const needed = usedDrn + dbp.power;
+  const cap = getOperationalCap(drnSys);
+  if (needed > cap) {
+    return side === 'player' ? setBanner(state, `${dbp.displayName.toUpperCase()} NEEDS DRN L${needed}`, 2.0) : state;
+  }
+  const deficit = Math.max(0, needed - getEffectiveSystemPower(drnSys));
+  if (deficit > ship.reactorFree + ship.batteryBonusFree) {
+    return side === 'player' ? setBanner(state, `NEED ${deficit} FREE PWR FOR DRONE`, 2.0) : state;
+  }
+  if ((dbp.role === 'combat' || dbp.subRole === 'boarding') && (!oppShip || oppShip.hull <= 0) && !slot.deployed) {
+    return side === 'player' ? setBanner(state, 'NO HOSTILE TARGET IN RANGE', 1.8) : state;
+  }
+
+  let droneParts = state.droneParts;
+  let activeDrones = [...state.activeDrones];
+  let nextEntityId = state.nextEntityId;
+  let rng = state.rng;
+  let deployed = slot.deployed;
+
+  if (!deployed) {
+    if (side === 'player') {
+      if (droneParts <= 0) {
+        return setBanner(state, 'NO DRONE PARTS REMAINING', 1.8);
+      }
+      droneParts -= 1;
+    }
+    const created = createDroneEntity(nextEntityId, side, slotIndex, dbp.id, ship, oppShip, rng);
+    activeDrones.push(created.entity);
+    nextEntityId += 1;
+    rng = created.rng;
+    deployed = true;
+    events.push({ tick: state.tick, kind: 'drone_deploy', detail: `${side}:${dbp.id}` });
+  }
+
+  const systems = ship.systems.map((s) =>
+    s.id === 'drones' ? addPowerToSystem(s, deficit, ship.reactorFree, ship.batteryBonusFree) : s,
+  );
+  const drones = ship.drones.map((d, i) => (i === slotIndex ? { ...d, powered: true, deployed } : d));
+  const updated = reconcileShipDerived({ ...ship, systems, drones }, state.hazard, false);
+  const next: SimState = {
+    ...state,
+    droneParts,
+    activeDrones,
+    nextEntityId,
+    rng,
+    player: side === 'player' ? updated : state.player,
+    enemy: side === 'enemy' ? updated : state.enemy,
+  };
+  return side === 'player' ? setBanner(next, `${dbp.displayName.toUpperCase()} ONLINE`, 1.8) : next;
+}
+
+function activateHackingForSide(
+  state: SimState,
+  side: ShipSide,
+  targetRoomId: number | undefined,
+  events: SimEvent[],
+): SimState {
+  const ship = side === 'player' ? state.player : state.enemy;
+  const oppSide = oppositeSide(side);
+  const oppShip = oppSide === 'player' ? state.player : state.enemy;
+  if (!ship || !oppShip || oppShip.hull <= 0) return state;
+
+  const hck = findSystem(ship, 'hacking');
+  if (!hck || hck.ionLockSec > 0 || hck.hackedTimerSec > 0) return state;
+  const eff = getEffectiveSystemPower(hck);
+  if (eff <= 0) {
+    return side === 'player' ? setBanner(state, 'POWER HACKING TO ENGAGE', 1.8) : state;
+  }
+
+  const existing = state.hackingState[side];
+  if (!existing) {
+    if (targetRoomId === undefined) return state;
+    const oppBp = getHullBlueprint(oppShip.blueprintId);
+    const room = oppBp.rooms.find((r) => r.id === targetRoomId);
+    if (!room) return state;
+    if (side === 'player' && state.droneParts < ACTIVE_SYSTEM_TIMINGS.hacking.dronePartCost) {
+      return setBanner({ ...state, activeTargetMode: 'none' }, 'NEED 1 DRONE PART FOR HACK POD', 2.0);
+    }
+    const center = getRoomCenterPx(oppShip.originX, oppShip.originY, room);
+    const targetPoint: Point2 = { x: center.x, y: center.y - 8 };
+    const startX = ship.boundary.hullHitPlaneX;
+    const startY = ship.boundary.shieldEllipse.cy - 20;
+    const dx = targetPoint.x - startX;
+    const dy = targetPoint.y - startY;
+    const dist = Math.hypot(dx, dy) || 1;
+    const speed = 220;
+    const targetSys = oppShip.systems.find((s) => s.roomId === room.id)?.id ?? null;
+    const link: HackingLinkState = {
+      phase: 'in_flight',
+      targetRoomId: room.id,
+      targetSystemId: targetSys,
+      pos: { prevX: startX, prevY: startY, x: startX, y: startY },
+      targetPoint,
+      vx: (dx / dist) * speed,
+      vy: (dy / dist) * speed,
+      pulseAccumSec: 0,
+    };
+    events.push({ tick: state.tick, kind: 'hack_launch', detail: `${side}:r${room.id}` });
+    const next: SimState = {
+      ...state,
+      droneParts: side === 'player' ? state.droneParts - ACTIVE_SYSTEM_TIMINGS.hacking.dronePartCost : state.droneParts,
+      hackingState: { ...state.hackingState, [side]: link },
+      activeTargetMode: side === 'player' ? 'none' : state.activeTargetMode,
+    };
+    return side === 'player' ? setBanner(next, `HACKING POD LAUNCHED -> ROOM ${room.id}`, 2.0) : next;
+  }
+
+  if (existing.phase !== 'latched' || hck.activeTimerSec > 0 || hck.cooldownTimerSec > 0) {
+    return state;
+  }
+  const dur = ACTIVE_SYSTEM_TIMINGS.hacking.durationSecByLevel[clamp(eff, 1, 3)] ?? 4;
+  const systems = ship.systems.map((s) => (s.id === 'hacking' ? { ...s, activeTimerSec: dur } : s));
+  let updatedOwn = reconcileShipDerived({ ...ship, systems }, state.hazard, false);
+  const oppSystems = oppShip.systems.map((s) =>
+    s.roomId === existing.targetRoomId ? { ...s, hackedTimerSec: dur } : s,
+  );
+  let updatedOpp = reconcileShipDerived({ ...oppShip, systems: oppSystems }, state.hazard, false);
+
+  // Instant disrupt effects on pulse onset
+  const targetSysId = existing.targetSystemId;
+  let nextMcBonuses = state.mindControlBonusByCrewId;
+  if (targetSysId === 'cloaking') {
+    updatedOpp = reconcileShipDerived(
+      {
+        ...updatedOpp,
+        systems: updatedOpp.systems.map((s) =>
+          s.id === 'cloaking' && s.activeTimerSec > 0
+            ? { ...s, activeTimerSec: 0, cooldownTimerSec: ACTIVE_SYSTEM_TIMINGS.cloaking.cooldownSec }
+            : s,
+        ),
+      },
+      state.hazard,
+      false,
+    );
+  } else if (targetSysId === 'mind_control') {
+    const bonusesMut: Record<string, MindControlBonus> = { ...state.mindControlBonusByCrewId };
+    updatedOwn = {
+      ...updatedOwn,
+      crew: updatedOwn.crew.map((c) => (c.owner === side && c.mindControlledSec > 0 ? restoreExpiredMindControl(c, bonusesMut) : c)),
+    };
+    updatedOpp = {
+      ...updatedOpp,
+      crew: updatedOpp.crew.map((c) => (c.owner === side && c.mindControlledSec > 0 ? restoreExpiredMindControl(c, bonusesMut) : c)),
+    };
+    nextMcBonuses = bonusesMut;
+  }
+
+  const pulsedLink: HackingLinkState = { ...existing, phase: 'pulsing', pulseAccumSec: 1.2 };
+  events.push({ tick: state.tick, kind: 'hack_pulse', detail: `${side}:${targetSysId ?? 'empty'}:${dur}s` });
+  let next: SimState = {
+    ...state,
+    player: side === 'player' ? updatedOwn : updatedOpp,
+    enemy: side === 'enemy' ? updatedOwn : updatedOpp,
+    hackingState: { ...state.hackingState, [side]: pulsedLink },
+    mindControlBonusByCrewId: nextMcBonuses,
+  };
+  next = withEffect(next, 'ion_spark', existing.targetPoint.x, existing.targetPoint.y, '', '#b47aff', 0.45);
+  return side === 'player'
+    ? setBanner(next, `HACK PULSE ACTIVE [${(targetSysId ?? 'DECK').toUpperCase()} / ${dur}S]`, 2.2)
+    : next;
+}
+
+function activateMindControlForSide(
+  state: SimState,
+  side: ShipSide,
+  targetCrewId: string,
+  events: SimEvent[],
+): SimState {
+  const ship = side === 'player' ? state.player : state.enemy;
+  if (!ship) return state;
+  const mc = findSystem(ship, 'mind_control');
+  if (!mc || mc.activeTimerSec > 0 || mc.cooldownTimerSec > 0 || mc.ionLockSec > 0 || mc.hackedTimerSec > 0) {
+    return state;
+  }
+  const eff = getEffectiveSystemPower(mc);
+  if (eff <= 0) {
+    return side === 'player' ? setBanner(state, 'POWER MIND CONTROL TO ACTIVATE', 1.8) : state;
+  }
+
+  const findOnShip = (s: ShipRenderSnapshot | null): CrewEntityState | undefined =>
+    s?.crew.find((c) => c.id === targetCrewId && c.hp > 0);
+  const inPlayer = findOnShip(state.player);
+  const inEnemy = findOnShip(state.enemy);
+  const target = inPlayer ?? inEnemy;
+  const hostSide: ShipSide | null = inPlayer ? 'player' : inEnemy ? 'enemy' : null;
+  if (!target || !hostSide) return state;
+
+  const bonusesMut: Record<string, MindControlBonus> = { ...state.mindControlBonusByCrewId };
+
+  // Counter-play: targeting your own mind-controlled crew member immediately cleanses it!
+  if (target.owner === side && target.mindControlledSec > 0) {
+    const cleansed = restoreExpiredMindControl(target, bonusesMut);
+    const cd = ACTIVE_SYSTEM_TIMINGS.mindControl.cooldownSec;
+    const updateCrew = (s: ShipRenderSnapshot): ShipRenderSnapshot =>
+      s.side === hostSide ? { ...s, crew: s.crew.map((c) => (c.id === target.id ? cleansed : c)) } : s;
+    const applyCd = (s: ShipRenderSnapshot): ShipRenderSnapshot =>
+      s.side === side
+        ? { ...s, systems: s.systems.map((sys) => (sys.id === 'mind_control' ? { ...sys, cooldownTimerSec: cd } : sys)) }
+        : s;
+    let next: SimState = {
+      ...state,
+      player: reconcileShipDerived(applyCd(updateCrew(state.player)), state.hazard, false),
+      enemy: state.enemy ? reconcileShipDerived(applyCd(updateCrew(state.enemy)), state.hazard, false) : null,
+      mindControlBonusByCrewId: bonusesMut,
+      activeTargetMode: side === 'player' ? 'none' : state.activeTargetMode,
+    };
+    next = withEffect(next, 'text', target.pos.x, target.pos.y - 20, 'CLEANSED', '#6be3ff', 1.2);
+    events.push({ tick: state.tick, kind: 'mind_control_cleanse', detail: `${side}:${target.id}` });
+    return side === 'player' ? setBanner(next, `COUNTERED MIND CONTROL ON ${target.callsign.toUpperCase()}`, 2.2) : next;
+  }
+
+  if (target.owner === side || target.mindControlledSec > 0) return state;
+
+  // Mycel immunity check
+  if (SPECIES_SPECS[target.species].mindControlImmune) {
+    events.push({ tick: state.tick, kind: 'mind_control_immune', detail: `${target.id}` });
+    return side === 'player'
+      ? setBanner({ ...state, activeTargetMode: 'none' }, `${target.callsign.toUpperCase()} (MYCEL) IS IMMUNE!`, 2.2)
+      : state;
+  }
+
+  // Player needs room crew vision to cast Mind Control onto enemy hull
+  if (side === 'player' && hostSide === 'enemy' && state.enemy) {
+    const rm = state.enemy.rooms.find((r) => r.id === target.roomId);
+    if (rm && !rm.crewVisibleToPlayer) {
+      return setBanner({ ...state, activeTargetMode: 'none' }, 'NO SENSOR / TELEPATHIC LOCK ON TARGET', 2.0);
+    }
+  }
+
+  const tier = clamp(eff, 1, 3);
+  const dur = ACTIVE_SYSTEM_TIMINGS.mindControl.durationSecByLevel[tier] ?? 14;
+  const bonusHp = ACTIVE_SYSTEM_TIMINGS.mindControl.bonusHpByLevel[tier] ?? 0;
+  const damageMult = ACTIVE_SYSTEM_TIMINGS.mindControl.damageMultByLevel[tier] ?? 1.0;
+  bonusesMut[target.id] = { bonusHp, damageMult };
+
+  const flipped: CrewEntityState = {
+    ...target,
+    mindControlledSec: dur,
+    maxHp: target.maxHp + bonusHp,
+    hp: target.hp + bonusHp,
+    pathWaypoints: [],
+    action: 'idle',
+  };
+  const updateCrew = (s: ShipRenderSnapshot): ShipRenderSnapshot =>
+    s.side === hostSide ? { ...s, crew: s.crew.map((c) => (c.id === target.id ? flipped : c)) } : s;
+  const applyActive = (s: ShipRenderSnapshot): ShipRenderSnapshot =>
+    s.side === side
+      ? { ...s, systems: s.systems.map((sys) => (sys.id === 'mind_control' ? { ...sys, activeTimerSec: dur } : sys)) }
+      : s;
+
+  let next: SimState = {
+    ...state,
+    player: reconcileShipDerived(applyActive(updateCrew(state.player)), state.hazard, false),
+    enemy: state.enemy ? reconcileShipDerived(applyActive(updateCrew(state.enemy)), state.hazard, false) : null,
+    mindControlBonusByCrewId: bonusesMut,
+    activeTargetMode: side === 'player' ? 'none' : state.activeTargetMode,
+  };
+  next = withEffect(next, 'text', target.pos.x, target.pos.y - 20, 'MIND CTRL', '#d98be6', 1.2);
+  events.push({ tick: state.tick, kind: 'mind_control_on', detail: `${side}:${target.id}:${dur}s` });
+  next = recomputeRoomVisibility(next);
+  return side === 'player'
+    ? setBanner(next, `MIND CONTROLLED ${target.callsign.toUpperCase()} [${dur}S]`, 2.2)
+    : next;
+}
+
+function activatePrismLockdown(state: SimState, crewId: string, events: SimEvent[]): SimState {
+  const onPlayer = state.player.crew.find((c) => c.id === crewId && c.hp > 0);
+  const onEnemy = state.enemy?.crew.find((c) => c.id === crewId && c.hp > 0);
+  const member = onPlayer ?? onEnemy;
+  const hostSide: ShipSide | null = onPlayer ? 'player' : onEnemy ? 'enemy' : null;
+  if (!member || !hostSide) return state;
+  if (!SPECIES_SPECS[member.species].hasStasisSealAbility) return state;
+  if (member.stunSec > 0 || member.abilityCooldownSec > 0) {
+    return member.owner === 'player'
+      ? setBanner(state, `LOCKDOWN COOLDOWN (${Math.ceil(member.abilityCooldownSec)}S)`, 1.6)
+      : state;
+  }
+  const hostShip = hostSide === 'player' ? state.player : state.enemy!;
+  const dur = BOARDING_INVARIANTS.prismStasisDurationSec;
+  const cd = BOARDING_INVARIANTS.prismStasisCooldownSec;
+  const rooms = hostShip.rooms.map((r) => (r.id === member.roomId ? { ...r, stasisLockSec: dur } : r));
+  const crew = hostShip.crew.map((c) => (c.id === member.id ? { ...c, abilityCooldownSec: cd } : c));
+  const incomingHack = state.hackingState[oppositeSide(hostSide)];
+  const lockedShip = syncDoorLocksForShip({ ...hostShip, rooms, crew }, incomingHack);
+  events.push({ tick: state.tick, kind: 'prism_lockdown', detail: `${hostSide}:r${member.roomId}:${dur}s` });
+  let next: SimState = {
+    ...state,
+    player: hostSide === 'player' ? lockedShip : state.player,
+    enemy: hostSide === 'enemy' ? lockedShip : state.enemy,
+  };
+  next = withEffect(next, 'text', member.pos.x, member.pos.y - 20, 'LOCKDOWN!', '#7be0ff', 1.3);
+  return member.owner === 'player'
+    ? setBanner(next, `PRISM ROOM LOCKDOWN ENGAGED [${dur}S]`, 2.2)
+    : next;
+}
+
+function findFreeRoomForSystem(ship: ShipRenderSnapshot, sysId: SystemId): number | null {
+  const bp = getHullBlueprint(ship.blueprintId);
+  const preferred = bp.rooms.find((r) => r.systemId === sysId && !ship.systems.some((s) => s.roomId === r.id));
+  if (preferred) return preferred.id;
+  const used = new Set(ship.systems.map((s) => s.roomId));
+  const empty = bp.rooms.find((r) => !used.has(r.id));
+  if (empty) return empty.id;
+  // Fallback strictly for compact hulls when installing every tactical system via debug drawer
+  return bp.rooms[bp.rooms.length - 1]?.id ?? null;
+}
+
+function ensureSystemInstalled(
+  ship: ShipRenderSnapshot,
+  sysId: SystemId,
+  minLevel: number,
+  desiredPower: number,
+): ShipRenderSnapshot {
+  const spec = SYSTEM_PARITY_TABLE[sysId];
+  const existing = ship.systems.find((s) => s.id === sysId);
+  if (existing) {
+    const level = Math.min(spec.maxPower, Math.max(existing.level, minLevel));
+    const reactorPower = spec.isSubsystem ? 0 : Math.min(level, Math.max(existing.reactorPower, desiredPower));
+    return {
+      ...ship,
+      systems: ship.systems.map((s) =>
+        s.id === sysId ? { ...s, level, damage: 0, ionLockSec: 0, ionLockedBars: 0, reactorPower } : s,
+      ),
+    };
+  }
+  const roomId = findFreeRoomForSystem(ship, sysId);
+  if (roomId === null) return ship;
+  const level = Math.min(spec.maxPower, Math.max(spec.startPowerWhenInstalled, minLevel));
+  const added: SystemSlotState = {
+    id: sysId,
+    roomId,
+    level,
+    damage: 0,
+    reactorPower: spec.isSubsystem ? 0 : Math.min(level, desiredPower),
+    batteryPower: 0,
+    crewBonusPower: 0,
     ionLockSec: 0,
     ionLockedBars: 0,
     activeTimerSec: 0,
     cooldownTimerSec: 0,
+    mannedByCrewId: null,
+    hackedTimerSec: 0,
+    repairProgress: 0,
+  };
+  return { ...ship, systems: [...ship.systems, added] };
+}
+
+function switchPlayerShip(state: SimState, shipId: string, keepMode: boolean = true): SimState {
+  const bp = getHullBlueprint(shipId);
+  const meta = getPlayerHullMeta(bp.id);
+  const player = buildShipFromBlueprint('player', bp, state.isBossEncounter, meta.initialReactorAlloc);
+  const bindings: BattleStationBinding[] = player.crew.map((c) => ({
+    crewId: c.id,
+    roomId: c.roomId,
+    tileIndex: c.tileIndex,
+  }));
+  const cleanEnemy = state.enemy
+    ? syncDoorLocksForShip(
+        {
+          ...state.enemy,
+          crew: state.enemy.crew.filter((c) => c.owner === 'enemy'),
+          rooms: state.enemy.rooms.map((r) => ({ ...r, hackingDroneAttached: false, stasisLockSec: 0 })),
+        },
+        null,
+      )
+    : null;
+  const next: SimState = {
+    ...state,
+    mode: keepMode ? state.mode : 'combat',
+    hangarShipId: bp.id,
+    fuel: bp.startFuel,
+    ordnance: bp.startOrdnance,
+    droneParts: bp.startDroneParts,
+    player,
+    enemy: cleanEnemy,
+    playerMeta: emptyMeta(),
+    activeDrones: [],
+    hackingState: { player: null, enemy: null },
+    cloneQueue: { player: [], enemy: [] },
+    clonePowerLossSec: { player: 0, enemy: 0 },
+    mindControlBonusByCrewId: {},
+    projectiles: [],
+    bombs: [],
+    beams: [],
+    pendingVolleyShots: [],
+    effects: [],
+    activeTargetMode: 'none',
+    selectedWeaponSlot: null,
+    selectedCrewIds: player.crew[0] ? [player.crew[0].id] : [],
+    battleStations: { ...state.battleStations, bindings },
+  };
+  return setBanner(recomputeRoomVisibility(next), `ACTIVE CRUISER: ${bp.displayName.toUpperCase()}`, 2.4);
+}
+
+function spawnPlayerSpecies(state: SimState, species: SpeciesId, roomId?: number): SimState {
+  const bp = getHullBlueprint(state.player.blueprintId);
+  const room =
+    (roomId !== undefined ? bp.rooms.find((r) => r.id === roomId) : undefined) ??
+    bp.rooms.find((r) => r.systemId === 'shields') ??
+    bp.rooms[0]!;
+  let baseCrew = [...state.player.crew];
+  const playerOwnedCount =
+    baseCrew.filter((c) => c.owner === 'player').length +
+    (state.enemy?.crew.filter((c) => c.owner === 'player').length ?? 0);
+  if (playerOwnedCount >= 8) {
+    const selectedSet = new Set(state.selectedCrewIds);
+    const counts = new Map<SpeciesId, number>();
+    for (const c of baseCrew) {
+      if (c.owner === 'player') counts.set(c.species, (counts.get(c.species) ?? 0) + 1);
+    }
+    const dupIdx = baseCrew.findIndex(
+      (c) => c.owner === 'player' && !selectedSet.has(c.id) && (counts.get(c.species) ?? 0) > 1,
+    );
+    const dropIdx =
+      dupIdx >= 0
+        ? dupIdx
+        : baseCrew.findIndex((c) => c.owner === 'player' && !selectedSet.has(c.id));
+    if (dropIdx >= 0) {
+      baseCrew.splice(dropIdx, 1);
+    }
+  }
+  const used = baseCrew.filter((c) => c.roomId === room.id).map((c) => c.tileIndex);
+  const tileIndex = pickFreeTileInRoom(room, used, false);
+  const pt = getTileFootPointPx(state.player.originX, state.player.originY, room, tileIndex);
+  const spec = SPECIES_SPECS[species];
+  const member: CrewEntityState = {
+    id: `player_crew_${state.nextEntityId}`,
+    callsign: spec.displayName.slice(0, 6).toUpperCase(),
+    species,
+    owner: 'player',
+    aboardShip: 'player',
+    mindControlledSec: 0,
+    hp: spec.maxHp,
+    maxHp: spec.maxHp,
+    roomId: room.id,
+    tileIndex,
+    pos: { prevX: pt.x, prevY: pt.y, x: pt.x, y: pt.y },
+    facing: 'e',
+    action: 'idle',
+    pathWaypoints: [],
+    stunSec: 0,
+    abilityCooldownSec: 0,
+    xp: { piloting: 0, engines: 0, shields: 0, weapons: 0, repair: 0, combat: 0 },
+  };
+  const next: SimState = {
+    ...state,
+    nextEntityId: state.nextEntityId + 1,
+    selectedCrewIds: [member.id],
+    player: reconcileShipDerived({ ...state.player, crew: [...baseCrew, member] }, state.hazard, false),
+  };
+  return setBanner(recomputeRoomVisibility(next), `RECRUITED ${spec.displayName.toUpperCase()} CREW`, 2.0);
+}
+
+function applyGrantAllSystems(state: SimState): SimState {
+  let ship: ShipRenderSnapshot = { ...state.player, reactorTotal: REACTOR_SPEC.maxBars, hull: state.player.maxHull };
+  const hasMed = ship.systems.some((s) => s.id === 'medbay');
+  const desired: readonly (readonly [SystemId, number, number])[] = [
+    ['piloting', 3, 0],
+    ['sensors', 3, 0],
+    ['doors', 3, 0],
+    ['backup_battery', 2, 0],
+    ['shields', 4, 4],
+    ['engines', 4, 3],
+    ['weapons', 4, 3],
+    ['oxygen', 2, 1],
+    [hasMed ? 'medbay' : 'clone_bay', 2, 1],
+    ['cloaking', 2, 2],
+    ['drones', 6, 4],
+    ['teleporter', 2, 2],
+    ['hacking', 2, 2],
+    ['mind_control', 2, 2],
+  ];
+  for (const [id, lvl, pwr] of desired) {
+    ship = ensureSystemInstalled(ship, id, lvl, pwr);
+  }
+  const defaultDrones = ['combat_1', 'defense_1', 'boarding'];
+  const drones: DroneSlotState[] = [...ship.drones];
+  for (const dId of defaultDrones) {
+    if (drones.length >= 3) break;
+    if (!drones.some((d) => d.blueprintId === dId)) {
+      drones.push({ slotIndex: drones.length, blueprintId: dId, powered: false, deployed: false, destroyedCooldownSec: 0 });
+    }
+  }
+  ship = reconcileShipDerived({ ...ship, drones, shieldBubbles: Math.max(ship.shieldBubbles, 2) }, state.hazard, true);
+  return setBanner(
+    recomputeRoomVisibility({
+      ...state,
+      droneParts: Math.max(state.droneParts, 20),
+      ordnance: Math.max(state.ordnance, 20),
+      fuel: Math.max(state.fuel, 20),
+      player: ship,
+    }),
+    'DEBUG: ALL SYSTEMS, DRONES & +20 DRONE PARTS',
+    2.4,
+  );
+}
+
+function resetPlayerForNewBeacon(state: SimState, applyCloneJumpHeal: boolean = false): SimState {
+  const bp = getHullBlueprint(state.player.blueprintId);
+  const systems = state.player.systems.map((s) => ({
+    ...s,
+    batteryPower: 0,
+    ionLockSec: 0,
+    ionLockedBars: 0,
+    activeTimerSec: 0,
+    cooldownTimerSec: 0,
+    hackedTimerSec: 0,
   }));
   const weapons = state.player.weapons.map((w) => ({
     ...w,
@@ -846,18 +2042,63 @@ function resetPlayerForNewBeacon(state: SimState): SimState {
     beamEndPoint: null,
     recoilFrame: 0,
   }));
-  const crew = state.player.crew.filter((c) => !isCrewHostileToShip(c, 'player') && c.hp > 0);
+  const drones = state.player.drones.map((d) => ({
+    ...d,
+    powered: false,
+    deployed: false,
+    destroyedCooldownSec: 0,
+  }));
+  const bonusesMut: Record<string, MindControlBonus> = { ...state.mindControlBonusByCrewId };
+  let crew = state.player.crew
+    .filter((c) => c.owner === 'player' && c.hp > 0)
+    .map((c) => (c.mindControlledSec > 0 ? restoreExpiredMindControl(c, bonusesMut) : c));
+
+  // Finalize any active Clone Bay revivals on safe jump if Clone Bay is operational & unhacked
+  const cloneSys = systems.find((s) => s.id === 'clone_bay');
+  const cloneCap = cloneSys ? clamp(getOperationalCap(cloneSys), 0, 3) : 0;
+  if (cloneSys && cloneCap > 0 && state.cloneQueue.player.length > 0) {
+    const cloneRoom = bp.rooms.find((r) => r.id === cloneSys.roomId) ?? bp.rooms[0]!;
+    const used = crew.filter((c) => c.roomId === cloneRoom.id).map((c) => c.tileIndex);
+    for (const entry of state.cloneQueue.player) {
+      const tileIndex = pickFreeTileInRoom(cloneRoom, used, false);
+      used.push(tileIndex);
+      const pt = getTileFootPointPx(state.player.originX, state.player.originY, cloneRoom, tileIndex);
+      crew.push({
+        ...entry.crew,
+        aboardShip: 'player',
+        roomId: cloneRoom.id,
+        tileIndex,
+        hp: entry.crew.maxHp,
+        pos: { prevX: pt.x, prevY: pt.y, x: pt.x, y: pt.y },
+        pathWaypoints: [],
+        action: 'idle',
+      });
+    }
+  }
+
+  // Clone Bay jump heal heals living crew on beacon jump EVEN WHEN UNPOWERED
+  if (applyCloneJumpHeal && cloneCap > 0) {
+    const healAmt = ACTIVE_SYSTEM_TIMINGS.cloneBay.jumpHealHpByLevel[cloneCap] ?? 8;
+    crew = crew.map((c) => ({ ...c, hp: Math.min(c.maxHp, c.hp + healAmt) }));
+  }
+
+  const rooms = state.player.rooms.map((r) => ({ ...r, stasisLockSec: 0, hackingDroneAttached: false }));
+  const doors = state.player.doors.map((d) => ({ ...d, stasisLocked: false, hackLocked: false }));
   const shdSys = systems.find((s) => s.id === 'shields');
   const maxBubbles = shdSys ? Math.floor(getEffectiveSystemPower(shdSys) / 2) : 0;
   const player = reconcileShipDerived(
     {
       ...state.player,
       blueprintId: bp.id,
+      rooms,
+      doors,
       systems,
       weapons,
+      drones,
       crew,
       shieldBubbles: maxBubbles,
       shieldRechargeRatio: 0,
+      overshieldHp: 0,
       cloakedSec: 0,
     },
     state.hazard,
@@ -868,6 +2109,12 @@ function resetPlayerForNewBeacon(state: SimState): SimState {
     player,
     playerMeta: emptyMeta(),
     enemyMeta: emptyMeta(),
+    activeDrones: [],
+    hackingState: { player: null, enemy: null },
+    cloneQueue: { player: [], enemy: [] },
+    clonePowerLossSec: { player: 0, enemy: 0 },
+    mindControlBonusByCrewId: {},
+    activeTargetMode: 'none',
     projectiles: [],
     bombs: [],
     beams: [],
@@ -878,8 +2125,14 @@ function resetPlayerForNewBeacon(state: SimState): SimState {
   };
 }
 
-function spawnBattle(state: SimState, hullId: string, sectorIndex: number, hazard: HazardKind = 'none'): SimState {
-  const base = resetPlayerForNewBeacon({ ...state, sectorIndex, hazard, store: null });
+function spawnBattle(
+  state: SimState,
+  hullId: string,
+  sectorIndex: number,
+  hazard: HazardKind = 'none',
+  applyCloneJumpHeal: boolean = false,
+): SimState {
+  const base = resetPlayerForNewBeacon({ ...state, sectorIndex, hazard, store: null }, applyCloneJumpHeal);
   const enemyBp = getHullBlueprint(hullId);
   const rawEnemy = buildShipFromBlueprint('enemy', enemyBp, false);
   const hullScale = Math.min(8, sectorIndex * 2);
@@ -889,20 +2142,25 @@ function spawnBattle(state: SimState, hullId: string, sectorIndex: number, hazar
     maxHull: rawEnemy.maxHull + hullScale,
   };
   return setBanner(
-    {
+    recomputeRoomVisibility({
       ...base,
       mode: 'combat',
       paused: false,
       speed: base.activeSpeed,
       enemy,
-    },
+    }),
     `ENGAGING ${enemy.displayName.toUpperCase()} [SECTOR ${sectorIndex + 1}]`,
     3.5,
   );
 }
 
-function openStoreForBeacon(state: SimState, beaconId: string, hazard: HazardKind = 'none'): SimState {
-  const base = resetPlayerForNewBeacon({ ...state, hazard, enemy: null });
+function openStoreForBeacon(
+  state: SimState,
+  beaconId: string,
+  hazard: HazardKind = 'none',
+  applyCloneJumpHeal: boolean = false,
+): SimState {
+  const base = resetPlayerForNewBeacon({ ...state, hazard, enemy: null }, applyCloneJumpHeal);
   const inv = generateStoreInventory(beaconId, base.sectorIndex, base.rng);
   return setBanner(
     {
@@ -1037,6 +2295,7 @@ function applyJumpToBeacon(state: SimState, beaconId: string): SimState {
       nextBp.id,
       nextSector,
       'none',
+      true,
     );
   }
 
@@ -1049,15 +2308,15 @@ function applyJumpToBeacon(state: SimState, beaconId: string): SimState {
   };
 
   if (dest.hasStore && !dest.visited) {
-    return openStoreForBeacon(afterFuel, dest.id, dest.hazard);
+    return openStoreForBeacon(afterFuel, dest.id, dest.hazard, true);
   }
   if (dest.hasStore && dest.visited) {
-    return openStoreForBeacon(afterFuel, dest.id, dest.hazard);
+    return openStoreForBeacon(afterFuel, dest.id, dest.hazard, true);
   }
   if (dest.hasDistress && !dest.visited) {
     const scrapMid = SECTOR_ECONOMY_SPEC.scrapMidBySector.medium[Math.min(7, state.sectorIndex)] ?? 18;
     const bonusRoll = nextInt(afterFuel.rng, -3, 8);
-    const clean = resetPlayerForNewBeacon({ ...afterFuel, hazard: dest.hazard, enemy: null, rng: bonusRoll.rng });
+    const clean = resetPlayerForNewBeacon({ ...afterFuel, hazard: dest.hazard, enemy: null, rng: bonusRoll.rng }, true);
     return {
       ...clean,
       mode: 'combat',
@@ -1072,7 +2331,7 @@ function applyJumpToBeacon(state: SimState, beaconId: string): SimState {
     };
   }
   if (dest.visited && !dest.overtaken) {
-    const clean = resetPlayerForNewBeacon({ ...afterFuel, hazard: dest.hazard, enemy: null });
+    const clean = resetPlayerForNewBeacon({ ...afterFuel, hazard: dest.hazard, enemy: null }, true);
     return setBanner({ ...clean, mode: 'combat' }, 'BEACON CLEAR - READY TO JUMP', 2.5);
   }
 
@@ -1085,6 +2344,7 @@ function applyJumpToBeacon(state: SimState, beaconId: string): SimState {
     enemyBp.id,
     state.sectorIndex,
     dest.hazard,
+    true,
   );
 }
 
@@ -1437,6 +2697,36 @@ function applyMaxShipDebug(state: SimState): SimState {
 
 function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent[]): SimState {
   switch (cmd.type) {
+    case 'select_hangar_ship':
+      return switchPlayerShip(state, cmd.shipId, true);
+    case 'launch_hangar_ship':
+      return spawnBattle(
+        {
+          ...switchPlayerShip(state, state.hangarShipId, false),
+          encounterIndex: 0,
+          sectorIndex: 0,
+        },
+        CORSAIR_RAIDER_BLUEPRINT.id,
+        0,
+        'none',
+        false,
+      );
+    case 'open_hangar':
+      return {
+        ...state,
+        mode: 'hangar',
+        paused: true,
+        speed: 0,
+        activeTargetMode: 'none',
+        selectedWeaponSlot: null,
+        playtest: { ...state.playtest, visible: false },
+      };
+    case 'set_target_mode':
+      return {
+        ...state,
+        activeTargetMode: state.activeTargetMode === cmd.mode ? 'none' : cmd.mode,
+        selectedWeaponSlot: cmd.mode === 'none' ? state.selectedWeaponSlot : null,
+      };
     case 'toggle_pause': {
       const paused = !state.paused;
       return { ...state, paused, speed: paused ? 0 : state.activeSpeed };
@@ -1446,19 +2736,20 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
     }
     case 'adjust_system_power':
       return adjustSystemPower(state, cmd.systemId, cmd.delta);
-    case 'activate_cloak': {
-      const cloak = findSystem(state.player, 'cloaking');
-      if (!cloak || cloak.activeTimerSec > 0 || cloak.cooldownTimerSec > 0 || cloak.ionLockSec > 0) return state;
-      const pwr = getEffectiveSystemPower(cloak);
-      if (pwr <= 0) return setBanner(state, 'POWER CLOAKING TO ACTIVATE', 1.8);
-      const dur = ACTIVE_SYSTEM_TIMINGS.cloaking.durationSecByLevel[clamp(pwr, 0, 3)] ?? 5;
-      const systems = state.player.systems.map((s) =>
-        s.id === 'cloaking' ? { ...s, activeTimerSec: dur } : s,
-      );
-      const player = reconcileShipDerived({ ...state.player, systems }, state.hazard, false);
-      events.push({ tick: state.tick, kind: 'cloak_on', detail: `${dur}s` });
-      return setBanner({ ...state, player }, `CLOAK ENGAGED [+60% EVADE / ${dur}S]`, 2.0);
-    }
+    case 'activate_battery':
+      return activateBackupBattery(state, 'player', events);
+    case 'activate_cloak':
+      return activateCloakForSide(state, 'player', events);
+    case 'activate_teleporter':
+      return executeTeleport(state, 'player', cmd.mode, cmd.sourceRoomId, cmd.targetRoomId, events);
+    case 'activate_hacking':
+      return activateHackingForSide(state, 'player', cmd.targetRoomId, events);
+    case 'activate_mind_control':
+      return activateMindControlForSide(state, 'player', cmd.targetCrewId, events);
+    case 'set_drone_power':
+      return setDroneSlotPower(state, 'player', cmd.slotIndex, cmd.powered, events);
+    case 'activate_crew_ability':
+      return activatePrismLockdown(state, cmd.crewId, events);
     case 'toggle_door': {
       const doors = state.player.doors.map((d) => {
         if (d.id !== cmd.doorId || d.hackLocked || d.stasisLocked) return d;
@@ -1499,7 +2790,7 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
         if (!next.player.weapons[cmd.slotIndex]?.powered) return next;
       }
       const toggled = next.selectedWeaponSlot === cmd.slotIndex ? null : cmd.slotIndex;
-      return { ...next, selectedWeaponSlot: toggled };
+      return { ...next, selectedWeaponSlot: toggled, activeTargetMode: 'none' };
     }
     case 'target_weapon': {
       const slot = state.player.weapons[cmd.slotIndex];
@@ -1571,12 +2862,25 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
     }
     case 'select_crew':
       return { ...state, selectedCrewIds: [...cmd.crewIds], selectedWeaponSlot: null };
+    case 'order_boarder_move': {
+      if (!state.enemy) return state;
+      const ids = cmd.crewIds.length > 0 ? cmd.crewIds : state.selectedCrewIds;
+      if (ids.length === 0) return state;
+      const enemy = issueCrewMove(
+        state.enemy,
+        ids,
+        cmd.targetRoomId,
+        'player',
+        isHackLatched(state.hackingState.player),
+      );
+      return { ...state, enemy };
+    }
     case 'order_crew_move': {
       const ids = cmd.crewIds.length > 0 ? cmd.crewIds : state.selectedCrewIds;
       if (ids.length === 0) return state;
       const idSet = new Set(ids);
       const prevById = new Map(state.player.crew.map((c) => [c.id, c]));
-      const player = issueCrewMove(state.player, ids, cmd.targetRoomId, 'player');
+      const player = issueCrewMove(state.player, ids, cmd.targetRoomId, 'player', false);
       let eligibleCrossRoom = 0;
       let assignedAny = false;
       for (const member of player.crew) {
@@ -1648,15 +2952,75 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
     case 'claim_victory_reward': {
       const reward = state.victoryReward;
       if (!reward) return state;
+      // Safely beam back any living player boarders from a neutralized enemy hull
+      const playerBp = getHullBlueprint(state.player.blueprintId);
+      const tlpSys = findSystem(state.player, 'teleporter');
+      const homeRoom = playerBp.rooms.find((r) => r.id === tlpSys?.roomId) ?? playerBp.rooms[0]!;
+      const used = state.player.crew.filter((c) => c.roomId === homeRoom.id).map((c) => c.tileIndex);
+      const returnedBoarders: CrewEntityState[] =
+        reward.reason === 'crew_eliminated' && state.enemy
+          ? state.enemy.crew
+              .filter((c) => c.owner === 'player' && c.hp > 0)
+              .map((c) => {
+                const tileIndex = pickFreeTileInRoom(homeRoom, used, false);
+                used.push(tileIndex);
+                const pt = getTileFootPointPx(state.player.originX, state.player.originY, homeRoom, tileIndex);
+                return {
+                  ...c,
+                  aboardShip: 'player' as ShipSide,
+                  roomId: homeRoom.id,
+                  tileIndex,
+                  pos: { prevX: pt.x, prevY: pt.y, x: pt.x, y: pt.y },
+                  pathWaypoints: [],
+                  action: 'idle' as CrewActionState,
+                };
+              })
+          : [];
+      const cloneSysClaim = findSystem(state.player, 'clone_bay');
+      const cloneRoomClaim =
+        (cloneSysClaim ? playerBp.rooms.find((r) => r.id === cloneSysClaim.roomId) : undefined) ?? homeRoom;
+      const usedClone = state.player.crew.filter((c) => c.roomId === cloneRoomClaim.id).map((c) => c.tileIndex);
+      const revivedOnVictory: CrewEntityState[] =
+        cloneSysClaim && getOperationalCap(cloneSysClaim) > 0
+          ? state.cloneQueue.player.map((entry) => {
+              const tileIndex = pickFreeTileInRoom(cloneRoomClaim, usedClone, false);
+              usedClone.push(tileIndex);
+              const pt = getTileFootPointPx(state.player.originX, state.player.originY, cloneRoomClaim, tileIndex);
+              return {
+                ...entry.crew,
+                aboardShip: 'player' as ShipSide,
+                roomId: cloneRoomClaim.id,
+                tileIndex,
+                hp: entry.crew.maxHp,
+                pos: { prevX: pt.x, prevY: pt.y, x: pt.x, y: pt.y },
+                pathWaypoints: [],
+                action: 'idle' as CrewActionState,
+              };
+            })
+          : [];
+      const player =
+        returnedBoarders.length > 0 || revivedOnVictory.length > 0
+          ? reconcileShipDerived(
+              { ...state.player, crew: [...state.player.crew, ...returnedBoarders, ...revivedOnVictory] },
+              state.hazard,
+              false,
+            )
+          : state.player;
       return setBanner(
         {
           ...state,
+          player,
           scrap: state.scrap + reward.scrap,
           fuel: state.fuel + reward.fuel,
           ordnance: state.ordnance + reward.ordnance,
           droneParts: state.droneParts + reward.droneParts,
           victoryReward: null,
           enemy: null,
+          activeDrones: [],
+          hackingState: { player: null, enemy: null },
+          cloneQueue: { player: [], enemy: [] },
+          clonePowerLossSec: { player: 0, enemy: 0 },
+          activeTargetMode: 'none',
           mode: 'sector_map',
           projectiles: [],
           bombs: [],
@@ -1691,7 +3055,7 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
       if (state.mode === 'store') {
         return { ...state, mode: 'sector_map' };
       }
-      return { ...state, selectedWeaponSlot: null };
+      return { ...state, selectedWeaponSlot: null, activeTargetMode: 'none' };
     }
     case 'hover_beacon': {
       if (state.sectorMap.hoveredBeaconId === cmd.beaconId) return state;
@@ -1706,6 +3070,331 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
       return applyEmergencyDistressWait(state);
     case 'buy_store_item':
       return applyStorePurchase(state, cmd.item);
+    case 'debug_switch_ship':
+      return switchPlayerShip(state, cmd.shipId, state.mode !== 'hangar' ? true : false);
+    case 'debug_grant_all_systems':
+      return applyGrantAllSystems(state);
+    case 'debug_spawn_species':
+      return spawnPlayerSpecies(state, cmd.species, cmd.roomId);
+    case 'debug_trigger_lockdown': {
+      let cur = state;
+      let prism =
+        cur.player.crew.find((c) => c.owner === 'player' && c.species === 'prism' && c.hp > 0) ??
+        cur.enemy?.crew.find((c) => c.owner === 'player' && c.species === 'prism' && c.hp > 0);
+      if (!prism) {
+        cur = spawnPlayerSpecies(cur, 'prism');
+        prism = cur.player.crew.find((c) => c.owner === 'player' && c.species === 'prism' && c.hp > 0);
+      }
+      if (!prism) return cur;
+      const resetCd = (s: ShipRenderSnapshot): ShipRenderSnapshot => ({
+        ...s,
+        crew: s.crew.map((c) => (c.id === prism!.id ? { ...c, abilityCooldownSec: 0, stunSec: 0 } : c)),
+      });
+      cur = {
+        ...cur,
+        selectedCrewIds: [prism.id],
+        player: resetCd(cur.player),
+        enemy: cur.enemy ? resetCd(cur.enemy) : null,
+      };
+      return activatePrismLockdown(cur, prism.id, events);
+    }
+    case 'debug_trigger_cloak_test': {
+      let cur = state;
+      let ship: ShipRenderSnapshot = { ...cur.player, reactorTotal: Math.max(cur.player.reactorTotal, 14) };
+      ship = ensureSystemInstalled(ship, 'cloaking', 2, 2);
+      ship = {
+        ...ship,
+        systems: ship.systems.map((s) =>
+          s.id === 'cloaking' ? { ...s, activeTimerSec: 0, cooldownTimerSec: 0, ionLockSec: 0 } : s,
+        ),
+      };
+      cur = { ...cur, player: reconcileShipDerived(ship, cur.hazard, false) };
+      cur = activateCloakForSide(cur, 'player', events);
+      const planeX = cur.player.boundary.hullHitPlaneX;
+      const cy = cur.player.boundary.shieldEllipse.cy;
+      const targetX = cur.player.originX + 120;
+      const volley: ProjectileEntityState[] = [
+        {
+          id: cur.nextEntityId,
+          sourceSide: 'enemy',
+          targetSide: 'player',
+          family: 'laser',
+          spriteSlotId: 'proj_laser_bolt',
+          cosmeticOnly: false,
+          pos: { prevX: planeX + 26, prevY: cy - 26, x: planeX + 26, y: cy - 26 },
+          vx: -175,
+          vy: 14,
+          targetRoomId: 0,
+          targetPoint: { x: targetX, y: cy - 12 },
+          shieldPierce: 0,
+          hullDamage: 1,
+          systemDamage: 1,
+          ionDamage: 0,
+          crewDamageHp: 15,
+          fireChancePct: 0,
+          breachChancePct: 0,
+          stunChancePct: 0,
+          stunSec: 0,
+          emptyRoomDoubleHull: false,
+          interceptable: false,
+          crossedHitPlane: false,
+          dodged: false,
+        },
+        {
+          id: cur.nextEntityId + 1,
+          sourceSide: 'enemy',
+          targetSide: 'player',
+          family: 'missile',
+          spriteSlotId: 'proj_missile',
+          cosmeticOnly: false,
+          pos: { prevX: planeX + 40, prevY: cy + 2, x: planeX + 40, y: cy + 2 },
+          vx: -165,
+          vy: 0,
+          targetRoomId: 1,
+          targetPoint: { x: targetX, y: cy + 2 },
+          shieldPierce: 5,
+          hullDamage: 2,
+          systemDamage: 2,
+          ionDamage: 0,
+          crewDamageHp: 30,
+          fireChancePct: 0,
+          breachChancePct: 0,
+          stunChancePct: 0,
+          stunSec: 0,
+          emptyRoomDoubleHull: false,
+          interceptable: true,
+          crossedHitPlane: false,
+          dodged: false,
+        },
+        {
+          id: cur.nextEntityId + 2,
+          sourceSide: 'enemy',
+          targetSide: 'player',
+          family: 'laser',
+          spriteSlotId: 'proj_heavy_bolt',
+          cosmeticOnly: false,
+          pos: { prevX: planeX + 18, prevY: cy + 28, x: planeX + 18, y: cy + 28 },
+          vx: -180,
+          vy: -12,
+          targetRoomId: 2,
+          targetPoint: { x: targetX, y: cy + 14 },
+          shieldPierce: 0,
+          hullDamage: 2,
+          systemDamage: 2,
+          ionDamage: 0,
+          crewDamageHp: 30,
+          fireChancePct: 0,
+          breachChancePct: 0,
+          stunChancePct: 0,
+          stunSec: 0,
+          emptyRoomDoubleHull: false,
+          interceptable: false,
+          crossedHitPlane: false,
+          dodged: false,
+        },
+      ];
+      cur = withEffect(cur, 'miss', planeX - 18, cy - 30, 'MISS', '#e6edf5', 1.4, { vy: -4 });
+      return setBanner(
+        {
+          ...cur,
+          nextEntityId: cur.nextEntityId + 3,
+          projectiles: [...cur.projectiles, ...volley],
+        },
+        `DEBUG: CLOAK +60% MID-VOLLEY [${cur.player.dodgePct}% EVD]`,
+        2.6,
+      );
+    }
+    case 'debug_trigger_hack_test': {
+      let cur = state;
+      if (!cur.enemy) {
+        cur = spawnBattle(cur, CORSAIR_RAIDER_BLUEPRINT.id, cur.sectorIndex, cur.hazard);
+      }
+      const enemy = cur.enemy!;
+      const enemyBp = getHullBlueprint(enemy.blueprintId);
+      const targetRoom =
+        (cmd.targetRoomId !== undefined ? enemyBp.rooms.find((r) => r.id === cmd.targetRoomId) : undefined) ??
+        enemyBp.rooms.find((r) => r.systemId === 'shields') ??
+        enemyBp.rooms[0]!;
+      let ship: ShipRenderSnapshot = { ...cur.player, reactorTotal: Math.max(cur.player.reactorTotal, 14) };
+      ship = ensureSystemInstalled(ship, 'hacking', 2, 2);
+      ship = {
+        ...ship,
+        systems: ship.systems.map((s) =>
+          s.id === 'hacking' ? { ...s, activeTimerSec: 0, cooldownTimerSec: 0, ionLockSec: 0 } : s,
+        ),
+      };
+      const center = getRoomCenterPx(enemy.originX, enemy.originY, targetRoom);
+      const latched: HackingLinkState = {
+        phase: 'latched',
+        targetRoomId: targetRoom.id,
+        targetSystemId: enemy.systems.find((s) => s.roomId === targetRoom.id)?.id ?? null,
+        pos: { prevX: center.x, prevY: center.y - 8, x: center.x, y: center.y - 8 },
+        targetPoint: { x: center.x, y: center.y - 8 },
+        vx: 0,
+        vy: 0,
+        pulseAccumSec: 0,
+      };
+      cur = {
+        ...cur,
+        player: reconcileShipDerived(ship, cur.hazard, false),
+        enemy: syncDoorLocksForShip(enemy, latched),
+        hackingState: { ...cur.hackingState, player: latched },
+      };
+      return recomputeRoomVisibility(activateHackingForSide(cur, 'player', targetRoom.id, events));
+    }
+    case 'debug_trigger_teleporter_test': {
+      let cur = state;
+      if (!cur.enemy) {
+        cur = spawnBattle(cur, CORSAIR_RAIDER_BLUEPRINT.id, cur.sectorIndex, cur.hazard);
+      }
+      let ship: ShipRenderSnapshot = { ...cur.player, reactorTotal: Math.max(cur.player.reactorTotal, 14) };
+      ship = ensureSystemInstalled(ship, 'teleporter', 2, 2);
+      ship = {
+        ...ship,
+        systems: ship.systems.map((s) =>
+          s.id === 'teleporter' ? { ...s, cooldownTimerSec: 0, ionLockSec: 0 } : s,
+        ),
+      };
+      const tlp = findSystem(ship, 'teleporter')!;
+      const pBp = getHullBlueprint(ship.blueprintId);
+      const tlpRoom = pBp.rooms.find((r) => r.id === tlp.roomId) ?? pBp.rooms[0]!;
+      const alreadyInside = ship.crew.filter((c) => c.owner === 'player' && c.hp > 0 && c.roomId === tlpRoom.id);
+      if (alreadyInside.length < 2) {
+        const candidates = [...ship.crew]
+          .filter((c) => c.owner === 'player' && c.hp > 0 && c.roomId !== tlpRoom.id)
+          .sort((a, b) => (a.species === 'chitin' ? -1 : b.species === 'chitin' ? 1 : 0))
+          .slice(0, 2 - alreadyInside.length);
+        const moveSet = new Set(candidates.map((c) => c.id));
+        const used = alreadyInside.map((c) => c.tileIndex);
+        ship = {
+          ...ship,
+          crew: ship.crew.map((c) => {
+            if (!moveSet.has(c.id)) return c;
+            const ti = pickFreeTileInRoom(tlpRoom, used, false);
+            used.push(ti);
+            const pt = getTileFootPointPx(ship.originX, ship.originY, tlpRoom, ti);
+            return { ...c, roomId: tlpRoom.id, tileIndex: ti, pos: { prevX: pt.x, prevY: pt.y, x: pt.x, y: pt.y }, pathWaypoints: [] };
+          }),
+        };
+      }
+      const enemyBp = getHullBlueprint(cur.enemy!.blueprintId);
+      const destRoom = enemyBp.rooms.find((r) => r.systemId === 'weapons') ?? enemyBp.rooms[0]!;
+      cur = { ...cur, player: reconcileShipDerived(ship, cur.hazard, false) };
+      return executeTeleport(cur, 'player', 'send', tlpRoom.id, destRoom.id, events);
+    }
+    case 'debug_trigger_drone_test': {
+      let cur = state;
+      if (!cur.enemy) {
+        cur = spawnBattle(cur, CORSAIR_RAIDER_BLUEPRINT.id, cur.sectorIndex, cur.hazard);
+      }
+      let ship: ShipRenderSnapshot = { ...cur.player, reactorTotal: Math.max(cur.player.reactorTotal, 18) };
+      ship = ensureSystemInstalled(ship, 'drones', 6, 6);
+      const loadout = ['combat_1', 'beam_1', 'defense_1'];
+      const drones: DroneSlotState[] = loadout.map((id, slotIndex) => ({
+        slotIndex,
+        blueprintId: id,
+        powered: false,
+        deployed: false,
+        destroyedCooldownSec: 0,
+      }));
+      cur = {
+        ...cur,
+        droneParts: Math.max(cur.droneParts, 15),
+        activeDrones: cur.activeDrones.filter((d) => d.owner !== 'player'),
+        player: reconcileShipDerived({ ...ship, drones }, cur.hazard, false),
+      };
+      for (let i = 0; i < drones.length; i += 1) {
+        cur = setDroneSlotPower(cur, 'player', i, true, events);
+      }
+      return setBanner(cur, 'DEBUG: ORBITAL DRONE WING DEPLOYED', 2.4);
+    }
+    case 'debug_trigger_mind_control_test': {
+      let cur = state;
+      if (!cur.enemy) return cur;
+      let ship: ShipRenderSnapshot = { ...cur.player, reactorTotal: Math.max(cur.player.reactorTotal, 14) };
+      ship = ensureSystemInstalled(ship, 'mind_control', 2, 2);
+      const hasTelepath = ship.crew.some(
+        (c) => c.hp > 0 && c.owner === 'player' && SPECIES_SPECS[c.species].telepathicCrewSense,
+      );
+      if (!hasTelepath) {
+        ship = ensureSystemInstalled(ship, 'sensors', 2, 0);
+      }
+      ship = {
+        ...ship,
+        systems: ship.systems.map((s) =>
+          s.id === 'mind_control' ? { ...s, activeTimerSec: 0, cooldownTimerSec: 0, ionLockSec: 0 } : s,
+        ),
+      };
+      cur = recomputeRoomVisibility({ ...cur, player: reconcileShipDerived(ship, cur.hazard, false) });
+      const victim = cur.enemy!.crew.find(
+        (c) => c.hp > 0 && c.owner === 'enemy' && c.mindControlledSec <= 0 && !SPECIES_SPECS[c.species].mindControlImmune,
+      );
+      if (!victim) return setBanner(cur, 'NO ELIGIBLE MIND CONTROL TARGET', 1.8);
+      return activateMindControlForSide(cur, 'player', victim.id, events);
+    }
+    case 'debug_trigger_battery_test': {
+      let ship = ensureSystemInstalled(state.player, 'backup_battery', 2, 0);
+      ship = {
+        ...ship,
+        systems: ship.systems.map((s) =>
+          s.id === 'backup_battery' ? { ...s, activeTimerSec: 0, cooldownTimerSec: 0, ionLockSec: 0 } : s,
+        ),
+      };
+      return activateBackupBattery({ ...state, player: reconcileShipDerived(ship, state.hazard, false) }, 'player', events);
+    }
+    case 'debug_grant_drone': {
+      const dbp = getDroneBlueprint(cmd.droneId);
+      const drones = [...state.player.drones];
+      if (drones.length < 3) {
+        drones.push({ slotIndex: drones.length, blueprintId: dbp.id, powered: false, deployed: false, destroyedCooldownSec: 0 });
+      } else {
+        drones[2] = { slotIndex: 2, blueprintId: dbp.id, powered: false, deployed: false, destroyedCooldownSec: 0 };
+      }
+      return {
+        ...state,
+        activeDrones: state.activeDrones.filter((d) => !(d.owner === 'player' && d.slotIndex === Math.min(2, drones.length - 1))),
+        player: reconcileShipDerived({ ...state.player, drones }, state.hazard, false),
+      };
+    }
+    case 'debug_spawn_asteroid': {
+      const targetSide = cmd.targetSide ?? 'player';
+      const defender = targetSide === 'player' ? state.player : state.enemy;
+      if (!defender) return state;
+      const e = defender.boundary.shieldEllipse;
+      const startX = targetSide === 'player' ? e.cx + e.rx + 42 : e.cx - e.rx - 42;
+      const startY = e.cy - 18;
+      const rock: ProjectileEntityState = {
+        id: state.nextEntityId,
+        sourceSide: oppositeSide(targetSide),
+        targetSide,
+        family: 'flak_burst',
+        spriteSlotId: 'proj_asteroid',
+        cosmeticOnly: false,
+        pos: { prevX: startX, prevY: startY, x: startX, y: startY },
+        vx: targetSide === 'player' ? -130 : 130,
+        vy: 10,
+        targetRoomId: defender.rooms[0]?.id ?? 0,
+        targetPoint: { x: e.cx, y: e.cy },
+        shieldPierce: 0,
+        hullDamage: 1,
+        systemDamage: 1,
+        ionDamage: 0,
+        crewDamageHp: 15,
+        fireChancePct: 0,
+        breachChancePct: 10,
+        stunChancePct: 0,
+        stunSec: 0,
+        emptyRoomDoubleHull: false,
+        interceptable: true,
+        crossedHitPlane: false,
+        dodged: false,
+      };
+      return {
+        ...state,
+        nextEntityId: state.nextEntityId + 1,
+        projectiles: [...state.projectiles, rock],
+      };
+    }
     case 'debug_max_ship':
       return applyMaxShipDebug(state);
     case 'debug_instant_charge': {
@@ -1727,7 +3416,12 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
       return openStoreForBeacon(state, `debug_store_${state.tick}`, 'none');
     }
     case 'restart_run':
-      return createInitialSimState(cmd.seed ?? state.rng.seed, state.difficulty);
+      return createInitialSimState(
+        cmd.seed ?? state.rng.seed,
+        state.difficulty,
+        cmd.shipId ?? state.hangarShipId,
+        cmd.startMode ?? 'combat',
+      );
     case 'debug': {
       const action = cmd.action;
       switch (action.type) {
@@ -1800,37 +3494,8 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
           );
           return { ...state, player };
         }
-        case 'add_crew': {
-          if (state.player.crew.filter((c) => c.owner === 'player').length >= 8) return state;
-          const bp = getHullBlueprint(state.player.blueprintId);
-          const room = bp.rooms[2] ?? bp.rooms[0]!;
-          const pt = getTileFootPointPx(state.player.originX, state.player.originY, room, 1);
-          const spec = SPECIES_SPECS[action.species];
-          const member: CrewEntityState = {
-            id: `player_crew_${state.nextEntityId}`,
-            callsign: spec.displayName.slice(0, 6).toUpperCase(),
-            species: action.species,
-            owner: 'player',
-            aboardShip: 'player',
-            mindControlledSec: 0,
-            hp: spec.maxHp,
-            maxHp: spec.maxHp,
-            roomId: room.id,
-            tileIndex: 1,
-            pos: { prevX: pt.x, prevY: pt.y, x: pt.x, y: pt.y },
-            facing: 'e',
-            action: 'idle',
-            pathWaypoints: [],
-            stunSec: 0,
-            abilityCooldownSec: 0,
-            xp: { piloting: 0, engines: 0, shields: 0, weapons: 0, repair: 0, combat: 0 },
-          };
-          return {
-            ...state,
-            nextEntityId: state.nextEntityId + 1,
-            player: reconcileShipDerived({ ...state.player, crew: [...state.player.crew, member] }, state.hazard, false),
-          };
-        }
+        case 'add_crew':
+          return spawnPlayerSpecies(state, action.species);
         case 'step_ticks': {
           let cur = state;
           const count = clamp(Math.trunc(action.count), 0, 600);
@@ -1857,34 +3522,58 @@ function awardStationXp(ship: ShipRenderSnapshot, systemId: SystemId, skill: Cre
   return { ...ship, crew };
 }
 
+function isHackingPoweredAndLatched(state: SimState, hackerSide: ShipSide): HackingLinkState | null {
+  const link = state.hackingState[hackerSide];
+  if (!isHackLatched(link)) return null;
+  const hackerShip = hackerSide === 'player' ? state.player : state.enemy;
+  if (!hackerShip) return null;
+  const hck = findSystem(hackerShip, 'hacking');
+  if (!hck || getEffectiveSystemPower(hck) <= 0) return null;
+  return link;
+}
+
 function tickShipSystemsAndShields(
   ship: ShipRenderSnapshot,
   hazard: HazardKind,
 ): ShipRenderSnapshot {
   let nextShip = ship;
   const systems = ship.systems.map((sys) => {
-    let ionLockSec = Math.max(0, sys.ionLockSec - DT);
-    let ionLockedBars = ionLockSec <= 0 ? 0 : sys.ionLockedBars;
+    const ionLockSec = Math.max(0, sys.ionLockSec - DT);
+    const ionLockedBars = ionLockSec <= 0 ? 0 : sys.ionLockedBars;
+    const hackedTimerSec = Math.max(0, sys.hackedTimerSec - DT);
     let activeTimerSec = sys.activeTimerSec;
     let cooldownTimerSec = sys.cooldownTimerSec;
     if (activeTimerSec > 0) {
       activeTimerSec = Math.max(0, activeTimerSec - DT);
-      if (activeTimerSec <= 0 && sys.id === 'cloaking') {
-        cooldownTimerSec = ACTIVE_SYSTEM_TIMINGS.cloaking.cooldownSec;
+      if (activeTimerSec <= 0) {
+        if (sys.id === 'cloaking') {
+          cooldownTimerSec = ACTIVE_SYSTEM_TIMINGS.cloaking.cooldownSec;
+        } else if (sys.id === 'hacking') {
+          cooldownTimerSec = ACTIVE_SYSTEM_TIMINGS.hacking.cooldownSec;
+        } else if (sys.id === 'mind_control') {
+          cooldownTimerSec = ACTIVE_SYSTEM_TIMINGS.mindControl.cooldownSec;
+        } else if (sys.id === 'backup_battery') {
+          cooldownTimerSec = ACTIVE_SYSTEM_TIMINGS.backupBattery.cooldownSec;
+        }
       }
     } else if (cooldownTimerSec > 0) {
       cooldownTimerSec = Math.max(0, cooldownTimerSec - DT);
     }
-    return { ...sys, ionLockSec, ionLockedBars, activeTimerSec, cooldownTimerSec };
+    return { ...sys, ionLockSec, ionLockedBars, hackedTimerSec, activeTimerSec, cooldownTimerSec };
   });
-  nextShip = { ...nextShip, systems };
+  const drones = ship.drones.map((d) =>
+    d.destroyedCooldownSec > 0 ? { ...d, destroyedCooldownSec: Math.max(0, d.destroyedCooldownSec - DT) } : d,
+  );
+  nextShip = { ...nextShip, systems, drones };
 
-  // Shield recharge
-  if (nextShip.shieldBubbles < nextShip.maxShieldBubbles) {
+  // Shield recharge (suppressed while Shields is actively hacked)
+  const shdSys = findSystem(nextShip, 'shields');
+  const shieldsHacked = Boolean(shdSys && shdSys.hackedTimerSec > 0);
+  if (!shieldsHacked && nextShip.shieldBubbles < nextShip.maxShieldBubbles) {
     const targetBubble = clamp(nextShip.shieldBubbles + 1, 1, ACTIVE_SYSTEM_TIMINGS.shields.maxPlayerBubbles);
     const baseSec = ACTIVE_SYSTEM_TIMINGS.shields.rechargeSecByTargetBubble[targetBubble] ?? 2.0;
     const mult = getShieldRechargeMultiplier(nextShip);
-    let ratio = nextShip.shieldRechargeRatio + (DT * mult) / baseSec;
+    const ratio = nextShip.shieldRechargeRatio + (DT * mult) / baseSec;
     if (ratio >= 1 - EPS) {
       nextShip = {
         ...nextShip,
@@ -1903,20 +3592,22 @@ function tickShipSystemsAndShields(
 function tickAtmosphereAndFires(
   ship: ShipRenderSnapshot,
   meta: ShipRuntimeMeta,
+  incomingHack: HackingLinkState | null,
   initialRng: SimRngState,
 ): { readonly ship: ShipRenderSnapshot; readonly meta: ShipRuntimeMeta; readonly rng: SimRngState } {
   const bp = getHullBlueprint(ship.blueprintId);
   let rng = initialRng;
   const o2Sys = findSystem(ship, 'oxygen');
-  const o2Level = o2Sys ? clamp(getEffectiveSystemPower(o2Sys), 0, 3) : 0;
-  const o2Refill = ATMOSPHERE_SPEC.refillPctPerSecByO2Level[o2Level] ?? 0;
+  const o2Hacked = Boolean(o2Sys && o2Sys.hackedTimerSec > 0);
+  const o2Level = o2Sys && !o2Hacked ? clamp(getEffectiveSystemPower(o2Sys), 0, 3) : 0;
+  const o2Refill = o2Hacked ? -6.0 : (ATMOSPHERE_SPEC.refillPctPerSecByO2Level[o2Level] ?? 0);
 
   // Tick door forced-open cooldowns
   const doors = ship.doors.map((d) =>
     d.forcedOpenSec > 0 ? { ...d, forcedOpenSec: Math.max(0, d.forcedOpenSec - DT) } : d,
   );
 
-  // Per-room O2 delta
+  // Per-room O2 delta & Prism stasis room-lock countdown
   const o2Values = new Map<number, number>();
   for (const room of ship.rooms) {
     let deltaPerSec = o2Refill - ATMOSPHERE_SPEC.passiveDrainPctPerSec;
@@ -1953,11 +3644,12 @@ function tickAtmosphereAndFires(
 
   // Fire extinguish in low oxygen & system burn damage
   const fireDamageAccum: Record<number, number> = { ...meta.fireDamageAccumByRoom };
-  let systems = [...ship.systems];
+  const systems = [...ship.systems];
   let hull = ship.hull;
 
   let rooms = ship.rooms.map((rm) => {
     const oxygenPct = equalized.get(rm.id) ?? rm.oxygenPct;
+    const stasisLockSec = rm.stasisLockSec > 0 ? Math.max(0, rm.stasisLockSec - DT) : 0;
     const tiles = rm.tiles.map((t) => {
       if (t.fire <= 0) return t;
       if (oxygenPct < ATMOSPHERE_SPEC.fireExtinguishO2Pct) {
@@ -1986,7 +3678,7 @@ function tickAtmosphereAndFires(
         }
       }
     }
-    return { ...rm, oxygenPct, tiles };
+    return { ...rm, oxygenPct, stasisLockSec, tiles };
   });
 
   // Periodic fire spread check
@@ -2009,22 +3701,30 @@ function tickAtmosphereAndFires(
     rooms = nextRooms;
   }
 
+  const syncedShip = syncDoorLocksForShip({ ...ship, hull, doors, rooms, systems }, incomingHack);
   return {
-    ship: { ...ship, hull, doors, rooms, systems },
+    ship: syncedShip,
     meta: { ...meta, fireSpreadTimerSec, fireDamageAccumByRoom: fireDamageAccum },
     rng,
   };
 }
 
-function tickCrew(
-  ship: ShipRenderSnapshot,
+function tickCrewForSide(
+  state: SimState,
+  shipSide: ShipSide,
   godModeProtect: boolean,
-): ShipRenderSnapshot {
+  events: SimEvent[],
+): SimState {
+  const ship = shipSide === 'player' ? state.player : state.enemy;
+  if (!ship) return state;
   const bp = getHullBlueprint(ship.blueprintId);
   const tilePx = DISPLAY_CONTRACT.deckTilePx;
+  const hackingByOppositeActive = isHackingPoweredAndLatched(state, oppositeSide(shipSide)) !== null;
   const doors = ship.doors.map((d) => ({ ...d }));
   const rooms = ship.rooms.map((r) => ({ ...r, tiles: r.tiles.map((t) => ({ ...t })) }));
   const systems = ship.systems.map((s) => ({ ...s }));
+  const mcBonuses: Record<string, MindControlBonus> = { ...state.mindControlBonusByCrewId };
+  const dronesMut = state.activeDrones.map((d) => ({ ...d }));
   const crew = ship.crew.map((c) => ({
     ...c,
     pos: { prevX: c.pos.x, prevY: c.pos.y, x: c.pos.x, y: c.pos.y },
@@ -2032,16 +3732,27 @@ function tickCrew(
   }));
 
   const medSys = systems.find((s) => s.id === 'medbay');
+  const medHacked = Boolean(medSys && medSys.hackedTimerSec > 0);
   const medPwr = medSys ? clamp(getEffectiveSystemPower(medSys), 0, 3) : 0;
   const medHeal = ACTIVE_SYSTEM_TIMINGS.medbay.healHpPerSecByLevel[medPwr] ?? 0;
 
   // 1. Movement & door passage / bashing
   for (let i = 0; i < crew.length; i += 1) {
-    const member = crew[i]!;
+    let member = crew[i]!;
     if (member.hp <= 0) continue;
     const spec = SPECIES_SPECS[member.species];
+    if (member.abilityCooldownSec > 0) {
+      member.abilityCooldownSec = Math.max(0, member.abilityCooldownSec - DT);
+    }
     if (member.mindControlledSec > 0) {
-      member.mindControlledSec = Math.max(0, member.mindControlledSec - DT);
+      const nextMc = Math.max(0, member.mindControlledSec - DT);
+      if (nextMc <= 0) {
+        const restored = restoreExpiredMindControl(member, mcBonuses);
+        member = { ...restored, pos: member.pos, pathWaypoints: [] };
+        crew[i] = member;
+      } else {
+        member.mindControlledSec = nextMc;
+      }
     }
     if (member.stunSec > 0) {
       member.stunSec = Math.max(0, member.stunSec - DT);
@@ -2049,11 +3760,24 @@ function tickCrew(
       continue;
     }
 
+    const effOwner = getEffectiveCrewOwner(member);
     const hostileToShip = isCrewHostileToShip(member, ship.side);
-    const hasOpponentInRoom = crew.some((other) => other.hp > 0 && other.roomId === member.roomId && areCrewHostile(member, other));
+    const canBypassHack = hostileToShip && hackingByOppositeActive && member.owner === oppositeSide(ship.side);
+    const speciesMeleeMult = getCrewCombatDamageMult(member.species);
+    const mcDmgMult = member.mindControlledSec > 0 ? (mcBonuses[member.id]?.damageMult ?? 1) : 1;
+    const hasOpponentCrew = crew.some((other) => other.hp > 0 && other.roomId === member.roomId && areCrewHostile(member, other));
+    const hasOpponentDrone = dronesMut.some(
+      (d) => d.kind === 'interior' && d.aboardShip === ship.side && d.roomId === member.roomId && d.hp > 0 && d.owner !== effOwner,
+    );
+    const hasOpponentInRoom = hasOpponentCrew || hasOpponentDrone;
 
-    // Boarder AI: seek target system room if idle and uncontested
-    if (hostileToShip && member.pathWaypoints.length === 0 && !hasOpponentInRoom) {
+    // Boarder AI (and mind-controlled crew): seek target system room if idle and uncontested
+    const autoSeekHostile =
+      hostileToShip &&
+      (member.owner === 'enemy' || member.mindControlledSec > 0) &&
+      member.pathWaypoints.length === 0 &&
+      !hasOpponentInRoom;
+    if (autoSeekHostile) {
       const curSys = systems.find((s) => s.roomId === member.roomId && s.damage < s.level);
       if (!curSys) {
         const targetSys =
@@ -2063,7 +3787,17 @@ function tickCrew(
         if (targetSys && targetSys.roomId !== member.roomId) {
           const targetRoom = bp.rooms.find((r) => r.id === targetSys.roomId);
           if (targetRoom) {
-            const pts = buildCrewWaypoints(bp, doors, ship.originX, ship.originY, member.roomId, targetRoom.id, 0, true);
+            const pts = buildCrewWaypoints(
+              bp,
+              doors,
+              ship.originX,
+              ship.originY,
+              member.roomId,
+              targetRoom.id,
+              0,
+              true,
+              canBypassHack,
+            );
             if (pts.length > 0) {
               member.pathWaypoints = [...pts];
             }
@@ -2072,7 +3806,7 @@ function tickCrew(
       }
     }
 
-    if (member.pathWaypoints.length > 0 && !(hostileToShip && hasOpponentInRoom)) {
+    if (member.pathWaypoints.length > 0 && !(hostileToShip && hasOpponentInRoom && (member.owner === 'enemy' || member.mindControlledSec > 0))) {
       const target = member.pathWaypoints[0]!;
       const dx = target.x - member.pos.x;
       const dy = target.y - member.pos.y;
@@ -2105,6 +3839,7 @@ function tickCrew(
                   destRoom.id,
                   member.tileIndex,
                   hostileToShip,
+                  canBypassHack,
                 )
               : [];
           if (rerouted.length > 0) {
@@ -2121,15 +3856,16 @@ function tickCrew(
           continue;
         }
         const ds = doors.find((d) => d.id === doorBp.id);
-        if (ds && (ds.hackLocked || ds.stasisLocked)) {
+        if (ds && (ds.stasisLocked || (ds.hackLocked && !canBypassHack))) {
           rerouteOrStop();
           continue;
         }
-        if (ds && !ds.open && ds.forcedOpenSec <= 0) {
+        const bypassedHack = Boolean(ds && ds.hackLocked && canBypassHack);
+        if (ds && !bypassedHack && !ds.open && ds.forcedOpenSec <= 0) {
           if (hostileToShip) {
             if (ds.hp > 0) {
               member.action = 'fighting';
-              ds.hp = Math.max(0, ds.hp - 12 * spec.combatDamageMult * DT);
+              ds.hp = Math.max(0, ds.hp - 12 * speciesMeleeMult * mcDmgMult * DT);
               if (ds.hp <= 0) {
                 ds.open = true;
                 ds.forcedOpenSec = 2.0;
@@ -2166,12 +3902,21 @@ function tickCrew(
       member.action = 'fighting';
       const victim = opponents[0]!;
       const combatMult = 1 + getSkillRank(member, 'combat') * 0.1;
-      const dmg = 6.5 * spec.combatDamageMult * combatMult * DT;
+      const dmg = 6.5 * speciesMeleeMult * mcDmgMult * combatMult * DT;
       const prevHp = victim.hp;
       victim.hp = Math.max(godModeProtect && victim.owner === 'player' ? 1 : 0, victim.hp - dmg);
       if (prevHp > 0 && victim.hp <= 0) {
         crew[i] = { ...addCrewXp(member, 'combat', 1), pathWaypoints: member.pathWaypoints };
       }
+      continue;
+    }
+    const enemyDrone = dronesMut.find(
+      (d) => d.kind === 'interior' && d.aboardShip === ship.side && d.roomId === member.roomId && d.hp > 0 && d.owner !== effOwner,
+    );
+    if (enemyDrone) {
+      member.action = 'fighting';
+      const combatMult = 1 + getSkillRank(member, 'combat') * 0.1;
+      enemyDrone.hp = Math.max(0, enemyDrone.hp - 6.5 * speciesMeleeMult * mcDmgMult * combatMult * DT);
       continue;
     }
 
@@ -2180,10 +3925,11 @@ function tickCrew(
       const sys = systems.find((s) => s.roomId === member.roomId && s.damage < s.level);
       if (sys) {
         member.action = 'fighting';
-        sys.repairProgress -= 0.14 * spec.combatDamageMult * DT;
+        sys.repairProgress -= 0.14 * speciesMeleeMult * mcDmgMult * DT;
         if (sys.repairProgress <= -1) {
           sys.repairProgress = 0;
           sys.damage = Math.min(sys.level, sys.damage + 1);
+          crew[i] = { ...addCrewXp(member, 'combat', 1), pathWaypoints: member.pathWaypoints };
         }
       } else {
         member.action = 'idle';
@@ -2223,7 +3969,7 @@ function tickCrew(
     member.action = 'idle';
   }
 
-  // 3. Environmental damage & Medbay healing
+  // 3. Environmental damage & Medbay healing (reversed while Medbay is actively hacked)
   for (const member of crew) {
     if (member.hp <= 0) continue;
     const spec = SPECIES_SPECS[member.species];
@@ -2236,21 +3982,675 @@ function tickCrew(
         member.hp -= ATMOSPHERE_SPEC.fireCrewDamageHpPerSec * DT;
       }
     }
-    if (medSys && medHeal > 0 && !isCrewHostileToShip(member, ship.side) && member.roomId === medSys.roomId) {
-      member.hp = Math.min(member.maxHp, member.hp + medHeal * DT);
+    if (medSys && !isCrewHostileToShip(member, ship.side) && member.roomId === medSys.roomId) {
+      if (medHacked) {
+        member.hp -= Math.max(6.4, medHeal) * DT;
+      } else if (medHeal > 0) {
+        member.hp = Math.min(member.maxHp, member.hp + medHeal * DT);
+      }
     }
     if (godModeProtect && member.owner === 'player') {
       member.hp = Math.max(1, member.hp);
     }
   }
 
-  const survivors = crew.filter((c) => c.hp > 0);
+  const initialSurvivors = crew.filter((c) => c.hp > 0);
+  const initialFallen = crew.filter((c) => c.hp <= 0);
+  let nextState: SimState = {
+    ...state,
+    activeDrones: dronesMut,
+    mindControlBonusByCrewId: mcBonuses,
+  };
+  const resolved = processFallenCrew(nextState, shipSide, initialSurvivors, initialFallen, events);
+  nextState = resolved.state;
+
+  const updatedShip = reconcileShipDerived(
+    { ...ship, doors, rooms, systems, crew: resolved.survivors },
+    nextState.hazard,
+    false,
+  );
+  return shipSide === 'player'
+    ? { ...nextState, player: updatedShip }
+    : { ...nextState, enemy: updatedShip };
+}
+
+function tickHackingLinks(state: SimState, events: SimEvent[]): SimState {
+  let cur = state;
+  const sides: readonly ShipSide[] = ['player', 'enemy'];
+  for (const side of sides) {
+    const link = cur.hackingState[side];
+    if (!link) continue;
+    const ownShip = side === 'player' ? cur.player : cur.enemy;
+    const oppSide = oppositeSide(side);
+    const oppShip = oppSide === 'player' ? cur.player : cur.enemy;
+    if (!ownShip || !oppShip || oppShip.hull <= 0) {
+      cur = { ...cur, hackingState: { ...cur.hackingState, [side]: null } };
+      continue;
+    }
+    const hck = findSystem(ownShip, 'hacking');
+    if (link.phase === 'in_flight') {
+      const prevX = link.pos.x;
+      const prevY = link.pos.y;
+      const dx = link.targetPoint.x - prevX;
+      const dy = link.targetPoint.y - prevY;
+      const dist = Math.hypot(dx, dy);
+      const step = Math.hypot(link.vx, link.vy) * DT;
+      if (dist <= step) {
+        const latched: HackingLinkState = {
+          ...link,
+          phase: 'latched',
+          pos: { prevX, prevY, x: link.targetPoint.x, y: link.targetPoint.y },
+          vx: 0,
+          vy: 0,
+          pulseAccumSec: 0,
+        };
+        const hckEff = hck ? getEffectiveSystemPower(hck) : 0;
+        const lockedOpp = syncDoorLocksForShip(oppShip, hckEff > 0 ? latched : null);
+        cur = {
+          ...cur,
+          hackingState: { ...cur.hackingState, [side]: latched },
+          player: oppSide === 'player' ? lockedOpp : cur.player,
+          enemy: oppSide === 'enemy' ? lockedOpp : cur.enemy,
+        };
+        cur = withEffect(cur, 'ion_spark', link.targetPoint.x, link.targetPoint.y, '', '#b47aff', 0.42);
+        events.push({ tick: cur.tick, kind: 'hack_latch', detail: `${side}:r${link.targetRoomId}` });
+        if (side === 'player') {
+          cur = setBanner(cur, `HACK POD LATCHED - ROOM ${link.targetRoomId} DOORS LOCKED`, 2.2);
+        }
+        cur = recomputeRoomVisibility(cur);
+      } else {
+        const nx = prevX + link.vx * DT;
+        const ny = prevY + link.vy * DT;
+        cur = {
+          ...cur,
+          hackingState: {
+            ...cur.hackingState,
+            [side]: { ...link, pos: { prevX, prevY, x: nx, y: ny } },
+          },
+        };
+      }
+      continue;
+    }
+
+    if (link.phase === 'pulsing') {
+      if (!hck || hck.activeTimerSec <= 0 || getOperationalCap(hck) <= 0) {
+        const cooled: HackingLinkState = { ...link, phase: 'latched', pulseAccumSec: 0 };
+        const clearedOpp: ShipRenderSnapshot = reconcileShipDerived(
+          {
+            ...oppShip,
+            systems: oppShip.systems.map((s) => (s.roomId === link.targetRoomId ? { ...s, hackedTimerSec: 0 } : s)),
+          },
+          cur.hazard,
+          false,
+        );
+        cur = {
+          ...cur,
+          hackingState: { ...cur.hackingState, [side]: cooled },
+          player: oppSide === 'player' ? clearedOpp : cur.player,
+          enemy: oppSide === 'enemy' ? clearedOpp : cur.enemy,
+        };
+        continue;
+      }
+      const nextAccum = link.pulseAccumSec + DT;
+      const shouldPulseTick = nextAccum >= 1.4;
+      const updatedLink: HackingLinkState = { ...link, pulseAccumSec: shouldPulseTick ? nextAccum - 1.4 : nextAccum };
+      let nextOpp = oppShip;
+      let nextOwn = ownShip;
+      if (link.targetSystemId === 'shields') {
+        if (shouldPulseTick && nextOpp.shieldBubbles > 0) {
+          nextOpp = { ...nextOpp, shieldBubbles: Math.max(0, nextOpp.shieldBubbles - 1), shieldRechargeRatio: 0 };
+          cur = withEffect(cur, 'text', link.targetPoint.x, link.targetPoint.y - 8, 'SHD DRAIN', '#b47aff', 0.85);
+        } else {
+          nextOpp = { ...nextOpp, shieldRechargeRatio: Math.max(0, nextOpp.shieldRechargeRatio - DT * 0.7) };
+        }
+      } else if (link.targetSystemId === 'teleporter' && shouldPulseTick) {
+        const boarders = nextOwn.crew.filter((c) => c.owner === oppSide && c.hp > 0);
+        if (boarders.length > 0) {
+          const oppBp = getHullBlueprint(nextOpp.blueprintId);
+          const oppTlp = findSystem(nextOpp, 'teleporter');
+          const retRoom = oppBp.rooms.find((r) => r.id === oppTlp?.roomId) ?? oppBp.rooms[0]!;
+          const moved = boarders.map((c, idx) => {
+            const pt = getTileFootPointPx(nextOpp.originX, nextOpp.originY, retRoom, idx % (retRoom.cols * retRoom.rows));
+            return { ...c, aboardShip: oppSide, roomId: retRoom.id, pos: { prevX: pt.x, prevY: pt.y, x: pt.x, y: pt.y }, pathWaypoints: [] };
+          });
+          const ids = new Set(boarders.map((c) => c.id));
+          nextOwn = reconcileShipDerived({ ...nextOwn, crew: nextOwn.crew.filter((c) => !ids.has(c.id)) }, cur.hazard, false);
+          nextOpp = reconcileShipDerived({ ...nextOpp, crew: [...nextOpp.crew, ...moved] }, cur.hazard, false);
+        }
+      }
+      if (shouldPulseTick) {
+        cur = withEffect(cur, 'ion_spark', link.targetPoint.x, link.targetPoint.y, '', '#b47aff', 0.38);
+      }
+      cur = {
+        ...cur,
+        hackingState: { ...cur.hackingState, [side]: updatedLink },
+        player: side === 'player' ? nextOwn : nextOpp,
+        enemy: side === 'enemy' ? nextOwn : nextOpp,
+      };
+    }
+  }
+  return cur;
+}
+
+function tickCloneBay(state: SimState, events: SimEvent[]): SimState {
+  let cur = state;
+  const sides: readonly ShipSide[] = ['player', 'enemy'];
+  for (const side of sides) {
+    const queue = cur.cloneQueue[side];
+    if (queue.length === 0) {
+      if (cur.clonePowerLossSec[side] > 0) {
+        cur = { ...cur, clonePowerLossSec: { ...cur.clonePowerLossSec, [side]: 0 } };
+      }
+      continue;
+    }
+    const ship = side === 'player' ? cur.player : cur.enemy;
+    if (!ship) continue;
+    const cloneSys = findSystem(ship, 'clone_bay');
+    const online = cloneSys !== undefined && getEffectiveSystemPower(cloneSys) > 0 && cloneSys.hackedTimerSec <= 0;
+    const head = queue[0]!;
+    if (online) {
+      const nextProgress = head.progressSec + DT;
+      if (nextProgress >= head.durationSec - EPS) {
+        const bp = getHullBlueprint(ship.blueprintId);
+        const room = bp.rooms.find((r) => r.id === cloneSys.roomId) ?? bp.rooms[0]!;
+        const used = ship.crew.filter((c) => c.roomId === room.id).map((c) => c.tileIndex);
+        const tileIndex = pickFreeTileInRoom(room, used, false);
+        const pt = getTileFootPointPx(ship.originX, ship.originY, room, tileIndex);
+        const revived: CrewEntityState = {
+          ...head.crew,
+          aboardShip: side,
+          roomId: room.id,
+          tileIndex,
+          hp: head.crew.maxHp,
+          pos: { prevX: pt.x, prevY: pt.y, x: pt.x, y: pt.y },
+          pathWaypoints: [],
+          action: 'idle',
+        };
+        const updatedShip = reconcileShipDerived({ ...ship, crew: [...ship.crew, revived] }, cur.hazard, false);
+        cur = {
+          ...cur,
+          player: side === 'player' ? updatedShip : cur.player,
+          enemy: side === 'enemy' ? updatedShip : cur.enemy,
+          cloneQueue: { ...cur.cloneQueue, [side]: queue.slice(1) },
+          clonePowerLossSec: { ...cur.clonePowerLossSec, [side]: 0 },
+          selectedCrewIds: side === 'player' && cur.selectedCrewIds.length === 0 ? [revived.id] : cur.selectedCrewIds,
+        };
+        cur = withEffect(cur, 'teleport_column', pt.x, pt.y, '', '#63e26b', 0.55);
+        cur = withEffect(cur, 'text', pt.x, pt.y - 20, 'CLONED!', '#63e26b', 1.2);
+        events.push({ tick: cur.tick, kind: 'clone_revived', detail: `${side}:${revived.id}` });
+        if (side === 'player') {
+          cur = setBanner(cur, `${revived.callsign.toUpperCase()} REVIVED IN CLONE BAY`, 2.2);
+        }
+      } else {
+        const nextQueue = [{ ...head, progressSec: nextProgress }, ...queue.slice(1)];
+        cur = {
+          ...cur,
+          cloneQueue: { ...cur.cloneQueue, [side]: nextQueue },
+          clonePowerLossSec: { ...cur.clonePowerLossSec, [side]: 0 },
+        };
+      }
+    } else {
+      const nextLoss = cur.clonePowerLossSec[side] + DT;
+      if (nextLoss >= POWER_JUGGLING_INVARIANTS.cloneBayPowerLossBufferSec - EPS) {
+        cur = {
+          ...cur,
+          cloneQueue: { ...cur.cloneQueue, [side]: queue.slice(1) },
+          clonePowerLossSec: { ...cur.clonePowerLossSec, [side]: 0 },
+        };
+        events.push({ tick: cur.tick, kind: 'clone_dna_lost', detail: `${side}:${head.crew.id}` });
+        if (side === 'player') {
+          cur = setBanner(cur, `CLONE BAY POWER LOST - ${head.crew.callsign.toUpperCase()} LOST!`, 2.6);
+        }
+      } else {
+        cur = {
+          ...cur,
+          clonePowerLossSec: { ...cur.clonePowerLossSec, [side]: nextLoss },
+        };
+      }
+    }
+  }
+  return cur;
+}
+
+function tickDrones(state: SimState, events: SimEvent[]): SimState {
+  if (state.activeDrones.length === 0) return state;
+  let cur = state;
+  const tilePx = DISPLAY_CONTRACT.deckTilePx;
+  const survivors: ActiveDroneEntity[] = [];
+  const destroyedSlots: { readonly side: ShipSide; readonly slotIndex: number; readonly cooldown: number }[] = [];
+  const removedPodIds = new Set<number>();
+
+  for (const raw of state.activeDrones) {
+    if (removedPodIds.has(raw.id)) continue;
+    if (raw.hp <= 0) {
+      destroyedSlots.push({ side: raw.owner, slotIndex: raw.slotIndex, cooldown: 10 });
+      continue;
+    }
+    const ownerShip = raw.owner === 'player' ? cur.player : cur.enemy;
+    const oppSide = oppositeSide(raw.owner);
+    const oppShip = oppSide === 'player' ? cur.player : cur.enemy;
+    if (!ownerShip) continue;
+    const drnSys = findSystem(ownerShip, 'drones');
+    const slot = ownerShip.drones[raw.slotIndex];
+    const powered = Boolean(
+      slot && slot.powered && drnSys && getEffectiveSystemPower(drnSys) > 0 && drnSys.hackedTimerSec <= 0,
+    );
+    const dbp = getDroneBlueprint(raw.blueprintId);
+    let d: ActiveDroneEntity = {
+      ...raw,
+      pos: { prevX: raw.pos.x, prevY: raw.pos.y, x: raw.pos.x, y: raw.pos.y },
+      fireFlashSec: Math.max(0, raw.fireFlashSec - DT),
+    };
+    if (!powered) {
+      survivors.push({ ...d, action: d.kind === 'orbital' ? 'orbit' : 'idle' });
+      continue;
+    }
+
+    if (d.kind === 'boarding_pod') {
+      if (!oppShip || oppShip.hull <= 0 || !d.targetPoint) continue;
+      const dx = d.targetPoint.x - d.pos.x;
+      const dy = d.targetPoint.y - d.pos.y;
+      const dist = Math.hypot(dx, dy);
+      const step = Math.hypot(d.vx, d.vy) * DT;
+      if (dist <= step) {
+        const rooms = oppShip.rooms.map((rm) =>
+          rm.id === d.roomId
+            ? { ...rm, tiles: rm.tiles.map((t, i) => (i === 0 ? { ...t, breach: 100 } : t)) }
+            : rm,
+        );
+        const updatedOpp = { ...oppShip, rooms };
+        cur = {
+          ...cur,
+          player: oppSide === 'player' ? updatedOpp : cur.player,
+          enemy: oppSide === 'enemy' ? updatedOpp : cur.enemy,
+        };
+        cur = withEffect(cur, 'explosion', d.targetPoint.x, d.targetPoint.y, '', '#f2742c', 0.42);
+        cur = withEffect(cur, 'text', d.targetPoint.x, d.targetPoint.y - 12, 'BREACH!', '#b47aff', 1.1);
+        events.push({ tick: cur.tick, kind: 'boarding_drone_landed', detail: `${d.owner}:r${d.roomId}` });
+        survivors.push({
+          ...d,
+          kind: 'interior',
+          aboardShip: oppSide,
+          pos: { prevX: d.pos.x, prevY: d.pos.y, x: d.targetPoint.x, y: d.targetPoint.y },
+          targetPoint: null,
+          vx: 0,
+          vy: 0,
+          action: 'idle',
+        });
+        cur = recomputeRoomVisibility(cur);
+      } else {
+        survivors.push({
+          ...d,
+          pos: { prevX: d.pos.x, prevY: d.pos.y, x: d.pos.x + d.vx * DT, y: d.pos.y + d.vy * DT },
+        });
+      }
+      continue;
+    }
+
+    if (d.kind === 'orbital') {
+      const host = d.orbitTargetShip === 'player' ? cur.player : cur.enemy;
+      if (!host) {
+        survivors.push(d);
+        continue;
+      }
+      const e = host.boundary.shieldEllipse;
+      const offensive = dbp.role === 'combat';
+      const rx = e.rx + (offensive ? 6 : 5);
+      const ry = e.ry + (offensive ? 5 : 4);
+      const nextAngle = (d.angleRad + dbp.orbitSpeedRadPerSec * DT) % (Math.PI * 2);
+      const nx = e.cx + Math.cos(nextAngle) * rx;
+      const ny = e.cy + Math.sin(nextAngle) * ry;
+      let cooldownSec = Math.max(0, d.cooldownSec - DT);
+      let fireFlashSec = d.fireFlashSec;
+      let hullRepairsRemaining = d.hullRepairsRemaining;
+      const facing: 'e' | 'w' = Math.sin(nextAngle) >= 0 ? 'w' : 'e';
+
+      if (cooldownSec <= 0) {
+        if (dbp.subRole === 'laser' && oppShip && oppShip.hull > 0 && oppShip.cloakedSec <= 0) {
+          const oppBp = getHullBlueprint(oppShip.blueprintId);
+          const pick = nextInt(cur.rng, 0, Math.max(0, oppBp.rooms.length - 1));
+          const room = oppBp.rooms[pick.value] ?? oppBp.rooms[0]!;
+          const targetPt = getRoomCenterPx(oppShip.originX, oppShip.originY, room);
+          const dx = targetPt.x - nx;
+          const dy = targetPt.y - ny;
+          const dist = Math.hypot(dx, dy) || 1;
+          const speed = 265;
+          const bolt: ProjectileEntityState = {
+            id: cur.nextEntityId,
+            sourceSide: d.owner,
+            targetSide: oppSide,
+            family: 'laser',
+            spriteSlotId: 'proj_laser_bolt',
+            cosmeticOnly: false,
+            pos: { prevX: nx, prevY: ny, x: nx, y: ny },
+            vx: (dx / dist) * speed,
+            vy: (dy / dist) * speed,
+            targetRoomId: room.id,
+            targetPoint: targetPt,
+            shieldPierce: 0,
+            hullDamage: 1,
+            systemDamage: 1,
+            ionDamage: 0,
+            crewDamageHp: 15,
+            fireChancePct: 10,
+            breachChancePct: 0,
+            stunChancePct: 0,
+            stunSec: 0,
+            emptyRoomDoubleHull: false,
+            interceptable: false,
+            crossedHitPlane: false,
+            dodged: false,
+          };
+          cur = {
+            ...cur,
+            rng: pick.rng,
+            nextEntityId: cur.nextEntityId + 1,
+            projectiles: [...cur.projectiles, bolt],
+          };
+          cooldownSec = (dbp.cooldownMs || 3200) / 1000;
+          fireFlashSec = 0.22;
+          events.push({ tick: cur.tick, kind: 'drone_fire', detail: `${d.owner}:${dbp.id}` });
+        } else if (dbp.subRole === 'beam' && oppShip && oppShip.hull > 0 && oppShip.cloakedSec <= 0) {
+          const oppBp = getHullBlueprint(oppShip.blueprintId);
+          const pick = nextInt(cur.rng, 0, Math.max(0, oppBp.rooms.length - 1));
+          const room = oppBp.rooms[pick.value] ?? oppBp.rooms[0]!;
+          const sweep = defaultBeamSweep(oppBp, oppShip.originX, oppShip.originY, room, 36);
+          const beam: BeamSweepState = {
+            id: cur.nextEntityId,
+            sourceSide: d.owner,
+            targetSide: oppSide,
+            startPoint: sweep.start,
+            endPoint: sweep.end,
+            progress: 0,
+            hullDamage: 1,
+            shieldPierce: 0,
+            crewDamageHp: 15,
+            fireChancePct: 10,
+            emptyRoomDoubleHull: false,
+            struckRoomIds: [],
+          };
+          cur = {
+            ...cur,
+            rng: pick.rng,
+            nextEntityId: cur.nextEntityId + 1,
+            beams: [...cur.beams, beam],
+          };
+          cooldownSec = (dbp.cooldownMs || 4200) / 1000;
+          fireFlashSec = 0.26;
+          events.push({ tick: cur.tick, kind: 'drone_beam', detail: `${d.owner}:${dbp.id}` });
+        } else if (dbp.subRole === 'defense') {
+          const range = e.rx + 98;
+          const targetIdx = cur.projectiles.findIndex(
+            (p) =>
+              p.targetSide === d.owner &&
+              !p.dodged &&
+              !p.cosmeticOnly &&
+              (p.interceptable || (dbp.interceptsLasers && (p.family === 'laser' || p.family === 'ion'))) &&
+              Math.hypot(p.pos.x - e.cx, p.pos.y - e.cy) <= range,
+          );
+          if (targetIdx >= 0) {
+            const shot = cur.projectiles[targetIdx]!;
+            const nextProj = cur.projectiles.filter((_, i) => i !== targetIdx);
+            cur = { ...cur, projectiles: nextProj };
+            cur = withEffect(cur, 'intercept_beam', nx, ny, '', '#63e26b', 0.22, { endX: shot.pos.x, endY: shot.pos.y });
+            cur = withEffect(cur, 'explosion', shot.pos.x, shot.pos.y, '', '#f2742c', 0.34);
+            cur = withEffect(cur, 'text', shot.pos.x, shot.pos.y - 8, 'INTRCPT', '#63e26b', 0.8);
+            cooldownSec = (dbp.cooldownMs || 1000) / 1000;
+            fireFlashSec = 0.22;
+            events.push({ tick: cur.tick, kind: 'drone_intercept', detail: `${d.owner}:${dbp.id}:p${shot.id}` });
+          } else {
+            const enemyHack = cur.hackingState[oppSide];
+            if (
+              enemyHack &&
+              enemyHack.phase === 'in_flight' &&
+              Math.hypot(enemyHack.pos.x - e.cx, enemyHack.pos.y - e.cy) <= e.rx + 84
+            ) {
+              cur = { ...cur, hackingState: { ...cur.hackingState, [oppSide]: null } };
+              cur = withEffect(cur, 'intercept_beam', nx, ny, '', '#63e26b', 0.24, { endX: enemyHack.pos.x, endY: enemyHack.pos.y });
+              cur = withEffect(cur, 'explosion', enemyHack.pos.x, enemyHack.pos.y, '', '#b47aff', 0.36);
+              cooldownSec = (dbp.cooldownMs || 1000) / 1000;
+              fireFlashSec = 0.22;
+              events.push({ tick: cur.tick, kind: 'drone_intercept_hack', detail: `${d.owner}:${dbp.id}` });
+            } else {
+              const pod = state.activeDrones.find(
+                (other) =>
+                  other.owner === oppSide &&
+                  other.kind === 'boarding_pod' &&
+                  !removedPodIds.has(other.id) &&
+                  Math.hypot(other.pos.x - e.cx, other.pos.y - e.cy) <= e.rx + 84,
+              );
+              if (pod) {
+                removedPodIds.add(pod.id);
+                destroyedSlots.push({ side: pod.owner, slotIndex: pod.slotIndex, cooldown: 10 });
+                cur = withEffect(cur, 'intercept_beam', nx, ny, '', '#63e26b', 0.24, { endX: pod.pos.x, endY: pod.pos.y });
+                cur = withEffect(cur, 'explosion', pod.pos.x, pod.pos.y, '', '#f2742c', 0.36);
+                cooldownSec = (dbp.cooldownMs || 1000) / 1000;
+                fireFlashSec = 0.22;
+                events.push({ tick: cur.tick, kind: 'drone_intercept_pod', detail: `${d.owner}:${dbp.id}` });
+              }
+            }
+          }
+        } else if (dbp.subRole === 'shield' && ownerShip.overshieldHp < 5) {
+          const updatedOwn = { ...ownerShip, overshieldHp: ownerShip.overshieldHp + 1 };
+          cur = {
+            ...cur,
+            player: d.owner === 'player' ? updatedOwn : cur.player,
+            enemy: d.owner === 'enemy' ? updatedOwn : cur.enemy,
+          };
+          cur = withEffect(cur, 'text', nx, ny - 10, 'OVSHLD +1', '#7ae868', 0.95);
+          cooldownSec = (dbp.cooldownMs || 15000) / 1000;
+          fireFlashSec = 0.26;
+          events.push({ tick: cur.tick, kind: 'drone_overshield', detail: `${d.owner}:${updatedOwn.overshieldHp}` });
+        } else if (dbp.subRole === 'hull_repair' && ownerShip.hull < ownerShip.maxHull && hullRepairsRemaining > 0) {
+          const updatedOwn = { ...ownerShip, hull: Math.min(ownerShip.maxHull, ownerShip.hull + 1) };
+          hullRepairsRemaining -= 1;
+          cur = {
+            ...cur,
+            player: d.owner === 'player' ? updatedOwn : cur.player,
+            enemy: d.owner === 'enemy' ? updatedOwn : cur.enemy,
+          };
+          cur = withEffect(cur, 'text', nx, ny - 10, 'HULL +1', '#63e26b', 0.95);
+          cooldownSec = (dbp.cooldownMs || 2400) / 1000;
+          fireFlashSec = 0.26;
+          events.push({ tick: cur.tick, kind: 'drone_hull_repair', detail: `${d.owner}:${updatedOwn.hull}` });
+          if (hullRepairsRemaining <= 0) {
+            destroyedSlots.push({ side: d.owner, slotIndex: d.slotIndex, cooldown: 0 });
+            continue;
+          }
+        }
+      }
+
+      survivors.push({
+        ...d,
+        angleRad: nextAngle,
+        pos: { prevX: d.pos.x, prevY: d.pos.y, x: nx, y: ny },
+        cooldownSec,
+        fireFlashSec,
+        hullRepairsRemaining,
+        facing,
+        action: fireFlashSec > 0 ? 'firing' : 'orbit',
+      });
+      continue;
+    }
+
+    // Interior drones (`sys_repair` on own ship, `boarding` on hostile ship)
+    const hostShip = d.aboardShip === 'player' ? cur.player : cur.enemy;
+    if (!hostShip || hostShip.hull <= 0) continue;
+    const hostBp = getHullBlueprint(hostShip.blueprintId);
+    const isHostile = d.owner !== hostShip.side;
+    const canBypassHack = isHostile && isHackingPoweredAndLatched(cur, d.owner) !== null;
+    const rooms = hostShip.rooms.map((r) => ({ ...r, tiles: r.tiles.map((t) => ({ ...t })) }));
+    const systems = hostShip.systems.map((s) => ({ ...s }));
+    const doors = hostShip.doors.map((dr) => ({ ...dr }));
+    const crew = hostShip.crew.map((c) => ({ ...c }));
+    let waypoints = [...d.pathWaypoints];
+    let roomId = d.roomId;
+    let action: ActiveDroneEntity['action'] = 'idle';
+    let facing = d.facing;
+
+    const currentRoom = rooms.find((r) => r.id === roomId);
+    const opponentsInRoom = isHostile
+      ? crew.filter((c) => c.hp > 0 && c.roomId === roomId && getEffectiveCrewOwner(c) !== d.owner)
+      : [];
+
+    if (!isHostile && waypoints.length === 0) {
+      const curNeedsFix =
+        currentRoom &&
+        (currentRoom.tiles.some((t) => t.fire > 0 || t.breach > 0) ||
+          systems.some((s) => s.roomId === roomId && s.damage > 0));
+      if (!curNeedsFix) {
+        const targetRm = rooms.find(
+          (r) => r.tiles.some((t) => t.fire > 0 || t.breach > 0) || systems.some((s) => s.roomId === r.id && s.damage > 0),
+        );
+        if (targetRm && targetRm.id !== roomId) {
+          waypoints = [...buildCrewWaypoints(hostBp, doors, hostShip.originX, hostShip.originY, roomId, targetRm.id, 0, false, false, true)];
+        }
+      }
+    } else if (isHostile && waypoints.length === 0 && opponentsInRoom.length === 0) {
+      const curSys = systems.find((s) => s.roomId === roomId && s.damage < s.level);
+      if (!curSys) {
+        const targetSys =
+          systems.find((s) => s.id === 'weapons' && s.damage < s.level) ??
+          systems.find((s) => s.id === 'shields' && s.damage < s.level) ??
+          systems.find((s) => s.damage < s.level);
+        if (targetSys && targetSys.roomId !== roomId) {
+          waypoints = [...buildCrewWaypoints(hostBp, doors, hostShip.originX, hostShip.originY, roomId, targetSys.roomId, 0, true, canBypassHack, false)];
+        }
+      }
+    }
+
+    let nx = d.pos.x;
+    let ny = d.pos.y;
+    let moved = false;
+    if (waypoints.length > 0 && opponentsInRoom.length === 0) {
+      const wp = waypoints[0]!;
+      const dx = wp.x - nx;
+      const dy = wp.y - ny;
+      const dist = Math.hypot(dx, dy);
+      const speed = isHostile ? 26 : 32;
+      const step = speed * DT;
+      const candX = dist <= step ? wp.x : nx + (dx / dist) * step;
+      const candY = dist <= step ? wp.y : ny + (dy / dist) * step;
+      facing = dx >= 0 ? 'e' : 'w';
+      const nextRm = findRoomAtPoint(hostBp, hostShip.originX, hostShip.originY, candX, candY - 6, tilePx);
+      let blocked = false;
+      if (nextRm && nextRm.id !== roomId) {
+        const doorBp = findConnectingDoor(hostBp, roomId, nextRm.id);
+        const ds = doorBp ? doors.find((x) => x.id === doorBp.id) : undefined;
+        if (!doorBp || (ds && (ds.stasisLocked || (ds.hackLocked && !canBypassHack)))) {
+          waypoints = [];
+          blocked = true;
+        } else if (ds && isHostile && !(ds.hackLocked && canBypassHack) && !ds.open && ds.forcedOpenSec <= 0) {
+          if (ds.hp > 0) {
+            ds.hp = Math.max(0, ds.hp - 14 * DT);
+            if (ds.hp <= 0) {
+              ds.open = true;
+              ds.forcedOpenSec = 2.0;
+            }
+            action = 'fighting';
+            blocked = true;
+          } else {
+            ds.forcedOpenSec = 0.7;
+          }
+        } else if (ds && !isHostile && !ds.open) {
+          ds.forcedOpenSec = Math.max(ds.forcedOpenSec, 0.8);
+        }
+        if (!blocked) roomId = nextRm.id;
+      }
+      if (!blocked) {
+        nx = candX;
+        ny = candY;
+        action = 'walking';
+        moved = true;
+        if (dist <= step) {
+          waypoints.shift();
+        }
+      }
+    }
+
+    if (!moved && action !== 'fighting') {
+      if (isHostile) {
+        if (opponentsInRoom.length > 0) {
+          action = 'fighting';
+          const victim = opponentsInRoom[0]!;
+          const minHp = cur.playtest.godMode && victim.owner === 'player' ? 1 : 0;
+          victim.hp = Math.max(minHp, victim.hp - 7.8 * DT);
+        } else {
+          const sys = systems.find((s) => s.roomId === roomId && s.damage < s.level);
+          if (sys) {
+            action = 'fighting';
+            sys.repairProgress -= 0.17 * DT;
+            if (sys.repairProgress <= -1) {
+              sys.repairProgress = 0;
+              sys.damage = Math.min(sys.level, sys.damage + 1);
+            }
+          }
+        }
+      } else {
+        const rm = rooms.find((r) => r.id === roomId);
+        const fireTile = rm?.tiles.find((t) => t.fire > 0);
+        const breachTile = rm?.tiles.find((t) => t.breach > 0);
+        const sys = systems.find((s) => s.roomId === roomId);
+        if (fireTile) {
+          action = 'extinguishing';
+          fireTile.fire = Math.max(0, fireTile.fire - 20 * DT);
+        } else if (breachTile) {
+          action = 'repairing';
+          breachTile.breach = Math.max(0, breachTile.breach - 18 * DT);
+        } else if (sys && sys.damage > 0) {
+          action = 'repairing';
+          sys.repairProgress = Math.max(0, sys.repairProgress) + 0.2 * DT;
+          if (sys.repairProgress >= 1 - EPS) {
+            sys.repairProgress = 0;
+            sys.damage = Math.max(0, sys.damage - 1);
+          }
+        }
+      }
+    }
+
+    const aliveCrew = crew.filter((c) => c.hp > 0);
+    const deadCrew = crew.filter((c) => c.hp <= 0);
+    const resolved = processFallenCrew(cur, hostShip.side, aliveCrew, deadCrew, events);
+    cur = resolved.state;
+    const updatedHost = reconcileShipDerived({ ...hostShip, rooms, systems, doors, crew: resolved.survivors }, cur.hazard, false);
+    cur = {
+      ...cur,
+      player: hostShip.side === 'player' ? updatedHost : cur.player,
+      enemy: hostShip.side === 'enemy' ? updatedHost : cur.enemy,
+    };
+    survivors.push({
+      ...d,
+      roomId,
+      pathWaypoints: waypoints,
+      pos: { prevX: d.pos.x, prevY: d.pos.y, x: nx, y: ny },
+      action,
+      facing,
+    });
+  }
+
+  let player = cur.player;
+  let enemy = cur.enemy;
+  for (const ds of destroyedSlots) {
+    const clearSlot = (ship: ShipRenderSnapshot): ShipRenderSnapshot =>
+      reconcileShipDerived(
+        {
+          ...ship,
+          drones: ship.drones.map((sl, idx) =>
+            idx === ds.slotIndex ? { ...sl, powered: false, deployed: false, destroyedCooldownSec: ds.cooldown } : sl,
+          ),
+        },
+        cur.hazard,
+        false,
+      );
+    if (ds.side === 'player') player = clearSlot(player);
+    else if (enemy) enemy = clearSlot(enemy);
+  }
+
   return {
-    ...ship,
-    doors,
-    rooms,
-    systems,
-    crew: survivors,
+    ...cur,
+    player,
+    enemy,
+    activeDrones: survivors.filter((d) => !removedPodIds.has(d.id)),
   };
 }
 
@@ -2272,16 +4672,20 @@ function tickWeaponsAndLaunch(
   if (!attacker) return state;
 
   const pauseChargeForCloak =
-    side === 'enemy' && state.player.cloakedSec > 0 && ACTIVE_SYSTEM_TIMINGS.cloaking.pausesEnemyWeaponCharge;
+    Boolean(defender && defender.cloakedSec > 0) && ACTIVE_SYSTEM_TIMINGS.cloaking.pausesEnemyWeaponCharge;
   const wpnSys = findSystem(attacker, 'weapons');
+  const weaponsHacked = Boolean(wpnSys && wpnSys.hackedTimerSec > 0);
   const attackerBp = getHullBlueprint(attacker.blueprintId);
 
-  // Advance charge & recoil
+  // Advance charge & recoil (drains while Weapons system is actively hacked; pauses while target is cloaked)
   const charged = attacker.weapons.map((w) => {
     const recoilFrame = w.recoilFrame > 0 ? Math.max(0, w.recoilFrame - 1) : 0;
     if (!w.powered) {
       const decayed = Math.max(0, w.chargeSec - DT * 2.0);
       return { ...w, chargeSec: decayed, recoilFrame };
+    }
+    if (weaponsHacked) {
+      return { ...w, chargeSec: Math.max(0, w.chargeSec - DT), recoilFrame };
     }
     const nextCharge = pauseChargeForCloak
       ? w.chargeSec
@@ -2306,6 +4710,7 @@ function tickWeaponsAndLaunch(
 
   // Evaluate launch readiness BEFORE mutating any chargeSec so synced peers launch on the exact same tick!
   const readyToFireMask = charged.map((w) => {
+    if (weaponsHacked || pauseChargeForCloak) return false;
     if (!w.powered || w.targetRoomId === null || !w.targetPoint) return false;
     if (w.chargeSec < w.effectiveCooldownSec - EPS) return false;
     if (w.volleySyncGroup !== null && !areSyncedPeersReady(charged, w.volleySyncGroup)) return false;
@@ -2415,14 +4820,18 @@ function tickWeaponsAndLaunch(
     return { ...resetW, readyLight: computeReadyLight(resetW, wpnSys) };
   });
 
-  // Deduct 1s cloak penalty when firing while cloaked
+  // Deduct 1s cloak penalty when firing while cloaked (transitioning cleanly into cooldown if depleted)
   let systems = attacker.systems;
   if (firedAny && attacker.cloakedSec > 0) {
-    systems = attacker.systems.map((s) =>
-      s.id === 'cloaking' && s.activeTimerSec > 0
-        ? { ...s, activeTimerSec: Math.max(0, s.activeTimerSec - ACTIVE_SYSTEM_TIMINGS.cloaking.weaponFireDurationPenaltySec) }
-        : s,
-    );
+    systems = attacker.systems.map((s) => {
+      if (s.id !== 'cloaking' || s.activeTimerSec <= 0) return s;
+      const remaining = Math.max(0, s.activeTimerSec - ACTIVE_SYSTEM_TIMINGS.cloaking.weaponFireDurationPenaltySec);
+      return {
+        ...s,
+        activeTimerSec: remaining,
+        cooldownTimerSec: remaining <= 0 ? ACTIVE_SYSTEM_TIMINGS.cloaking.cooldownSec : s.cooldownTimerSec,
+      };
+    });
   }
 
   attacker = { ...attacker, blueprintId: attackerBp.id, systems, weapons: afterLaunch };
@@ -2547,6 +4956,7 @@ function applyRoomImpact(
     readonly stunSec: number;
     readonly emptyRoomDoubleHull: boolean;
   },
+  events: SimEvent[],
 ): SimState {
   let ship = targetSide === 'player' ? state.player : state.enemy;
   if (!ship) return state;
@@ -2602,26 +5012,27 @@ function applyRoomImpact(
     return { ...rm, tiles };
   });
 
-  const crew = ship.crew
-    .map((c) => {
-      if (c.roomId !== roomId) return c;
-      const minHp = targetSide === 'player' && state.playtest.godMode && c.owner === 'player' ? 1 : 0;
-      let stunSec = c.stunSec;
-      if (payload.stunChancePct > 0) {
-        const stunRoll = rollPercent(rng, payload.stunChancePct);
-        rng = stunRoll.rng;
-        if (stunRoll.hit) {
-          stunSec = Math.max(stunSec, payload.stunSec || 3);
-        }
+  const damagedCrew = ship.crew.map((c) => {
+    if (c.roomId !== roomId) return c;
+    const minHp = targetSide === 'player' && state.playtest.godMode && c.owner === 'player' ? 1 : 0;
+    let stunSec = c.stunSec;
+    if (payload.stunChancePct > 0) {
+      const stunRoll = rollPercent(rng, payload.stunChancePct);
+      rng = stunRoll.rng;
+      if (stunRoll.hit) {
+        stunSec = Math.max(stunSec, payload.stunSec || 3);
       }
-      return { ...c, hp: Math.max(minHp, c.hp - payload.crewDamageHp), stunSec };
-    })
-    .filter((c) => c.hp > 0);
+    }
+    return { ...c, hp: Math.max(minHp, c.hp - payload.crewDamageHp), stunSec };
+  });
+  const aliveCrew = damagedCrew.filter((c) => c.hp > 0);
+  const fallenCrew = damagedCrew.filter((c) => c.hp <= 0);
+  const resolvedCrew = processFallenCrew({ ...next, rng }, targetSide, aliveCrew, fallenCrew, events);
+  next = resolvedCrew.state;
 
-  ship = reconcileShipDerived({ ...ship, hull, systems, rooms, crew }, state.hazard, false);
+  ship = reconcileShipDerived({ ...ship, hull, systems, rooms, crew: resolvedCrew.survivors }, state.hazard, false);
   next = {
     ...next,
-    rng,
     player: targetSide === 'player' ? ship : next.player,
     enemy: targetSide === 'enemy' ? ship : next.enemy,
     shotsHitPlayer: targetSide === 'enemy' ? next.shotsHitPlayer + 1 : next.shotsHitPlayer,
@@ -2716,7 +5127,8 @@ function tickProjectiles(state: SimState, events: SimEvent[]): SimState {
     }
 
     const boundary = defender.boundary;
-    const shielded = proj.shieldPierce < defender.shieldBubbles && defender.shieldBubbles > 0;
+    const hasOvershield = defender.overshieldHp > 0;
+    const shielded = hasOvershield || (proj.shieldPierce < defender.shieldBubbles && defender.shieldBubbles > 0);
     const movingRight = proj.sourceSide === 'player';
 
     if (!proj.crossedHitPlane && shielded) {
@@ -2745,6 +5157,20 @@ function tickProjectiles(state: SimState, events: SimEvent[]): SimState {
           cur = withEffect(cur, 'miss', x, y - 6, 'MISS', '#e6edf5', 0.85);
           events.push({ tick: cur.tick, kind: 'dodge_shield', detail: `${proj.targetSide}:${proj.id}` });
           survivors.push(proj);
+          continue;
+        }
+        // Overshield absorbs any hit first (including piercing missiles)
+        if (hasOvershield) {
+          const absorbDmg = Math.max(1, proj.ionDamage > 0 ? proj.ionDamage * 2 : proj.hullDamage);
+          const nextDef = { ...defender, overshieldHp: Math.max(0, defender.overshieldHp - absorbDmg) };
+          cur = {
+            ...cur,
+            player: proj.targetSide === 'player' ? nextDef : cur.player,
+            enemy: proj.targetSide === 'enemy' ? nextDef : cur.enemy,
+          };
+          cur = withEffect(cur, 'shield_ripple', x, y, '', '#7ae868', 0.34, { flipX: proj.targetSide === 'enemy' });
+          cur = withEffect(cur, 'text', x, y - 10, 'OVSHLD', '#7ae868', 0.75);
+          events.push({ tick: cur.tick, kind: 'overshield_absorb', detail: `${proj.targetSide}:${proj.id}` });
           continue;
         }
         // Shield absorbs impact
@@ -2821,7 +5247,7 @@ function tickProjectiles(state: SimState, events: SimEvent[]): SimState {
           continue;
         }
       }
-      cur = applyRoomImpact(cur, proj.targetSide, proj.targetRoomId, proj.targetPoint.x, proj.targetPoint.y, proj);
+      cur = applyRoomImpact(cur, proj.targetSide, proj.targetRoomId, proj.targetPoint.x, proj.targetPoint.y, proj, events);
       events.push({ tick: cur.tick, kind: 'hull_hit', detail: `${proj.targetSide}:r${proj.targetRoomId}` });
       continue;
     }
@@ -2832,7 +5258,7 @@ function tickProjectiles(state: SimState, events: SimEvent[]): SimState {
   return { ...cur, projectiles: survivors };
 }
 
-function tickBombs(state: SimState): SimState {
+function tickBombs(state: SimState, events: SimEvent[]): SimState {
   if (state.bombs.length === 0) return state;
   let cur = state;
   const remaining: BombFuseEntity[] = [];
@@ -2860,7 +5286,7 @@ function tickBombs(state: SimState): SimState {
       stunChancePct: bomb.stunChancePct,
       stunSec: bomb.stunSec,
       emptyRoomDoubleHull: false,
-    });
+    }, events);
   }
   return { ...cur, bombs: remaining };
 }
@@ -2890,7 +5316,16 @@ function tickBeams(state: SimState, events: SimEvent[]): SimState {
       const rect = getRoomRectPx(defender.originX, defender.originY, room);
       if (segmentIntersectsRectClosed(sx, sy, ex, ey, rect)) {
         struck.add(room.id);
-        if (effectiveDmg > 0 || (effectiveShields === 0 && (beam.fireChancePct > 0 || beam.crewDamageHp > 0))) {
+        const curDef = beam.targetSide === 'player' ? cur.player : cur.enemy;
+        if (curDef && curDef.overshieldHp > 0) {
+          const nextDef = { ...curDef, overshieldHp: Math.max(0, curDef.overshieldHp - Math.max(1, beam.hullDamage)) };
+          cur = {
+            ...cur,
+            player: beam.targetSide === 'player' ? nextDef : cur.player,
+            enemy: beam.targetSide === 'enemy' ? nextDef : cur.enemy,
+          };
+          cur = withEffect(cur, 'shield_ripple', ex, ey, '', '#7ae868', 0.25, { flipX: beam.targetSide === 'enemy' });
+        } else if (effectiveDmg > 0 || (effectiveShields === 0 && (beam.fireChancePct > 0 || beam.crewDamageHp > 0))) {
           const center = getRoomCenterPx(defender.originX, defender.originY, room);
           cur = applyRoomImpact(cur, beam.targetSide, room.id, center.x, center.y, {
             hullDamage: effectiveDmg,
@@ -2902,7 +5337,7 @@ function tickBeams(state: SimState, events: SimEvent[]): SimState {
             stunChancePct: 0,
             stunSec: 0,
             emptyRoomDoubleHull: beam.emptyRoomDoubleHull,
-          });
+          }, events);
           events.push({ tick: cur.tick, kind: 'beam_room_hit', detail: `${beam.targetSide}:r${room.id}` });
         } else {
           cur = withEffect(cur, 'shield_ripple', ex, ey, '', '#49c6f2', 0.25, { flipX: beam.targetSide === 'enemy' });
@@ -2918,7 +5353,7 @@ function tickBeams(state: SimState, events: SimEvent[]): SimState {
   return { ...cur, beams: active };
 }
 
-function tickEnemyAi(state: SimState): SimState {
+function tickEnemyAi(state: SimState, events: SimEvent[]): SimState {
   const enemy = state.enemy;
   if (!enemy || enemy.hull <= 0) return state;
   const timer = state.enemyMeta.aiDecisionTimerSec - DT;
@@ -2947,13 +5382,18 @@ function tickEnemyAi(state: SimState): SimState {
     return { ...w, targetRoomId: room.id, targetPoint: center, beamEndPoint: null };
   });
 
-  // Simple repair routing for idle enemy crew
+  // Repair & anti-boarder routing for idle enemy crew (respecting mind-control & locked doors)
   let updatedEnemy: ShipRenderSnapshot = { ...enemy, weapons };
   const enemyBp = getHullBlueprint(enemy.blueprintId);
-  const urgentRoom = enemy.rooms.find((r) => {
-    const sys = enemy.systems.find((s) => s.roomId === r.id);
-    return r.tiles.some((t) => t.fire > 0 || t.breach > 0) || (sys !== undefined && sys.damage > 0);
-  });
+  const boarderRoom = enemy.rooms.find((r) =>
+    enemy.crew.some((c) => c.hp > 0 && c.roomId === r.id && isCrewHostileToShip(c, 'enemy')),
+  );
+  const urgentRoom =
+    boarderRoom ??
+    enemy.rooms.find((r) => {
+      const sys = enemy.systems.find((s) => s.roomId === r.id);
+      return r.tiles.some((t) => t.fire > 0 || t.breach > 0) || (sys !== undefined && sys.damage > 0);
+    });
   if (urgentRoom) {
     const unlockedOpenDoors = enemy.doors.map((d) =>
       d.hackLocked || d.stasisLocked ? d : { ...d, open: true },
@@ -2963,8 +5403,10 @@ function tickEnemyAi(state: SimState): SimState {
       if (
         c.hp <= 25 ||
         c.owner !== 'enemy' ||
+        c.mindControlledSec > 0 ||
         c.pathWaypoints.length > 0 ||
         c.roomId === urgentRoom.id ||
+        c.action === 'fighting' ||
         c.action === 'repairing' ||
         c.action === 'extinguishing'
       ) {
@@ -2991,12 +5433,48 @@ function tickEnemyAi(state: SimState): SimState {
     }
   }
 
-  return {
+  let next: SimState = {
     ...state,
     rng,
     enemy: updatedEnemy,
     enemyMeta: { ...state.enemyMeta, aiDecisionTimerSec: 1.2 },
   };
+
+  // Optional enemy active tactical system usage when installed on hostile hulls
+  const eBat = findSystem(updatedEnemy, 'backup_battery');
+  if (eBat && eBat.activeTimerSec <= 0 && eBat.cooldownTimerSec <= 0 && getOperationalCap(eBat) > 0) {
+    next = activateBackupBattery(next, 'enemy', events);
+  }
+  const eCloak = findSystem(updatedEnemy, 'cloaking');
+  const incomingToEnemy = next.projectiles.some((p) => p.targetSide === 'enemy' && !p.dodged && !p.crossedHitPlane);
+  if (eCloak && incomingToEnemy && getEffectiveSystemPower(eCloak) > 0 && eCloak.activeTimerSec <= 0 && eCloak.cooldownTimerSec <= 0) {
+    next = activateCloakForSide(next, 'enemy', events);
+  }
+  const eHck = findSystem(updatedEnemy, 'hacking');
+  if (eHck && getEffectiveSystemPower(eHck) > 0 && eHck.activeTimerSec <= 0 && eHck.cooldownTimerSec <= 0) {
+    const link = next.hackingState.enemy;
+    if (!link && pool.length > 0) {
+      next = activateHackingForSide(next, 'enemy', pool[0]!.id, events);
+    } else if (link && link.phase === 'latched') {
+      next = activateHackingForSide(next, 'enemy', undefined, events);
+    }
+  }
+  const eMc = findSystem(updatedEnemy, 'mind_control');
+  if (eMc && getEffectiveSystemPower(eMc) > 0 && eMc.activeTimerSec <= 0 && eMc.cooldownTimerSec <= 0) {
+    const victim = next.player.crew.find(
+      (c) => c.hp > 0 && c.owner === 'player' && c.mindControlledSec <= 0 && !SPECIES_SPECS[c.species].mindControlImmune,
+    );
+    if (victim) {
+      next = activateMindControlForSide(next, 'enemy', victim.id, events);
+    }
+  }
+  for (const dSlot of next.enemy?.drones ?? []) {
+    if (!dSlot.powered && dSlot.destroyedCooldownSec <= 0) {
+      next = setDroneSlotPower(next, 'enemy', dSlot.slotIndex, true, events);
+    }
+  }
+
+  return next;
 }
 
 function tickEffectsAndOutcome(state: SimState, events: SimEvent[]): SimState {
@@ -3031,12 +5509,20 @@ function tickEffectsAndOutcome(state: SimState, events: SimEvent[]): SimState {
 
   if (next.mode === 'combat' && !next.victoryReward) {
     const enemy = next.enemy;
-    const playerAliveCrew = next.player.crew.filter((c) => c.owner === 'player' && c.hp > 0).length;
+    const playerAliveCrew =
+      next.player.crew.filter((c) => c.owner === 'player' && c.hp > 0).length +
+      (enemy ? enemy.crew.filter((c) => c.owner === 'player' && c.hp > 0).length : 0) +
+      next.cloneQueue.player.length;
     if ((next.player.hull <= 0 || playerAliveCrew === 0) && !next.playtest.godMode) {
       events.push({ tick: next.tick, kind: 'defeat', detail: next.player.hull <= 0 ? 'hull' : 'crew' });
       return { ...next, mode: 'defeat', paused: true, speed: 0 };
     }
-    if (enemy && (enemy.hull <= 0 || enemy.crew.filter((c) => c.owner === 'enemy' && c.hp > 0).length === 0)) {
+    const enemyAliveCrew = enemy
+      ? enemy.crew.filter((c) => c.owner === 'enemy' && c.hp > 0).length +
+        next.player.crew.filter((c) => c.owner === 'enemy' && c.hp > 0).length +
+        next.cloneQueue.enemy.length
+      : 0;
+    if (enemy && (enemy.hull <= 0 || enemyAliveCrew === 0)) {
       const reason = enemy.hull <= 0 ? 'hull_destroyed' : 'crew_eliminated';
       const tier = reason === 'crew_eliminated' ? 'high' : 'medium';
       const baseScrap = SECTOR_ECONOMY_SPEC.scrapMidBySector[tier][Math.min(7, next.sectorIndex)] ?? 18;
@@ -3080,32 +5566,43 @@ function advanceOneTick(state: SimState, events: SimEvent[]): SimState {
     enemy: cur.enemy ? tickShipSystemsAndShields(cur.enemy, cur.hazard) : null,
   };
 
-  // 2. Atmosphere, venting, open-door equalization, fires & breaches
-  const pAtmo = tickAtmosphereAndFires(cur.player, cur.playerMeta, cur.rng);
+  // 2. Atmosphere, venting, open-door equalization, stasis timers, fires & breaches
+  const pAtmo = tickAtmosphereAndFires(cur.player, cur.playerMeta, isHackingPoweredAndLatched(cur, 'enemy'), cur.rng);
   cur = { ...cur, player: pAtmo.ship, playerMeta: pAtmo.meta, rng: pAtmo.rng };
   if (cur.enemy) {
-    const eAtmo = tickAtmosphereAndFires(cur.enemy, cur.enemyMeta, cur.rng);
+    const eAtmo = tickAtmosphereAndFires(cur.enemy, cur.enemyMeta, isHackingPoweredAndLatched(cur, 'player'), cur.rng);
     cur = { ...cur, enemy: eAtmo.ship, enemyMeta: eAtmo.meta, rng: eAtmo.rng };
   }
 
-  // 3. Crew pathfinding, combat, fire suppression, breach patching, repair & Medbay
-  cur = {
-    ...cur,
-    player: reconcileShipDerived(tickCrew(cur.player, cur.playtest.godMode), cur.hazard, false),
-    enemy: cur.enemy ? reconcileShipDerived(tickCrew(cur.enemy, false), cur.hazard, false) : null,
-  };
+  // 2B. Hacking pod flight & targeted system pulse disruption
+  cur = tickHackingLinks(cur, events);
+
+  // 3. Crew pathfinding, traits, combat, death bursts, fire suppression, breach patching, repair & Medbay
+  cur = tickCrewForSide(cur, 'player', cur.playtest.godMode, events);
+  if (cur.enemy) {
+    cur = tickCrewForSide(cur, 'enemy', false, events);
+  }
+
+  // 3B. Clone Bay auto-revival queue & 3s power-loss DNA grace buffer
+  cur = tickCloneBay(cur, events);
+
+  // 3C. Orbital & interior drones (combat, beam, defense I/II intercept, overshield, hull/sys repair, boarding)
+  cur = tickDrones(cur, events);
+
+  // 3D. Sync Mycel telepathic & sensor/boarder/hacking room visibility
+  cur = recomputeRoomVisibility(cur);
 
   // 4. Enemy tactical AI
-  cur = tickEnemyAi(cur);
+  cur = tickEnemyAi(cur, events);
 
   // 5. Weapons charging, Volley-Sync launch & staggered shots emission
   cur = tickWeaponsAndLaunch(cur, 'player', events);
   cur = tickWeaponsAndLaunch(cur, 'enemy', events);
   cur = emitDuePendingShots(cur);
 
-  // 6. Projectiles (shield ellipse & hullHitPlaneX bow-crossing dodge), bombs & beams
+  // 6. Projectiles (overshield, shield ellipse & hullHitPlaneX bow-crossing dodge), bombs & beams
   cur = tickProjectiles(cur, events);
-  cur = tickBombs(cur);
+  cur = tickBombs(cur, events);
   cur = tickBeams(cur, events);
 
   // 7. Timed VFX, shake & victory/defeat check

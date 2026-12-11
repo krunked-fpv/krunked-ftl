@@ -19,26 +19,34 @@ import {
   DISPLAY_CONTRACT,
   PLAYTEST_DRAWER_HOTKEY,
   SIM_CLOCK,
+  SPECIES_SPECS,
   computeIntegerScale,
   interpolateCoord,
   type ActiveSimSpeed,
   type Point2,
+  type SpeciesId,
 } from './contracts';
 import { renderGameFrame, type RenderUiOverlayState } from './render/atlasRenderer';
 import {
   getActiveSystemColumnRects,
   getAirlockControlRects,
+  getAllOwnedPlayerCrew,
+  getBatteryButtonRect,
   getCrewCardRects,
   getCrewStationButtonRects,
   getDefeatModalRects,
+  getDroneTrayRects,
+  getHangarScreenLayout,
   getJumpButtonRect,
   getPlaytestDrawerLayout,
+  getPrismLockdownBannerRect,
   getSectorMapModalRects,
   getSpeedChipRects,
   getStoreModalLayout,
   getVictoryModalRects,
   getWeaponTrayRects,
   hitTestDoor,
+  hitTestMindControlTarget,
   hitTestPlayerCrewOnDeck,
   hitTestRoom,
   hitTestSectorBeacon,
@@ -46,6 +54,7 @@ import {
   type PlaytestDrawerButtonId,
 } from './render/hitTest';
 import {
+  PLAYER_HULL_POOL,
   createInitialSimState,
   getWeaponBlueprint,
   hashSimState,
@@ -130,7 +139,7 @@ function bootstrap(): void {
   applyScale();
   window.addEventListener('resize', applyScale);
 
-  let state: SimState = createInitialSimState();
+  let state: SimState = createInitialSimState(0x51a7f00d, 'standard', 'vanguard_a', 'hangar');
   let atlasLoaded = false;
   const guard = createInputGuard();
   let pendingCrewDragId: string | null = null;
@@ -186,14 +195,17 @@ function bootstrap(): void {
       return;
     }
     hoveredEnemyRoomId = state.enemy ? hitTestRoom(state.enemy, guard.pointerX, guard.pointerY) : null;
-    hoveredDoorId = state.selectedWeaponSlot === null ? hitTestDoor(state.player, guard.pointerX, guard.pointerY) : null;
+    hoveredDoorId =
+      state.selectedWeaponSlot === null && state.activeTargetMode === 'none'
+        ? hitTestDoor(state.player, guard.pointerX, guard.pointerY)
+        : null;
     hoveredPlayerRoomId = hoveredDoorId === null ? hitTestRoom(state.player, guard.pointerX, guard.pointerY) : null;
   };
 
   const applyCursorStyle = (): void => {
     if (state.playtest.visible) {
       canvas.style.cursor = 'default';
-    } else if (state.mode === 'combat' && state.selectedWeaponSlot !== null) {
+    } else if (state.mode === 'combat' && (state.selectedWeaponSlot !== null || state.activeTargetMode !== 'none')) {
       canvas.style.cursor = 'crosshair';
     } else if (draggingCrewIds.length > 0) {
       canvas.style.cursor = 'grabbing';
@@ -247,8 +259,75 @@ function bootstrap(): void {
     };
   };
 
+  const triggerSelectedPrismLockdown = (): void => {
+    const owned = getAllOwnedPlayerCrew(state);
+    const selectedPrism = owned.find(
+      (c) => state.selectedCrewIds.includes(c.id) && SPECIES_SPECS[c.species].hasStasisSealAbility,
+    );
+    const targetPrism =
+      selectedPrism ??
+      owned.find((c) => SPECIES_SPECS[c.species].hasStasisSealAbility && c.abilityCooldownSec <= 0) ??
+      owned.find((c) => SPECIES_SPECS[c.species].hasStasisSealAbility);
+    if (targetPrism) {
+      dispatchImmediate({ type: 'activate_crew_ability', crewId: targetPrism.id });
+    }
+  };
+
+  const triggerHackingControl = (): void => {
+    const link = state.hackingState.player;
+    if (link?.phase === 'latched') {
+      dispatchImmediate({ type: 'activate_hacking' });
+    } else if (!link) {
+      dispatchImmediate({ type: 'set_target_mode', mode: 'hacking' });
+    }
+  };
+
+  const cycleHangarShip = (delta: 1 | -1): void => {
+    const idx = PLAYER_HULL_POOL.findIndex((bp) => bp.id === state.hangarShipId);
+    const nextIdx = (Math.max(0, idx) + delta + PLAYER_HULL_POOL.length) % PLAYER_HULL_POOL.length;
+    const nextBp = PLAYER_HULL_POOL[nextIdx];
+    if (nextBp) {
+      dispatchImmediate({ type: 'select_hangar_ship', shipId: nextBp.id });
+    }
+  };
+
   const handlePlaytestButton = (id: PlaytestDrawerButtonId): void => {
+    if (id.startsWith('ship:')) {
+      dispatchImmediate({ type: 'debug_switch_ship', shipId: id.slice(5) });
+      return;
+    }
+    if (id.startsWith('species:')) {
+      dispatchImmediate({ type: 'debug_spawn_species', species: id.slice(8) as SpeciesId });
+      return;
+    }
     switch (id) {
+      case 'open_hangar':
+        dispatchImmediate({ type: 'open_hangar' });
+        break;
+      case 'grant_all_systems':
+        dispatchImmediate({ type: 'debug_grant_all_systems' });
+        break;
+      case 'drone_test':
+        dispatchImmediate({ type: 'debug_trigger_drone_test' });
+        break;
+      case 'cloak_test':
+        dispatchImmediate({ type: 'debug_trigger_cloak_test' });
+        break;
+      case 'hack_test':
+        dispatchImmediate({ type: 'debug_trigger_hack_test' });
+        break;
+      case 'teleporter_test':
+        dispatchImmediate({ type: 'debug_trigger_teleporter_test' });
+        break;
+      case 'mind_control_test':
+        dispatchImmediate({ type: 'debug_trigger_mind_control_test' });
+        break;
+      case 'lockdown_test':
+        dispatchImmediate({ type: 'debug_trigger_lockdown' });
+        break;
+      case 'battery_test':
+        dispatchImmediate({ type: 'debug_trigger_battery_test' });
+        break;
       case 'god_mode':
         dispatchImmediate({ type: 'debug', action: { type: 'toggle_flag', flag: 'godMode' } });
         break;
@@ -333,6 +412,31 @@ function bootstrap(): void {
       if (pointInRect(pt.x, pt.y, drawer.panel)) return;
     }
 
+    // 1B. Pre-run 7-ship Hangar select screen
+    if (state.mode === 'hangar') {
+      if (isRight) return;
+      const hangar = getHangarScreenLayout();
+      for (const tab of hangar.shipTabs) {
+        if (pointInRect(pt.x, pt.y, tab.rect)) {
+          dispatchImmediate({ type: 'select_hangar_ship', shipId: tab.shipId });
+          return;
+        }
+      }
+      if (pointInRect(pt.x, pt.y, hangar.prevButton)) {
+        cycleHangarShip(-1);
+        return;
+      }
+      if (pointInRect(pt.x, pt.y, hangar.nextButton)) {
+        cycleHangarShip(1);
+        return;
+      }
+      if (pointInRect(pt.x, pt.y, hangar.launchButton)) {
+        dispatchImmediate({ type: 'launch_hangar_ship' });
+        return;
+      }
+      return;
+    }
+
     // 2. Top bar speed & jump buttons (always accessible)
     if (!isRight) {
       for (const chip of getSpeedChipRects()) {
@@ -401,13 +505,24 @@ function bootstrap(): void {
       return;
     }
 
-    // 4. Right-click cancels armed weapon targeting first
+    // 4. Right-click cancels armed tactical system / weapon targeting first
+    if (isRight && state.activeTargetMode !== 'none') {
+      dispatchImmediate({ type: 'set_target_mode', mode: 'none' });
+      return;
+    }
     if (isRight && state.selectedWeaponSlot !== null) {
       dispatchImmediate({ type: 'select_weapon', slotIndex: null });
       return;
     }
 
-    // 5. Left crew rail (Save/Recall + Crew Cards)
+    // 4B. Prism quick Room Lockdown banner button inside player pane
+    const lockRect = getPrismLockdownBannerRect(state);
+    if (!isRight && lockRect && pointInRect(pt.x, pt.y, lockRect)) {
+      triggerSelectedPrismLockdown();
+      return;
+    }
+
+    // 5. Left crew rail (Save/Recall + Crew Cards across both ships + Prism inline LCK trigger)
     const stBtns = getCrewStationButtonRects();
     if (!isRight && pointInRect(pt.x, pt.y, stBtns.save)) {
       dispatchImmediate({ type: 'save_battle_stations' });
@@ -417,7 +532,11 @@ function bootstrap(): void {
       dispatchImmediate({ type: 'recall_battle_stations' });
       return;
     }
-    for (const card of getCrewCardRects(state.player)) {
+    for (const card of getCrewCardRects(state)) {
+      if (card.abilityRect && !isRight && pointInRect(pt.x, pt.y, card.abilityRect)) {
+        dispatchImmediate({ type: 'activate_crew_ability', crewId: card.crewId });
+        return;
+      }
       if (pointInRect(pt.x, pt.y, card.rect)) {
         const nextIds = ev.shiftKey
           ? Array.from(new Set([...state.selectedCrewIds, card.crewId]))
@@ -427,10 +546,22 @@ function bootstrap(): void {
       }
     }
 
-    // 6. Bottom active system power columns (LMB +1 / RMB -1 zero-charge)
+    // 6. Bottom active system power columns & tactical activation chips
     for (const col of getActiveSystemColumnRects(state.player)) {
-      if (col.actionRect && !isRight && pointInRect(pt.x, pt.y, col.actionRect) && col.systemId === 'cloaking') {
-        dispatchImmediate({ type: 'activate_cloak' });
+      if (col.secondaryActionRect && !isRight && pointInRect(pt.x, pt.y, col.secondaryActionRect) && col.systemId === 'teleporter') {
+        dispatchImmediate({ type: 'set_target_mode', mode: 'teleporter_recall' });
+        return;
+      }
+      if (col.actionRect && !isRight && pointInRect(pt.x, pt.y, col.actionRect)) {
+        if (col.systemId === 'cloaking') {
+          dispatchImmediate({ type: 'activate_cloak' });
+        } else if (col.systemId === 'teleporter') {
+          dispatchImmediate({ type: 'set_target_mode', mode: 'teleporter_send' });
+        } else if (col.systemId === 'hacking') {
+          triggerHackingControl();
+        } else if (col.systemId === 'mind_control') {
+          dispatchImmediate({ type: 'set_target_mode', mode: 'mind_control' });
+        }
         return;
       }
       if (pointInRect(pt.x, pt.y, col.rect)) {
@@ -470,7 +601,24 @@ function bootstrap(): void {
       return;
     }
 
-    // 8. Subsystems airlock open/close buttons
+    // 7B. Bottom Drone Control slots (LMB toggle power/deploy, RMB depower)
+    if (state.player.systems.some((s) => s.id === 'drones') || state.player.drones.length > 0) {
+      const dRects = getDroneTrayRects();
+      for (let i = 0; i < dRects.length; i += 1) {
+        if (!pointInRect(pt.x, pt.y, dRects[i]!)) continue;
+        const slot = state.player.drones[i];
+        if (!slot) return;
+        dispatchImmediate({ type: 'set_drone_power', slotIndex: i, powered: isRight ? false : !slot.powered });
+        return;
+      }
+    }
+
+    // 8. Subsystems airlock open/close buttons & Backup Battery trigger
+    const batRect = getBatteryButtonRect(state.player);
+    if (!isRight && batRect && pointInRect(pt.x, pt.y, batRect)) {
+      dispatchImmediate({ type: 'activate_battery' });
+      return;
+    }
     const airBtns = getAirlockControlRects();
     if (!isRight && pointInRect(pt.x, pt.y, airBtns.openAll)) {
       dispatchImmediate({ type: 'set_all_doors', open: true, includeAirlocks: true });
@@ -481,10 +629,53 @@ function bootstrap(): void {
       return;
     }
 
-    // 9. Enemy room targeting
-    if (state.enemy && !isRight) {
+    // 8B. Active tactical target mode resolution (Teleporter Send/Recall, Hacking Pod, Mind Control)
+    if (!isRight && state.activeTargetMode !== 'none') {
+      if (state.activeTargetMode === 'mind_control') {
+        const targetCrewId = hitTestMindControlTarget(state, pt.x, pt.y);
+        if (targetCrewId) {
+          dispatchImmediate({ type: 'activate_mind_control', targetCrewId });
+        }
+        return;
+      }
+      if (state.enemy) {
+        const enemyRoomId = hitTestRoom(state.enemy, pt.x, pt.y);
+        if (enemyRoomId !== null) {
+          if (state.activeTargetMode === 'teleporter_send') {
+            dispatchImmediate({ type: 'activate_teleporter', mode: 'send', sourceRoomId: -1, targetRoomId: enemyRoomId });
+          } else if (state.activeTargetMode === 'teleporter_recall') {
+            dispatchImmediate({ type: 'activate_teleporter', mode: 'recall', sourceRoomId: enemyRoomId, targetRoomId: -1 });
+          } else if (state.activeTargetMode === 'hacking') {
+            dispatchImmediate({ type: 'activate_hacking', targetRoomId: enemyRoomId });
+          }
+        }
+      }
+      return;
+    }
+
+    // 9. Enemy room targeting & player boarder selection/movement on hostile deck
+    if (state.enemy) {
       const enemyRoomId = hitTestRoom(state.enemy, pt.x, pt.y);
-      if (enemyRoomId !== null) {
+      if (isRight && enemyRoomId !== null && state.selectedCrewIds.length > 0) {
+        const selectedBoarders = state.selectedCrewIds.filter((id) =>
+          state.enemy!.crew.some((c) => c.id === id && c.owner === 'player' && c.hp > 0),
+        );
+        if (selectedBoarders.length > 0) {
+          dispatchImmediate({ type: 'order_boarder_move', crewIds: selectedBoarders, targetRoomId: enemyRoomId });
+          return;
+        }
+      }
+      if (!isRight && state.selectedWeaponSlot === null) {
+        const boarderId = hitTestPlayerCrewOnDeck(state.enemy, pt.x, pt.y);
+        if (boarderId) {
+          const nextIds = ev.shiftKey
+            ? Array.from(new Set([...state.selectedCrewIds, boarderId]))
+            : [boarderId];
+          dispatchImmediate({ type: 'select_crew', crewIds: nextIds });
+          return;
+        }
+      }
+      if (!isRight && enemyRoomId !== null) {
         let slotIdx = state.selectedWeaponSlot;
         if (slotIdx === null) {
           const untargeted = state.player.weapons.find((w) => w.powered && w.targetRoomId === null);
@@ -564,14 +755,37 @@ function bootstrap(): void {
   window.addEventListener('pointerup', (ev) => handlePointerUp(ev.clientX, ev.clientY));
 
   window.addEventListener('keydown', (ev) => {
-    if (ev.code === 'Space') {
-      ev.preventDefault();
-      dispatchImmediate({ type: 'toggle_pause' });
-      return;
-    }
     if (ev.key === PLAYTEST_DRAWER_HOTKEY) {
       ev.preventDefault();
       dispatchImmediate({ type: 'debug', action: { type: 'toggle_drawer' } });
+      return;
+    }
+    if (state.mode === 'hangar' && !state.playtest.visible) {
+      const lowerH = ev.key.toLowerCase();
+      if (ev.key === 'ArrowLeft' || lowerH === 'a') {
+        ev.preventDefault();
+        cycleHangarShip(-1);
+        return;
+      }
+      if (ev.key === 'ArrowRight' || lowerH === 'd') {
+        ev.preventDefault();
+        cycleHangarShip(1);
+        return;
+      }
+      if (ev.key >= '1' && ev.key <= '7') {
+        const bp = PLAYER_HULL_POOL[Number(ev.key) - 1];
+        if (bp) dispatchImmediate({ type: 'select_hangar_ship', shipId: bp.id });
+        return;
+      }
+      if (ev.key === 'Enter' || ev.code === 'Space') {
+        ev.preventDefault();
+        dispatchImmediate({ type: 'launch_hangar_ship' });
+        return;
+      }
+    }
+    if (ev.code === 'Space') {
+      ev.preventDefault();
+      dispatchImmediate({ type: 'toggle_pause' });
       return;
     }
     if (ev.key === 'Escape') {
@@ -602,6 +816,14 @@ function bootstrap(): void {
       }
       return;
     }
+    if (ev.key >= '5' && ev.key <= '7' && state.mode === 'combat') {
+      const dIdx = Number(ev.key) - 5;
+      const dSlot = state.player.drones[dIdx];
+      if (dSlot) {
+        dispatchImmediate({ type: 'set_drone_power', slotIndex: dIdx, powered: !dSlot.powered });
+      }
+      return;
+    }
     if (ev.key === '[' || ev.key === '-') {
       const idx = SPEED_LADDER.indexOf(state.activeSpeed);
       const nextSpd = SPEED_LADDER[Math.max(0, idx - 1)] ?? 0.5;
@@ -625,6 +847,18 @@ function bootstrap(): void {
       dispatchImmediate({ type: 'recall_battle_stations' });
     } else if (lower === 'c' && state.mode === 'combat') {
       dispatchImmediate({ type: 'activate_cloak' });
+    } else if (lower === 't' && state.mode === 'combat') {
+      dispatchImmediate({ type: 'set_target_mode', mode: 'teleporter_send' });
+    } else if (lower === 'g' && state.mode === 'combat') {
+      dispatchImmediate({ type: 'set_target_mode', mode: 'teleporter_recall' });
+    } else if (lower === 'k' && state.mode === 'combat') {
+      triggerHackingControl();
+    } else if (lower === 'n' && state.mode === 'combat') {
+      dispatchImmediate({ type: 'set_target_mode', mode: 'mind_control' });
+    } else if (lower === 'b' && state.mode === 'combat') {
+      dispatchImmediate({ type: 'activate_battery' });
+    } else if (lower === 'l' && state.mode === 'combat') {
+      triggerSelectedPrismLockdown();
     } else if (lower === 'v' && state.mode === 'combat') {
       dispatchImmediate({ type: 'toggle_global_autofire' });
     } else if (lower === 'm') {
