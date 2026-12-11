@@ -24,6 +24,7 @@ import {
   getPlaytestDrawerLayout,
   getSpeedChipRects,
 } from './hitTest';
+import { bayer2x2, resetHoneyVfxCache } from './honeyVfx';
 
 describe('Wave 2B — Renderer Matting & HUD Layout Bounds', () => {
   it('applies HULL_MATTE_PROFILES strictly to legacy player hulls and excludes Wave 2A baked hulls', () => {
@@ -487,5 +488,152 @@ describe('Wave 3A — Actual Drawn 1x Sub-Tick Coordinates in renderGameFrame', 
       return match!.leftX + crewSpec.anchorX;
     });
     expect(crewDrawnXs).toEqual([140, 140, 141, 141]);
+  });
+});
+
+describe('Wave 3B — Pixel-Stepped Visual Honey Invariants', () => {
+  afterEach(() => {
+    resetHoneyVfxCache();
+    resetAtlases();
+  });
+
+  it('produces strictly integer 1x fillRects and preserves sprites across combat, interior hazards, telegraphs, and flagship phases', async () => {
+    expect([bayer2x2(0, 0), bayer2x2(1, 0), bayer2x2(0, 1), bayer2x2(1, 1)]).toEqual([0, 2, 3, 1]);
+
+    const manifest = await loadTestManifest();
+    const fakeImages = new Map<string, AtlasImageLike & { readonly atlasId: string }>(
+      Object.entries(manifest.atlases).map(([id, meta]) => [
+        id,
+        { atlasId: id, width: meta.width, height: meta.height, naturalWidth: meta.width, naturalHeight: meta.height },
+      ]),
+    );
+    registerManifestSprites(manifest, fakeImages);
+
+    const assertIntegerFrame = (label: string, state: ReturnType<typeof createInitialSimState>, alpha = 0.5) => {
+      const { ctx, draws, rects } = createRecordingCtx();
+      renderGameFrame(ctx, state, makeBaseUi(), alpha);
+      expect(draws.length, `${label}: expected sprite blits`).toBeGreaterThan(0);
+      expect(rects.length, `${label}: expected pixel rects`).toBeGreaterThan(0);
+      for (const d of draws) {
+        expect(d.smoothing, `${label}: smoothing must stay false`).toBe(false);
+        expect(Number.isInteger(d.leftX) && Number.isInteger(d.topY), `${label}: fractional drawImage`).toBe(true);
+      }
+      for (const r of rects) {
+        expect(
+          Number.isInteger(r.x) && Number.isInteger(r.y) && Number.isInteger(r.w) && Number.isInteger(r.h),
+          `${label}: fractional fillRect (${r.x}, ${r.y}, ${r.w}, ${r.h})`,
+        ).toBe(true);
+      }
+      return { draws, rects };
+    };
+
+    // 1. Mid-volley shields collapse + beam + muzzle recoil + Volley-Sync rail + explosion + outlined text
+    let volley = createInitialSimState(424242, 'standard', 'vanguard_a', 'combat');
+    volley = stepSim(
+      volley,
+      [
+        { type: 'debug_max_ship' },
+        { type: 'toggle_weapon_volley_sync', slotIndex: 0, group: 1 },
+        { type: 'toggle_weapon_volley_sync', slotIndex: 1, group: 1 },
+        { type: 'toggle_weapon_autofire', slotIndex: 0 },
+        { type: 'debug_instant_charge' },
+      ],
+      false,
+    ).state;
+    const e = volley.enemy!;
+    volley = {
+      ...volley,
+      tick: 30,
+      player: {
+        ...volley.player,
+        weapons: volley.player.weapons.map((w, i) => (i === 0 ? { ...w, recoilFrame: 11, readyLight: 'firing' as const } : w)),
+      },
+      enemy: { ...e, shieldBubbles: 0 },
+      beams: [
+        {
+          id: 77,
+          sourceSide: 'player',
+          targetSide: 'enemy',
+          startPoint: { x: e.originX + 10, y: e.originY + 24 },
+          endPoint: { x: e.originX + 60, y: e.originY + 52 },
+          progress: 0.7,
+          hullDamage: 2,
+          shieldPierce: 0,
+          crewDamageHp: 30,
+          fireChancePct: 0,
+          emptyRoomDoubleHull: false,
+          struckRoomIds: [0],
+        },
+      ],
+      effects: [
+        { id: 1, kind: 'shield_ripple', x: e.originX - 4, y: e.originY + 36, vy: 0, flipX: true, text: '', color: '#49c6f2', ageSec: 0.1, durationSec: 0.34 },
+        { id: 2, kind: 'explosion', x: e.originX + 20, y: e.originY + 36, vy: 0, flipX: false, text: '', color: '#f2742c', ageSec: 0.12, durationSec: 0.36 },
+        { id: 3, kind: 'ion_spark', x: e.originX + 34, y: e.originY + 36, vy: 0, flipX: false, text: '', color: '#5aa9ff', ageSec: 0.12, durationSec: 0.45 },
+        { id: 4, kind: 'text', x: e.originX + 20, y: e.originY + 20, vy: -12, flipX: false, text: '-2', color: '#ff4f4f', ageSec: 0.1, durationSec: 0.9 },
+      ],
+    };
+    const volleyFrame = assertIntegerFrame('combat-volley', volley);
+    // Outlined text emits `#000000` ink framing rects and Volley-Sync emits `#b47aff` or `#f2e0ff`/`#c994ff` rail rects
+    expect(volleyFrame.rects.some((r) => r.fillStyle === '#b47aff' || r.fillStyle === '#c994ff' || r.fillStyle === '#f2e0ff')).toBe(true);
+
+    // Lingering beam scorch emits charred `#241312` trail pixels on subsequent tick after beam despawns
+    const afterBeam = { ...volley, tick: 42, beams: [], effects: [] };
+    const lingerFrame = assertIntegerFrame('beam-linger', afterBeam, 1);
+    expect(lingerFrame.rects.some((r) => r.fillStyle === '#241312')).toBe(true);
+
+    // Tick regression clears cached beam scorches deterministically
+    const rewoundFrame = assertIntegerFrame('beam-rewound', { ...afterBeam, tick: 5 }, 1);
+    expect(rewoundFrame.rects.some((r) => r.fillStyle === '#241312')).toBe(false);
+
+    // 2. Vented interior + fire bounce + breach streaks + locked doors
+    let hazards = createInitialSimState(202602, 'standard', 'vanguard_a', 'combat');
+    hazards = stepSim(
+      hazards,
+      [
+        { type: 'debug_grant_all_systems' },
+        { type: 'debug_trigger_hack_test' },
+        { type: 'debug_trigger_lockdown' },
+        { type: 'debug', action: { type: 'ignite_room', side: 'player', roomId: 11 } },
+        { type: 'debug', action: { type: 'breach_room', side: 'player', roomId: 12 } },
+        { type: 'set_all_doors', open: true, includeAirlocks: true },
+        { type: 'debug', action: { type: 'step_ticks', count: 160 } },
+      ],
+      false,
+    ).state;
+    assertIntegerFrame('interior-hazards', hazards, 1);
+
+    // 3. Solar Flare & Pulsar telegraphs
+    const flare = stepSim(
+      createInitialSimState(303, 'standard', 'vanguard_a', 'combat'),
+      [{ type: 'debug_trigger_hazard', hazard: 'solar_flare', primed: true }, { type: 'debug', action: { type: 'step_ticks', count: 40 } }],
+      false,
+    ).state;
+    assertIntegerFrame('solar-flare', flare, 1);
+
+    const pulsar = stepSim(
+      createInitialSimState(707, 'standard', 'vanguard_a', 'combat'),
+      [{ type: 'debug_trigger_hazard', hazard: 'pulsar', primed: true }, { type: 'debug', action: { type: 'step_ticks', count: 40 } }],
+      false,
+    ).state;
+    assertIntegerFrame('pulsar', pulsar, 1);
+
+    // 4. Flagship Phase 2 surge & Phase 3 gold/cyan Super-Shield lattice
+    const p2 = stepSim(
+      createInitialSimState(404, 'standard', 'vanguard_a', 'combat'),
+      [{ type: 'debug_trigger_boss_surge', phase: 2, surgeKind: 'drone_overload' }],
+      false,
+    ).state;
+    assertIntegerFrame('boss-p2-surge', p2, 1);
+
+    const p3 = stepSim(
+      createInitialSimState(505, 'standard', 'vanguard_a', 'combat'),
+      [{ type: 'debug_trigger_boss_surge', phase: 3, surgeKind: 'laser_volley' }],
+      false,
+    ).state;
+    const p3Frame = assertIntegerFrame('boss-p3-supershield', p3, 1);
+    expect(p3Frame.rects.some((r) => r.fillStyle === '#ffe066' || r.fillStyle === '#ffd84d')).toBe(true);
+
+    // 5. Hangar preview
+    assertIntegerFrame('hangar', createInitialSimState(1337, 'standard', 'vanguard_a', 'hangar'), 1);
   });
 });

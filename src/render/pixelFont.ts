@@ -123,3 +123,54 @@ export function drawPixelText(
     }
   }
 }
+
+/**
+ * Draws zero-antialiasing 3x5 bitmap glyphs ringed by a crisp 1px cardinal ink outline
+ * plus drop-shadow pixel so world-space combat callouts stay legible over bright beams,
+ * shields, and hull highlights. Respects caller `outlineRelativeAlpha` for pop-free fades.
+ */
+export function drawPixelTextOutlined(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  x: number,
+  y: number,
+  color: string,
+  outlineRelativeAlpha = 1,
+): void {
+  const ox = Math.trunc(x);
+  const oy = Math.trunc(y);
+  const upper = text.toUpperCase();
+
+  if (outlineRelativeAlpha > 0) {
+    const clampedOutline = outlineRelativeAlpha >= 1 ? 1 : outlineRelativeAlpha;
+    const prevAlpha = ctx.globalAlpha;
+    if (clampedOutline < 1) {
+      ctx.globalAlpha = prevAlpha * clampedOutline;
+    }
+    ctx.fillStyle = '#000000';
+    for (let i = 0; i < upper.length; i += 1) {
+      const rows = GLYPHS[upper.charAt(i)];
+      if (!rows) continue;
+      const gx = ox + i * 4;
+      for (let r = 0; r < 5; r += 1) {
+        const mask = rows[r] ?? 0;
+        if (mask === 0) continue;
+        for (let b = 0; b < 3; b += 1) {
+          if ((mask & (0b100 >> b)) === 0) continue;
+          const px = gx + b;
+          const py = oy + r;
+          ctx.fillRect(px - 1, py, 1, 1);
+          ctx.fillRect(px + 1, py, 1, 1);
+          ctx.fillRect(px, py - 1, 1, 1);
+          ctx.fillRect(px, py + 1, 1, 1);
+          ctx.fillRect(px + 1, py + 1, 1, 1);
+        }
+      }
+    }
+    if (clampedOutline < 1) {
+      ctx.globalAlpha = prevAlpha;
+    }
+  }
+
+  drawPixelText(ctx, upper, ox, oy, color, false);
+}
