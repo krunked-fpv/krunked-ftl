@@ -46,7 +46,7 @@ const THIS_DIR = pathMod.dirname(urlMod.fileURLToPath(import.meta.url));
 const PUBLIC_DIR = pathMod.resolve(THIS_DIR, '..', '..', 'public');
 const MANIFEST_PATH = pathMod.join(PUBLIC_DIR, 'art', 'manifest.json');
 const MAX_ATLAS_BYTES = 700 * 1024;
-const BASE_CREW_SPECIES = ['terran', 'vexil', 'chitin', 'basalt', 'aether', 'mycel'] as const;
+const BASE_CREW_SPECIES = ['terran', 'vexil', 'chitin', 'basalt', 'aether', 'mycel', 'ferric', 'prism'] as const;
 
 interface DecodedPng {
   readonly width: number;
@@ -268,7 +268,7 @@ describe('Packed RGBA8 1x Raster Atlases & Manifest Completeness', () => {
     }
   });
 
-  it('registers all 6 base alien crew species calibrated on the Golden Ruler baseline', () => {
+  it('registers all 8 base alien crew species calibrated on the Golden Ruler baseline', () => {
     const crewPng = decodedAtlases.get('crew')!;
     for (const sp of BASE_CREW_SPECIES) {
       const key = `crew_${sp}_sheet`;
@@ -291,6 +291,35 @@ describe('Packed RGBA8 1x Raster Atlases & Manifest Completeness', () => {
       expect(height, `${key} calibrated height`).toBeGreaterThanOrEqual(15);
       expect(height, `${key} calibrated height`).toBeLessThanOrEqual(21);
       expect(maxY, `${key} feet baseline alignment`).toBe(22);
+    }
+  });
+
+  it('registers dedicated 3-phase flagship and 3 extra player hangar cruiser base slots right-facing before variants', () => {
+    const keys = Object.keys(manifest.sprites);
+    let seenVariant = false;
+    for (const key of keys) {
+      const entry = manifest.sprites[key]!;
+      if (entry.isVariant) {
+        seenVariant = true;
+      } else {
+        expect(seenVariant, `base key "${key}" appears after a variant key`).toBe(false);
+      }
+    }
+    for (const key of [
+      'hull_boss_phase_1',
+      'hull_boss_phase_2',
+      'hull_boss_phase_3',
+      'hull_player_carrier_a',
+      'hull_player_cutter_a',
+      'hull_player_psion_a',
+      'portrait_ferric',
+      'portrait_prism',
+    ]) {
+      const entry = manifest.sprites[key];
+      expect(entry, `missing base slot "${key}"`).toBeDefined();
+      expect(entry?.isVariant, `${key} should be a base slot`).toBe(false);
+      expect(entry?.derivedFrom, `${key} should not be derived`).toBeNull();
+      expect(entry?.facing, `${key} facing contract`).toBe('right');
     }
   });
 });
