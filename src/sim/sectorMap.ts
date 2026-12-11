@@ -240,28 +240,66 @@ export interface StoreState {
   readonly crew?: readonly StoreCrewOffer[];
 }
 
+export const NEBULA_PURSUIT_MULTIPLIER = 0.5 as const;
+
+export function getPursuitAdvancePx(
+  advancePerJumpPx: number,
+  targetHazard: HazardKind = 'none',
+): number {
+  return isNebulaHazard(targetHazard)
+    ? Math.round(advancePerJumpPx * NEBULA_PURSUIT_MULTIPLIER)
+    : advancePerJumpPx;
+}
+
+export function getPreviewNextJumpHazard(
+  map: Pick<SectorMapState, 'nodes' | 'currentBeaconId' | 'hoveredBeaconId'>,
+  outOfFuel: boolean = false,
+): HazardKind {
+  const current = map.nodes.find((n) => n.id === map.currentBeaconId);
+  if (!current) return 'none';
+  if (outOfFuel) return current.hazard;
+  if (map.hoveredBeaconId && current.neighborIds.includes(map.hoveredBeaconId)) {
+    const hovered = map.nodes.find((n) => n.id === map.hoveredBeaconId);
+    if (hovered) return hovered.hazard;
+  }
+  const neighbors = current.neighborIds
+    .map((id) => map.nodes.find((n) => n.id === id))
+    .filter((n): n is SectorBeaconNode => n !== undefined);
+  if (neighbors.length > 0 && neighbors.every((n) => isNebulaHazard(n.hazard))) {
+    return neighbors[0]!.hazard;
+  }
+  return 'none';
+}
+
 export function computeFleetPursuitPreview(
   nodes: readonly SectorBeaconNode[],
   currentFrontX: number,
   advancePerJumpPx: number,
+  nextJumpHazard: HazardKind = 'none',
 ): FleetPursuitPreview {
+  const firstAdvancePx = getPursuitAdvancePx(advancePerJumpPx, nextJumpHazard);
+  const subsequentAdvancePx = Math.max(1, advancePerJumpPx);
+  const nextX = currentFrontX + firstAdvancePx;
   const projectedFrontXByJumps = [
-    currentFrontX + advancePerJumpPx,
-    currentFrontX + advancePerJumpPx * 2,
-    currentFrontX + advancePerJumpPx * 3,
+    nextX,
+    nextX + advancePerJumpPx,
+    nextX + advancePerJumpPx * 2,
   ];
-  const nextX = projectedFrontXByJumps[0]!;
   const overtakenNodeIdsNextJump = nodes
     .filter((n) => !n.overtaken && n.x <= nextX)
     .map((n) => n.id);
   const exitNode = nodes.find((n) => n.isExit);
   const exitX = exitNode ? exitNode.x : SECTOR_MAP_BOUNDS.x + SECTOR_MAP_BOUNDS.w - 30;
   const exitOvertakenInJumps =
-    currentFrontX >= exitX ? 0 : Math.ceil((exitX - currentFrontX) / Math.max(1, advancePerJumpPx));
+    currentFrontX >= exitX
+      ? 0
+      : nextX >= exitX
+        ? 1
+        : 1 + Math.ceil((exitX - nextX) / subsequentAdvancePx);
   return {
     currentFrontX,
     advancePerJumpPx,
-    nebulaAdvanceMultiplier: 0.5,
+    nebulaAdvanceMultiplier: NEBULA_PURSUIT_MULTIPLIER,
     projectedFrontXByJumps,
     overtakenNodeIdsNextJump,
     exitOvertakenInJumps,
@@ -413,7 +451,7 @@ export function generateSectorMap(
       intelById[c.id] = { hasShip: ev.hasShipContact, encounterKind: 'distress', eventId: ev.id };
     } else if (isNebulaHazard(hazard)) {
       const ev = pickEv(nebulaEvents);
-      intelById[c.id] = { hasShip: ev.hasShipContact || idx === 3, encounterKind: 'nebula', eventId: ev.id };
+      intelById[c.id] = { hasShip: ev.hasShipContact, encounterKind: 'nebula', eventId: ev.id };
     } else {
       const hostileBias = category === 'hostile' ? 72 : 45;
       const roll = nextInt(rng, 0, 99);
@@ -453,7 +491,12 @@ export function generateSectorMap(
       currentBeaconId: nodes[0]!.id,
       hoveredBeaconId: null,
       nodes,
-      pursuit: computeFleetPursuitPreview(nodes, startFrontX, SECTOR_MAP_BOUNDS.advancePerJumpPx),
+      pursuit: computeFleetPursuitPreview(
+        nodes,
+        startFrontX,
+        SECTOR_MAP_BOUNDS.advancePerJumpPx,
+        getPreviewNextJumpHazard({ nodes, currentBeaconId: nodes[0]!.id, hoveredBeaconId: null }),
+      ),
     },
     intelById,
     category,

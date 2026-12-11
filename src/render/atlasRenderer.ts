@@ -51,6 +51,7 @@ import {
   getHullBlueprint,
   getOperationalCap,
   getPlayerHullMeta,
+  getPreviewNextJumpHazard,
   getRoomCenterPx,
   getRoomRectPx,
   getWeaponBlueprint,
@@ -2838,20 +2839,15 @@ function drawSectorMapModal(ctx: CanvasRenderingContext2D, state: SimState, ui: 
     ctx.fillRect(frontX - 1, mapArea.y, 2, mapArea.h);
   }
   // Projected fleet pursuit step bands (+1, +2, +3 jumps)
+  const isHalfSpeedNextJump = isNebulaHazard(getPreviewNextJumpHazard(map, needsDistressWait));
   map.pursuit.projectedFrontXByJumps.slice(0, 3).forEach((projX, idx) => {
     const px = Math.round(projX);
     if (px <= mapArea.x || px >= mapArea.x + mapArea.w) return;
-    const col = idx === 0 ? '#f2742c' : idx === 1 ? '#a8513e' : '#6c3832';
-    drawDashedPixelLine(ctx, px, mapArea.y, px, mapArea.y + mapArea.h, col, 3, 4);
-    drawPixelText(ctx, `+${idx + 1}`, px + 2, mapArea.y + 4, col, false);
+    const isHalfBand = idx === 0 && isHalfSpeedNextJump;
+    const col = isHalfBand ? '#c799ff' : idx === 0 ? '#f2742c' : idx === 1 ? '#a8513e' : '#6c3832';
+    drawDashedPixelLine(ctx, px, mapArea.y, px, mapArea.y + mapArea.h, col, isHalfBand ? 2 : 3, isHalfBand ? 2 : 4);
+    drawPixelText(ctx, isHalfBand ? '+1 0.5X' : `+${idx + 1}`, px + 2, mapArea.y + 4, col, false);
   });
-  if (hovered && isNebulaHazard(hovered.hazard)) {
-    const nebX = Math.round(map.pursuit.currentFrontX + map.pursuit.advancePerJumpPx * map.pursuit.nebulaAdvanceMultiplier);
-    if (nebX > mapArea.x && nebX < mapArea.x + mapArea.w) {
-      drawDashedPixelLine(ctx, nebX, mapArea.y, nebX, mapArea.y + mapArea.h, '#c799ff', 2, 2);
-      drawPixelText(ctx, '0.5X', nebX + 2, mapArea.y + 13, '#c799ff', false);
-    }
-  }
 
   // Native jump-radius ring around current (and preview ring around hovered) beacon
   if (current) {

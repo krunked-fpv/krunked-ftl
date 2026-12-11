@@ -13,8 +13,11 @@ import {
   LONG_RANGE_SCANNER_ID,
   SECTOR_8_EXIT_HOOK_EVENT_ID,
   canPlayerOpenJumpMap,
+  computeFleetPursuitPreview,
   computeWarpChargeRatePerSec,
   createInitialSimState,
+  createRng,
+  generateSectorMap,
   generateStoreInventory,
   hasLongRangeScanner,
   isBeaconIntelVisible,
@@ -490,5 +493,131 @@ describe('Wave 2C — Sector 1-8 Tree, Long-Range Scanner, Store & Event Engine'
 
     s = stepSim(s, [{ type: 'debug_advance_sector', targetSectorIndex: 7 }], false).state;
     expect(s.sectorIndex).toBe(7);
+  });
+
+  it('projects half-speed pursuit advance, next-jump danger, and exit countdown for nebula and ion-storm jumps', () => {
+    const base = createInitialSimState(202615);
+    const exitNode = base.sectorMap.nodes.find((n) => n.isExit)!;
+    const curNode = base.sectorMap.nodes[0]!;
+    const nebId = curNode.neighborIds[0]!;
+    const clearId = curNode.neighborIds[1]!;
+    const stride = base.sectorMap.pursuit.advancePerJumpPx;
+    const halfStride = Math.round(stride * 0.5);
+    // Position front exactly 2 full jumps from exit so one half-speed jump extends exit countdown from 2 to 3.
+    const frontX = exitNode.x - stride * 2;
+    const nodes = base.sectorMap.nodes.map((n) => {
+      if (n.id === nebId) return { ...n, x: frontX + halfStride + 10, hasStore: false, hazard: 'ion_storm' as const, overtaken: false };
+      if (n.id === clearId) return { ...n, x: frontX + halfStride - 2, hasStore: false, hazard: 'none' as const, overtaken: false };
+      if (n.id === exitNode.id) return { ...n, overtaken: false };
+      return { ...n, overtaken: n.x <= frontX };
+    });
+    const fullPreview = computeFleetPursuitPreview(nodes, frontX, stride);
+    expect(fullPreview.projectedFrontXByJumps).toEqual([frontX + stride, frontX + stride * 2, frontX + stride * 3]);
+    expect(fullPreview.overtakenNodeIdsNextJump).toContain(nebId);
+    expect(fullPreview.overtakenNodeIdsNextJump).toContain(clearId);
+    expect(fullPreview.exitOvertakenInJumps).toBe(2);
+
+    const ready: SimState = {
+      ...base,
+      enemy: null,
+      mode: 'sector_map',
+      sectorMap: { ...base.sectorMap, nodes, hoveredBeaconId: null, pursuit: fullPreview },
+    };
+
+    // Hovering reachable ion-storm beacon updates projection to half-speed on jump +1 without altering base stride.
+    const hoveredNeb = stepSim(ready, [{ type: 'hover_beacon', beaconId: nebId }], false).state;
+    expect(hoveredNeb.sectorMap.pursuit.advancePerJumpPx).toBe(stride);
+    expect(hoveredNeb.sectorMap.pursuit.projectedFrontXByJumps).toEqual([
+      frontX + halfStride,
+      frontX + halfStride + stride,
+      frontX + halfStride + stride * 2,
+    ]);
+    expect(hoveredNeb.sectorMap.pursuit.overtakenNodeIdsNextJump).not.toContain(nebId);
+    expect(hoveredNeb.sectorMap.pursuit.overtakenNodeIdsNextJump).toContain(clearId);
+    expect(hoveredNeb.sectorMap.pursuit.exitOvertakenInJumps).toBe(3);
+
+    // Jumping into that hovered ion-storm beacon advances strictly by halfStride (no double-halving) and decrements exit countdown 3 -> 2.
+    const jumpedNeb = stepSim(hoveredNeb, [{ type: 'jump_to_beacon', beaconId: nebId }], false).state;
+    expect(jumpedNeb.sectorMap.pursuit.currentFrontX).toBe(frontX + halfStride);
+    expect(jumpedNeb.sectorMap.nodes.find((n) => n.id === nebId)!.overtaken).toBe(false);
+    expect(jumpedNeb.sectorMap.nodes.find((n) => n.id === clearId)!.overtaken).toBe(true);
+    expect(jumpedNeb.sectorMap.pursuit.exitOvertakenInJumps).toBe(2);
+
+    // Hovering an unreachable nebula beacon leaves the next-jump projection unchanged.
+    const unreachable = ready.sectorMap.nodes.find((n) => n.id !== curNode.id && !curNode.neighborIds.includes(n.id))!;
+    const withFarNeb: SimState = {
+      ...ready,
+      sectorMap: {
+        ...ready.sectorMap,
+        nodes: ready.sectorMap.nodes.map((n) => (n.id === unreachable.id ? { ...n, hazard: 'nebula' as const } : n)),
+      },
+    };
+    const hoveredFar = stepSim(withFarNeb, [{ type: 'hover_beacon', beaconId: unreachable.id }], false).state;
+    expect(hoveredFar.sectorMap.pursuit.projectedFrontXByJumps[0]).toBe(frontX + stride);
+    expect(hoveredFar.sectorMap.pursuit.exitOvertakenInJumps).toBe(2);
+
+    // When all reachable neighbors are nebula hazards, even unhovered preview reflects half-speed advance.
+    const allNebNodes = nodes.map((n) =>
+      curNode.neighborIds.includes(n.id) ? { ...n, hazard: 'nebula' as const } : n,
+    );
+    const openedAllNeb = stepSim(
+      { ...ready, mode: 'combat', sectorMap: { ...ready.sectorMap, nodes: allNebNodes } },
+      [{ type: 'open_sector_map' }],
+      false,
+    ).state;
+    expect(openedAllNeb.sectorMap.pursuit.projectedFrontXByJumps[0]).toBe(frontX + halfStride);
+    expect(openedAllNeb.sectorMap.pursuit.exitOvertakenInJumps).toBe(3);
+
+    // When out of fuel inside a nebula beacon with no usable fuel store, opening the map reflects half-speed distress wait pursuit.
+    const strandedNodes = nodes.map((n) => (n.id === curNode.id ? { ...n, hazard: 'nebula' as const } : n));
+    const openedStranded = stepSim(
+      { ...ready, fuel: 0, store: null, mode: 'combat', sectorMap: { ...ready.sectorMap, nodes: strandedNodes } },
+      [{ type: 'open_sector_map' }],
+      false,
+    ).state;
+    expect(openedStranded.sectorMap.pursuit.projectedFrontXByJumps[0]).toBe(frontX + halfStride);
+    expect(openedStranded.sectorMap.pursuit.exitOvertakenInJumps).toBe(3);
+  });
+
+  it('preserves pursuitJumpCount when an event delays fleet pursuit', () => {
+    let s = createInitialSimState(202616);
+    const firstTarget = s.sectorMap.nodes[0]!.neighborIds[0]!;
+    s = { ...s, enemy: null, mode: 'sector_map' };
+    s = stepSim(s, [{ type: 'jump_to_beacon', beaconId: firstTarget }], false).state;
+    const jumpsAfterMove = s.pursuitJumpCount;
+    const frontAfterMove = s.sectorMap.pursuit.currentFrontX;
+    expect(jumpsAfterMove).toBe(1);
+
+    s = stepSim(s, [{ type: 'debug_grant_scanner' }], false).state;
+    s = stepSim(s, [{ type: 'debug_open_blue_event', eventId: BLUE_OPTION_SHOWCASE_EVENT_ID }], false).state;
+    const lrsIndex = s.activeEvent!.choices.findIndex((c) => c.id === 'blue_lrs');
+    expect(lrsIndex).toBeGreaterThanOrEqual(0);
+    const delayed = stepSim(s, [{ type: 'select_event_choice', choiceIndex: lrsIndex }], false).state;
+    expect(delayed.sectorMap.pursuit.currentFrontX).toBeLessThan(frontAfterMove);
+    expect(delayed.pursuitJumpCount).toBe(jumpsAfterMove);
+  });
+
+  it('matches Long-Range Scanner hasShip intel to the selected event on beacon index 3 and across all beacons', () => {
+    const eventById = new Map(EVENT_CATALOG.map((ev) => [ev.id, ev]));
+    let sawNebulaB3WithoutShip = false;
+    let sawNebulaB3WithShip = false;
+
+    for (let seed = 1; seed <= 60; seed += 1) {
+      for (const sectorIndex of [0, 1, 3]) {
+        const { intelById } = generateSectorMap(sectorIndex, createRng(seed * 97 + sectorIndex));
+        for (const [beaconId, intel] of Object.entries(intelById)) {
+          if (!intel.eventId) continue;
+          const ev = eventById.get(intel.eventId)!;
+          expect(intel.hasShip).toBe(ev.hasShipContact);
+          if (beaconId.endsWith('_b3') && intel.encounterKind === 'nebula') {
+            if (intel.hasShip) sawNebulaB3WithShip = true;
+            else sawNebulaB3WithoutShip = true;
+          }
+        }
+      }
+    }
+
+    expect(sawNebulaB3WithoutShip).toBe(true);
+    expect(sawNebulaB3WithShip).toBe(true);
   });
 });

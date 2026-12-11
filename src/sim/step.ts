@@ -93,7 +93,8 @@ import {
   generateSectorMap,
   generateSectorTree,
   generateStoreInventory,
-  isNebulaHazard,
+  getPreviewNextJumpHazard,
+  getPursuitAdvancePx,
   type SectorTreeNode,
 } from './sectorMap';
 import { createRng, nextFloat, nextInt, rollPercent } from './rng';
@@ -370,13 +371,16 @@ function delayFleetPursuit(state: SimState, jumps: number): SimState {
     ...n,
     overtaken: n.x <= nextFrontX,
   }));
+  const nextJumpHazard = getPreviewNextJumpHazard(
+    { nodes: updatedNodes, currentBeaconId: map.currentBeaconId, hoveredBeaconId: map.hoveredBeaconId },
+    isOutOfFuelForPursuit(state),
+  );
   return {
     ...state,
-    pursuitJumpCount: Math.max(0, state.pursuitJumpCount - jumps),
     sectorMap: {
       ...map,
       nodes: updatedNodes,
-      pursuit: computeFleetPursuitPreview(updatedNodes, nextFrontX, SECTOR_MAP_BOUNDS.advancePerJumpPx),
+      pursuit: computeFleetPursuitPreview(updatedNodes, nextFrontX, map.pursuit.advancePerJumpPx, nextJumpHazard),
     },
   };
 }
@@ -2935,26 +2939,47 @@ export function hasUsableFuelStore(state: SimState): boolean {
   );
 }
 
+function isOutOfFuelForPursuit(state: SimState): boolean {
+  return state.fuel <= 0 && !hasUsableFuelStore(state);
+}
+
+function syncSectorPursuitPreview(map: SectorMapState, outOfFuel: boolean): SectorMapState {
+  const nextJumpHazard = getPreviewNextJumpHazard(map, outOfFuel);
+  return {
+    ...map,
+    pursuit: computeFleetPursuitPreview(
+      map.nodes,
+      map.pursuit.currentFrontX,
+      map.pursuit.advancePerJumpPx,
+      nextJumpHazard,
+    ),
+  };
+}
+
 function advanceSectorPursuit(
   map: SectorMapState,
   hazard: HazardKind,
   destId?: string,
+  outOfFuelAfter: boolean = false,
 ): SectorMapState {
-  const advance = isNebulaHazard(hazard)
-    ? Math.round(map.pursuit.advancePerJumpPx * map.pursuit.nebulaAdvanceMultiplier)
-    : map.pursuit.advancePerJumpPx;
+  const advance = getPursuitAdvancePx(map.pursuit.advancePerJumpPx, hazard);
   const nextFrontX = map.pursuit.currentFrontX + advance;
+  const currentBeaconId = destId ?? map.currentBeaconId;
   const updatedNodes = map.nodes.map((n) => ({
     ...n,
     visited: n.visited || (destId !== undefined && n.id === destId),
     overtaken: n.overtaken || n.x <= nextFrontX,
   }));
+  const nextJumpHazard = getPreviewNextJumpHazard(
+    { nodes: updatedNodes, currentBeaconId, hoveredBeaconId: null },
+    outOfFuelAfter,
+  );
   return {
     ...map,
-    currentBeaconId: destId ?? map.currentBeaconId,
+    currentBeaconId,
     hoveredBeaconId: null,
     nodes: updatedNodes,
-    pursuit: computeFleetPursuitPreview(updatedNodes, nextFrontX, SECTOR_MAP_BOUNDS.advancePerJumpPx),
+    pursuit: computeFleetPursuitPreview(updatedNodes, nextFrontX, map.pursuit.advancePerJumpPx, nextJumpHazard),
   };
 }
 
@@ -2968,7 +2993,7 @@ function applyEmergencyDistressWait(state: SimState): SimState {
     return setBanner({ ...state, mode: 'store' }, 'NO FUEL - BUY FUEL AT DOCKED STORE', 2.4);
   }
 
-  const updatedMap = advanceSectorPursuit(state.sectorMap, current.hazard);
+  const updatedMap = advanceSectorPursuit(state.sectorMap, current.hazard, undefined, true);
   const updatedCurrent = updatedMap.nodes.find((n) => n.id === current.id);
   const progressed: SimState = {
     ...state,
@@ -3048,11 +3073,12 @@ function applyJumpToBeacon(state: SimState, beaconId: string): SimState {
     return applyEmergencyDistressWait(state);
   }
 
-  const updatedMap = advanceSectorPursuit(map, dest.hazard, dest.id);
+  const remainingFuel = state.fuel - 1;
+  const updatedMap = advanceSectorPursuit(map, dest.hazard, dest.id, remainingFuel <= 0 && !dest.hasStore);
   const updatedDest = updatedMap.nodes.find((n) => n.id === dest.id) ?? dest;
   const afterFuel: SimState = {
     ...state,
-    fuel: state.fuel - 1,
+    fuel: remainingFuel,
     pursuitJumpCount: state.pursuitJumpCount + 1,
     sectorMap: updatedMap,
   };
@@ -3867,11 +3893,13 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
               false,
             )
           : state.player;
+      const nextScrap = state.scrap + reward.scrap;
+      const nextFuel = state.fuel + reward.fuel;
       const afterBase: SimState = {
         ...state,
         player,
-        scrap: state.scrap + reward.scrap,
-        fuel: state.fuel + reward.fuel,
+        scrap: nextScrap,
+        fuel: nextFuel,
         ordnance: state.ordnance + reward.ordnance,
         droneParts: state.droneParts + reward.droneParts,
         victoryReward: null,
@@ -3882,6 +3910,10 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
         clonePowerLossSec: { player: 0, enemy: 0 },
         activeTargetMode: 'none',
         mode: 'sector_map',
+        sectorMap: syncSectorPursuitPreview(
+          state.sectorMap,
+          isOutOfFuelForPursuit({ ...state, scrap: nextScrap, fuel: nextFuel }),
+        ),
         projectiles: [],
         bombs: [],
         beams: [],
@@ -4095,7 +4127,12 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
         const pct = Math.round((state.warpChargeSec / Math.max(1, state.warpChargeRequiredSec)) * 100);
         return setBanner(state, `JUMP DRIVE CHARGING (${pct}%) - MAN HELM & ENGINES`, 2.0);
       }
-      return { ...state, mode: 'sector_map', selectedWeaponSlot: null };
+      return {
+        ...state,
+        mode: 'sector_map',
+        selectedWeaponSlot: null,
+        sectorMap: syncSectorPursuitPreview(state.sectorMap, isOutOfFuelForPursuit(state)),
+      };
     }
     case 'close_overlay_screen': {
       if (state.playtest.visible) {
@@ -4108,15 +4145,20 @@ function applySingleCommand(state: SimState, cmd: Wave1Command, events: SimEvent
         return { ...state, mode: 'sector_map' };
       }
       if (state.mode === 'store') {
-        return { ...state, mode: 'sector_map' };
+        return {
+          ...state,
+          mode: 'sector_map',
+          sectorMap: syncSectorPursuitPreview(state.sectorMap, isOutOfFuelForPursuit(state)),
+        };
       }
       return { ...state, selectedWeaponSlot: null, activeTargetMode: 'none' };
     }
     case 'hover_beacon': {
       if (state.sectorMap.hoveredBeaconId === cmd.beaconId) return state;
+      const nextMap: SectorMapState = { ...state.sectorMap, hoveredBeaconId: cmd.beaconId };
       return {
         ...state,
-        sectorMap: { ...state.sectorMap, hoveredBeaconId: cmd.beaconId },
+        sectorMap: syncSectorPursuitPreview(nextMap, isOutOfFuelForPursuit(state)),
       };
     }
     case 'jump_to_beacon':
