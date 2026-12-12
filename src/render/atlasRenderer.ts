@@ -3701,7 +3701,17 @@ function drawVictoryModal(ctx: CanvasRenderingContext2D, state: SimState, ui: Re
   drawPixelText(ctx, `ORDNANCE:      +${reward.ordnance}`, rowBox.x + 14, rowBox.y + 30, PALETTE.batteryAmber);
   drawPixelText(ctx, `DRONE PARTS:   +${reward.droneParts}`, rowBox.x + 14, rowBox.y + 41, PALETTE.shieldCyan);
   if (reward.bonusNote) {
-    drawPixelText(ctx, reward.bonusNote.slice(0, 54), rowBox.x + 14, rowBox.y + 54, PALETTE.textBlueOption, false);
+    const maxNoteW = rowBox.w - 20;
+    let noteText = reward.bonusNote;
+    if (measurePixelText(noteText) > maxNoteW) {
+      const ellipsis = '...';
+      let cut = noteText.length;
+      while (cut > 1 && measurePixelText(noteText.slice(0, cut) + ellipsis) > maxNoteW) {
+        cut -= 1;
+      }
+      noteText = `${noteText.slice(0, cut).trimEnd()}${ellipsis}`;
+    }
+    drawPixelText(ctx, noteText, rowBox.x + 14, rowBox.y + 54, PALETTE.textBlueOption, false);
   }
 
   drawRetroButton(ctx, claimButton, {
@@ -5118,7 +5128,7 @@ export function renderGameFrame(
       false,
     );
     drawMonitorFrame(ctx, paneLayout.enemyPane, 'rgba(10, 14, 24, 0.42)');
-    if (isBoss && state.flagship.maxOvershieldHp > 0) {
+    if (isBoss && bossPhase === 3 && state.flagship.maxOvershieldHp > 0) {
       const maxSs = state.flagship.maxOvershieldHp;
       const barY = paneLayout.enemyPane.y + 4;
       const barX = paneLayout.enemyPane.x + 6;
@@ -5217,14 +5227,27 @@ export function renderGameFrame(
       state.isBossEncounter &&
       ((state.flagship.surgeWarningRatio > 0 && state.flagship.pendingSurgeKind !== 'none') ||
         (state.flagship.activeSurgeTimerSec > 0 && state.flagship.activeSurgeLabel.length > 0));
-    const bw = measurePixelText(state.statusBanner) + 10;
     const bx = 76;
     const by = hasChips ? (state.hazard !== 'none' || hasBossSurgeBanner ? 71 : 55) : 282;
+    const paneLayout = state.isBossEncounter ? HUD_LAYOUT.combatModes.boss : HUD_LAYOUT.combatModes.standard;
+    const maxBannerW = state.enemy
+      ? paneLayout.enemyHeader.x - bx - 4
+      : DISPLAY_CONTRACT.logicalWidth - bx - 4;
+    let bannerText = state.statusBanner;
+    if (measurePixelText(bannerText) + 10 > maxBannerW) {
+      const ellipsis = '...';
+      let cut = bannerText.length;
+      while (cut > 1 && measurePixelText(bannerText.slice(0, cut) + ellipsis) + 10 > maxBannerW) {
+        cut -= 1;
+      }
+      bannerText = `${bannerText.slice(0, cut).trimEnd()}${ellipsis}`;
+    }
+    const bw = Math.min(maxBannerW, measurePixelText(bannerText) + 10);
     ctx.fillStyle = PALETTE.ink;
     ctx.fillRect(bx, by, bw, 11);
     ctx.fillStyle = '#18202c';
     ctx.fillRect(bx + 1, by + 1, bw - 2, 9);
-    drawPixelText(ctx, state.statusBanner, bx + 5, by + 3, PALETTE.textPrimary, false);
+    drawPixelText(ctx, bannerText, bx + 5, by + 3, PALETTE.textPrimary, false);
   } else if (
     state.paused &&
     state.mode === 'combat' &&

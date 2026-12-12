@@ -63,6 +63,7 @@ import {
   type InterpolatedRenderFrameSample,
   type RenderUiOverlayState,
 } from './render/atlasRenderer';
+import { resetHoneyVfxCache } from './render/honeyVfx';
 import {
   getActiveSystemColumnRects,
   getAirlockControlRects,
@@ -681,6 +682,23 @@ function bootstrap(): void {
 
     advanceSim([cmd], false);
 
+    if (
+      cmd.type === 'launch_hangar_ship' ||
+      cmd.type === 'restart_run' ||
+      cmd.type === 'open_title' ||
+      cmd.type === 'open_hangar'
+    ) {
+      pendingJumpCommand = null;
+      helpOpen = false;
+      helpAutoPausedCombat = false;
+      pendingCrewDragId = null;
+      pendingDragOrigin = null;
+      draggingCrewIds = [];
+      beamDragStart = null;
+      transitions.cancelAll();
+      resetHoneyVfxCache();
+    }
+
     if (cmd.type === 'launch_hangar_ship' || (cmd.type === 'restart_run' && cmd.peaceful)) {
       briefingVisible = true;
       shipUpgradeTab = 'systems';
@@ -689,6 +707,12 @@ function bootstrap(): void {
         transitions.startArrivalGlide(0);
         audio.emitTransition('onJumpSpool', { fromBeaconId: 'hangar', toBeaconId: state.sectorMap.currentBeaconId, sectorIndex: 0 });
         audio.emitTransition('onJumpArrive', { beaconId: state.sectorMap.currentBeaconId, sectorIndex: 0, hazard: 'none' });
+      }
+    } else if (cmd.type === 'restart_run') {
+      briefingVisible = false;
+      shipUpgradeTab = 'systems';
+      if (!instant && prevMode !== state.mode) {
+        transitions.startScreenFade();
       }
     } else if (cmd.type === 'open_title' || cmd.type === 'open_hangar') {
       briefingVisible = false;

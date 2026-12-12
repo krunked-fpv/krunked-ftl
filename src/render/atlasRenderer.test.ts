@@ -781,4 +781,79 @@ describe('Wave 4 — HUD Audio Controls & F9 Audio Triggers', () => {
     renderGameFrame(rec.ctx, s, makeBaseUi(), 1);
     expect(rec.rects.length).toBeGreaterThan(20);
   });
+
+  it('clamps long Flagship Phase 3 status banners left of enemyHeader so they never overlap the boss hull bar', () => {
+    let s = createInitialSimState(310000, 'standard', 'vanguard_a', 'combat', false);
+    s = stepSim(
+      s,
+      [
+        { type: 'debug_grant_all_systems' },
+        { type: 'debug_warp_sector8_citadel' },
+        { type: 'debug_trigger_boss_surge', phase: 3, surgeKind: 'super_shield' },
+      ],
+      false,
+    ).state;
+    // Set an extra-long top-aligned boss status banner with active chips (y=55, directly alongside enemyHeader at x=378).
+    s = {
+      ...s,
+      flagship: {
+        ...s.flagship,
+        activeSurgeTimerSec: 0,
+        surgeWarningRatio: 0,
+        pendingSurgeKind: 'none',
+      },
+      statusBanner:
+        'BOSS PHASE 3/3: SOVEREIGN DREADNOUGHT - CORE POD // SUPER-SHIELD ACTIVE + LASER SURGE + MIND CONTROL',
+      statusBannerTimerSec: 5,
+    };
+
+    const rec = createRecordingCtx();
+    renderGameFrame(rec.ctx, s, makeBaseUi(), 1);
+    const bossEnemyHeader = HUD_LAYOUT.combatModes.boss.enemyHeader;
+    const bannerBackplates = rec.rects.filter(
+      (r) => r.x === 77 && r.y === 56 && r.h === 9 && r.fillStyle === '#18202c',
+    );
+    expect(bannerBackplates).toHaveLength(1);
+    expect(bannerBackplates[0]!.x + bannerBackplates[0]!.w).toBeLessThanOrEqual(bossEnemyHeader.x - 4);
+  });
+
+  it('hides the Phase 3 SUPER-SHD bar while Phase 2 is breaking up even after flagship state pre-stages Phase 3 maxOvershieldHp', () => {
+    let s = createInitialSimState(310001, 'standard', 'vanguard_a', 'combat', false);
+    s = stepSim(
+      s,
+      [
+        { type: 'debug_warp_sector8_citadel' },
+        { type: 'debug', action: { type: 'jump_flagship_phase', phase: 2 } },
+      ],
+      false,
+    ).state;
+    s = { ...s, enemy: { ...s.enemy!, hull: 0 } };
+    s = stepSim(s, [], true).state;
+
+    // Phase 2 is defeated and flagship.maxOvershieldHp is now pre-staged to 12 for upcoming Phase 3,
+    // while state.enemy is still the Phase 2 hull behind the victory modal.
+    expect(s.enemy?.blueprintId).toBe('flagship_phase_2');
+    expect(s.flagship.maxOvershieldHp).toBe(12);
+
+    const recP2 = createRecordingCtx();
+    renderGameFrame(recP2.ctx, s, makeBaseUi(), 1);
+    const bossPane = HUD_LAYOUT.combatModes.boss.enemyPane;
+    const p2SuperBarBoxes = recP2.rects.filter(
+      (r) => r.y === bossPane.y + 4 && r.w === 7 && r.h === 6 && r.fillStyle === '#000000',
+    );
+    expect(p2SuperBarBoxes).toHaveLength(0);
+
+    // Phase 3 itself MUST still render all 12 SUPER-SHD bar pips cleanly.
+    const p3 = stepSim(
+      s,
+      [{ type: 'debug', action: { type: 'jump_flagship_phase', phase: 3 } }],
+      false,
+    ).state;
+    const recP3 = createRecordingCtx();
+    renderGameFrame(recP3.ctx, p3, makeBaseUi(), 1);
+    const p3SuperBarBoxes = recP3.rects.filter(
+      (r) => r.y === bossPane.y + 4 && r.w === 7 && r.h === 6 && r.fillStyle === '#000000',
+    );
+    expect(p3SuperBarBoxes).toHaveLength(12);
+  });
 });
