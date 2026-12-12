@@ -140,4 +140,19 @@ describe('Input Guardrail & Gamepad Drift Suppression', () => {
     expect(filterGamepadMove(guard, [stuckDeflected]).active).toBe(false);
     expect(guard.inputMode).toBe('mouse');
   });
+
+  it('clamps mouse pointer coordinates to active viewport dimensions (768x432 Wide and 640x360 Classic)', () => {
+    const guard = createInputGuard();
+    recordMousePointerMove(guard, 740, 412, false, 768, 432);
+    expect(guard.pointerX).toBe(740);
+    expect(guard.pointerY).toBe(412);
+
+    recordMousePointerMove(guard, 999, 999, false, 768, 432);
+    expect(guard.pointerX).toBe(767);
+    expect(guard.pointerY).toBe(431);
+
+    recordMousePointerMove(guard, 740, 412, false, 640, 360);
+    expect(guard.pointerX).toBe(639);
+    expect(guard.pointerY).toBe(359);
+  });
 });

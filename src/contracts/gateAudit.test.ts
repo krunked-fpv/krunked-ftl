@@ -5,7 +5,9 @@ import {
   BOARDING_INVARIANTS,
   CORE_WEAPON_ARCHETYPES,
   CREW_SKILL_XP_THRESHOLDS,
+  DISPLAY_CONTRACT,
   HAZARD_TIMING_SPECS,
+  isAllowedViewport,
   MANNED_STATION_BONUSES,
   ORACLE_AUGMENTS_SUMMARY,
   ORACLE_AUTO_REWARD_TOP20,
@@ -589,16 +591,24 @@ describe('Simulation & Contracts Purity Boundary', () => {
   });
 });
 
-describe('Locked 640x360 Visual Medium Static Guard', () => {
-  it('enforces native 640x360 pixelated canvas with zero SVG or rounded SaaS rules in index.html', () => {
+describe('Locked 1x Visual Medium Static Guard (768x432 Wide / 640x360 Classic)', () => {
+  it('enforces native 1x pixelated canvas (768x432 default, never 1280x720) with zero SVG or rounded SaaS rules in index.html', () => {
     const html = fsMod.readFileSync(pathMod.join(REPO_ROOT, 'index.html'), 'utf8');
     expect(html).toContain('id="game-canvas"');
-    expect(html).toContain('width="640"');
-    expect(html).toContain('height="360"');
+    expect(html).toContain('width="768"');
+    expect(html).toContain('height="432"');
+    expect(html).not.toContain('width="1280"');
+    expect(html).not.toContain('height="720"');
     expect(html).toContain('image-rendering: pixelated');
     expect(html.toLowerCase()).not.toContain('<svg');
     expect(html.toLowerCase()).not.toContain('tailwind');
     expect(html.toLowerCase()).not.toContain('border-radius');
+
+    expect(DISPLAY_CONTRACT.hiScale).toBe(1);
+    expect(DISPLAY_CONTRACT.allowFractionalSpriteScale).toBe(false);
+    expect(isAllowedViewport(768, 432)).toBe(true);
+    expect(isAllowedViewport(640, 360)).toBe(true);
+    expect(isAllowedViewport(1280, 720)).toBe(false);
   });
 
   it('forbids SVG generation, browser fillText/strokeText, rounded CSS corners, and smoothing in src/', () => {

@@ -15,6 +15,7 @@ import {
   interpolateCoord,
   type GameScreenMode,
   type HazardKind,
+  type HudLayoutSpec,
   type PixelRect,
   type RoomBlueprint,
   type RoomState,
@@ -117,11 +118,14 @@ export function drawSpaceParallaxAndHazardRim(
   sectorIndex: number,
   hazardWarningRatio: number,
   mode: GameScreenMode,
+  layout: HudLayoutSpec = HUD_LAYOUT,
 ): void {
   const bounds: PixelRect =
-    mode === 'hangar'
-      ? { x: 0, y: 0, w: DISPLAY_CONTRACT.logicalWidth, h: DISPLAY_CONTRACT.logicalHeight }
-      : HUD_LAYOUT.combatField;
+    mode === 'hangar' || mode === 'title'
+      ? layout.viewport
+      : layout.combatField;
+  const gutterCx = layout.combatModes.standard.transitGutter.x + Math.floor(layout.combatModes.standard.transitGutter.w / 2);
+  const fieldCy = layout.combatField.y + Math.floor(layout.combatField.h / 2);
   const isCitadel = sectorIndex >= 7 && hazard === 'none';
 
   const palette: readonly [string, string, string] =
@@ -139,10 +143,11 @@ export function drawSpaceParallaxAndHazardRim(
                 ? ['#7d4640', '#e08248', '#ffe1a6']
                 : ['#55698a', '#9ab4d6', '#eef6ff'];
 
+  const wideBoost = layout.viewport.w >= 768 ? 1.35 : 1;
   const layers: readonly { readonly count: number; readonly div: number; readonly color: string; readonly mote: boolean }[] = [
-    { count: 28, div: 26, color: palette[0], mote: false },
-    { count: 18, div: 13, color: palette[1], mote: false },
-    { count: 9, div: 6, color: palette[2], mote: true },
+    { count: Math.round(28 * wideBoost), div: 26, color: palette[0], mote: false },
+    { count: Math.round(18 * wideBoost), div: 13, color: palette[1], mote: false },
+    { count: Math.round(9 * wideBoost), div: 6, color: palette[2], mote: true },
   ];
 
   layers.forEach((layer, layerIdx) => {
@@ -191,7 +196,7 @@ export function drawSpaceParallaxAndHazardRim(
   if (hazard === 'solar_flare') {
     const warn = Math.max(0, Math.min(1, hazardWarningRatio));
     const pulseOn = (Math.floor(tick / 6) & 1) === 0;
-    const sunCx = 388;
+    const sunCx = gutterCx;
     const sunTop = bounds.y;
     const rayAngles = [-0.72, -0.44, -0.18, 0.18, 0.44, 0.72] as const;
     ctx.fillStyle = pulseOn && warn > 0 ? '#fff3b8' : '#ffb84d';
@@ -224,8 +229,8 @@ export function drawSpaceParallaxAndHazardRim(
   // Pulsar electric-blue magnetic jets & quantized telegraph pulse ring accents
   if (hazard === 'pulsar') {
     const warn = Math.max(0, Math.min(1, hazardWarningRatio));
-    const cx = 389;
-    const cy = 164;
+    const cx = gutterCx;
+    const cy = fieldCy;
     const pulseOn = (Math.floor(tick / 5) & 1) === 0;
     const jetLen = 22 + Math.round(warn * 48) + ((tick >> 1) % 7);
     for (let dy = 6; dy < jetLen; dy += 2) {
@@ -1312,8 +1317,9 @@ export function drawBossSurgeTelegraphBars(
   bossOriginX: number,
   bossOriginY: number,
   tick: number,
+  layout: HudLayoutSpec = HUD_LAYOUT,
 ): void {
-  const field = HUD_LAYOUT.combatField;
+  const field = layout.combatField;
   const isWarning = warningRatio > 0 && pendingKind !== 'none';
   const isActive = activeTimerSec > 0 && activeLabel.length > 0;
   if (!isWarning && !isActive) return;

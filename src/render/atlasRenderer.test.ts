@@ -7,7 +7,14 @@ import {
   type AtlasManifest,
 } from '../assets/atlasLoader';
 import { DEFAULT_AUDIO_SETTINGS } from '../audio/settings';
-import { DISPLAY_CONTRACT, HUD_LAYOUT, SPECIES_IDS } from '../contracts';
+import {
+  CLASSIC_HUD_LAYOUT,
+  DISPLAY_CONTRACT,
+  HUD_LAYOUT,
+  SPECIES_IDS,
+  WIDE_HUD_LAYOUT,
+  computeViewportShipShifts,
+} from '../contracts';
 import { createInitialSimState, stepSim } from '../sim';
 import {
   computeCalloutAlphas,
@@ -22,10 +29,16 @@ import {
   getActiveSystemColumnRects,
   getAudioControlChips,
   getFpsCapChipRect,
+  getHangarHeaderExtras,
   getHangarScreenLayout,
   getPlaytestDrawerLayout,
+  getSettingsModalLayout,
   getSpeedChipRects,
   getStoreModalLayout,
+  getTitleScreenLayout,
+  getTopBarHelpButtonRect,
+  getTopBarSettingsButtonRect,
+  getTopBarShipButtonRect,
   hitTestAudioControl,
 } from './hitTest';
 import { resolveHoverTooltip } from './tooltips';
@@ -486,6 +499,7 @@ describe('Wave 3A — Actual Drawn 1x Sub-Tick Coordinates in renderGameFrame', 
         ),
       },
     };
+    const shiftPlayer = computeViewportShipShifts(HUD_LAYOUT, false).player;
     const crewDrawnXs = alphas.map((alpha) => {
       const { ctx, draws } = createRecordingCtx();
       renderGameFrame(ctx, staticShakeState, makeBaseUi(), alpha);
@@ -494,11 +508,11 @@ describe('Wave 3A — Actual Drawn 1x Sub-Tick Coordinates in renderGameFrame', 
           d.atlasId === crewSpec.atlas &&
           d.sw === crewSpec.frameWidth &&
           d.sh === crewSpec.frameHeight &&
-          d.topY === 160 - crewSpec.anchorY &&
-          Math.abs(d.leftX - (140 - crewSpec.anchorX)) <= 2,
+          d.topY === 160 + shiftPlayer.y - crewSpec.anchorY &&
+          Math.abs(d.leftX - (140 + shiftPlayer.x - crewSpec.anchorX)) <= 2,
       );
       expect(match).toBeDefined();
-      return match!.leftX + crewSpec.anchorX;
+      return match!.leftX + crewSpec.anchorX - shiftPlayer.x;
     });
     expect(crewDrawnXs).toEqual([140, 140, 141, 141]);
   });
@@ -807,14 +821,17 @@ describe('Wave 4 — HUD Audio Controls & F9 Audio Triggers', () => {
       statusBannerTimerSec: 5,
     };
 
-    const rec = createRecordingCtx();
-    renderGameFrame(rec.ctx, s, makeBaseUi(), 1);
-    const bossEnemyHeader = HUD_LAYOUT.combatModes.boss.enemyHeader;
-    const bannerBackplates = rec.rects.filter(
-      (r) => r.x === 77 && r.y === 56 && r.h === 9 && r.fillStyle === '#18202c',
-    );
-    expect(bannerBackplates).toHaveLength(1);
-    expect(bannerBackplates[0]!.x + bannerBackplates[0]!.w).toBeLessThanOrEqual(bossEnemyHeader.x - 4);
+    for (const layout of [WIDE_HUD_LAYOUT, CLASSIC_HUD_LAYOUT]) {
+      const rec = createRecordingCtx();
+      renderGameFrame(rec.ctx, s, { ...makeBaseUi(), layout }, 1);
+      const bossEnemyHeader = layout.combatModes.boss.enemyHeader;
+      const expectedBannerX = layout.combatField.x + 5;
+      const bannerBackplates = rec.rects.filter(
+        (r) => r.x === expectedBannerX && r.y === 56 && r.h === 9 && r.fillStyle === '#18202c',
+      );
+      expect(bannerBackplates).toHaveLength(1);
+      expect(bannerBackplates[0]!.x + bannerBackplates[0]!.w).toBeLessThanOrEqual(bossEnemyHeader.x - 4);
+    }
   });
 
   it('hides the Phase 3 SUPER-SHD bar while Phase 2 is breaking up even after flagship state pre-stages Phase 3 maxOvershieldHp', () => {
@@ -855,5 +872,97 @@ describe('Wave 4 — HUD Audio Controls & F9 Audio Triggers', () => {
       (r) => r.y === bossPane.y + 4 && r.w === 7 && r.h === 6 && r.fillStyle === '#000000',
     );
     expect(p3SuperBarBoxes).toHaveLength(12);
+  });
+
+  it('renders strict 1:1 backdrop centered at (64,36) in 768x432, keeps Settings modal non-overlapping, and hides perf badge by default', async () => {
+    const manifest = await loadTestManifest();
+    const fakeImages = new Map<string, AtlasImageLike & { readonly atlasId: string }>(
+      Object.entries(manifest.atlases).map(([id, meta]) => [
+        id,
+        { atlasId: id, width: meta.width, height: meta.height, naturalWidth: meta.width, naturalHeight: meta.height },
+      ]),
+    );
+    registerManifestSprites(manifest, fakeImages);
+
+    try {
+      // 1. Strict 1:1 backdrop blit at (64, 36) in Wide 768x432 (zero blur-stretch!)
+      const titleState = createInitialSimState(777, 'standard', 'vanguard_a', 'title');
+      const recWide = createRecordingCtx();
+      renderGameFrame(recWide.ctx, titleState, { ...makeBaseUi(), layout: WIDE_HUD_LAYOUT }, 1);
+      const wideBg = recWide.draws.find((d) => d.sw === 640 && d.sh === 360);
+      expect(wideBg).toBeDefined();
+      expect(wideBg!.dw).toBe(640);
+      expect(wideBg!.dh).toBe(360);
+      expect(wideBg!.leftX).toBe(64);
+      expect(wideBg!.topY).toBe(36);
+      // Every single sprite draw in Wide mode keeps strict integer 1:1 scale (dw === sw && dh === sh or exact integer multiple)
+      for (const d of recWide.draws) {
+        expect(Number.isInteger(d.dw) && Number.isInteger(d.dh)).toBe(true);
+        expect(d.dw % d.sw).toBe(0);
+        expect(d.dh % d.sh).toBe(0);
+      }
+
+      // 2. Perf corner badge is hidden when showPerfBadge=false and drawn when showPerfBadge=true
+      const recBadgeOff = createRecordingCtx();
+      renderGameFrame(
+        recBadgeOff.ctx,
+        titleState,
+        { ...makeBaseUi(), layout: WIDE_HUD_LAYOUT, video: { viewportPreset: 'wide', scaleMode: 'fit', showPerfBadge: false } },
+        1,
+      );
+      const badgeBoxOff = recBadgeOff.rects.filter(
+        (r) => r.y === WIDE_HUD_LAYOUT.viewport.h - 14 && r.h === 9 && r.fillStyle === 'rgba(16, 22, 34, 0.88)',
+      );
+      expect(badgeBoxOff).toHaveLength(0);
+
+      const recBadgeOn = createRecordingCtx();
+      renderGameFrame(
+        recBadgeOn.ctx,
+        titleState,
+        { ...makeBaseUi(), layout: WIDE_HUD_LAYOUT, video: { viewportPreset: 'wide', scaleMode: 'fit', showPerfBadge: true }, scaleLabel: 'FIT' },
+        1,
+      );
+      const badgeBoxOn = recBadgeOn.rects.filter(
+        (r) => r.y === WIDE_HUD_LAYOUT.viewport.h - 14 && r.h === 9 && r.fillStyle === 'rgba(16, 22, 34, 0.88)',
+      );
+      expect(badgeBoxOn).toHaveLength(1);
+
+      // 3. Settings modal, Title buttons, Hangar extras, and Top Bar [O]OPT buttons fit with zero overlap in both presets
+      for (const layout of [WIDE_HUD_LAYOUT, CLASSIC_HUD_LAYOUT]) {
+        const sLayout = getSettingsModalLayout(layout);
+        expect(sLayout.panel.x).toBeGreaterThanOrEqual(0);
+        expect(sLayout.panel.y).toBeGreaterThanOrEqual(0);
+        expect(sLayout.panel.x + sLayout.panel.w).toBeLessThanOrEqual(layout.viewport.w);
+        expect(sLayout.panel.y + sLayout.panel.h).toBeLessThanOrEqual(layout.viewport.h);
+        expect(sLayout.viewportWideButton.x + sLayout.viewportWideButton.w).toBeLessThan(sLayout.viewportClassicButton.x);
+        expect(sLayout.scaleFitButton.x + sLayout.scaleFitButton.w).toBeLessThan(sLayout.scaleIntegerButton.x);
+        expect(sLayout.perfBadgeOffButton.x + sLayout.perfBadgeOffButton.w).toBeLessThan(sLayout.perfBadgeOnButton.x);
+        expect(sLayout.autoPauseButton.y + sLayout.autoPauseButton.h).toBeLessThanOrEqual(sLayout.panel.y + sLayout.panel.h - 4);
+
+        const tLayout = getTitleScreenLayout(layout);
+        expect(tLayout.tutorialToggleButton.y + tLayout.tutorialToggleButton.h).toBeLessThan(tLayout.settingsButton.y);
+        expect(tLayout.settingsButton.y + tLayout.settingsButton.h).toBeLessThan(tLayout.controlsButton.y);
+
+        const shipBtn = getTopBarShipButtonRect(layout);
+        const helpBtn = getTopBarHelpButtonRect(layout);
+        const optBtn = getTopBarSettingsButtonRect(layout);
+        expect(shipBtn.x + shipBtn.w).toBeLessThan(helpBtn.x);
+        expect(helpBtn.x + helpBtn.w).toBeLessThan(optBtn.x);
+        expect(optBtn.x + optBtn.w).toBeLessThan(layout.topSections.hullPanel.x + layout.topSections.hullPanel.w - 28);
+
+        const hExtras = getHangarHeaderExtras(layout);
+        expect(hExtras.helpButton.x + hExtras.helpButton.w).toBeLessThan(hExtras.settingsButton.x);
+
+        // Rendering the open Settings modal emits crisp integer rects only
+        const recSettings = createRecordingCtx();
+        renderGameFrame(recSettings.ctx, titleState, { ...makeBaseUi(), layout, settingsOpen: true }, 1);
+        expect(recSettings.rects.length).toBeGreaterThan(50);
+        for (const r of recSettings.rects) {
+          expect(Number.isInteger(r.x) && Number.isInteger(r.y) && Number.isInteger(r.w) && Number.isInteger(r.h)).toBe(true);
+        }
+      }
+    } finally {
+      resetAtlases();
+    }
   });
 });

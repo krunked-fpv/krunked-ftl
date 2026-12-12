@@ -11,15 +11,16 @@ import { channelPercent, isChannelMuted } from '../audio/settings';
 import {
   ACTIVE_SYSTEM_TIMINGS,
   ATMOSPHERE_SPEC,
-  DISPLAY_CONTRACT,
   ENGINE_DODGE_PCT_BY_POWER,
   HUD_LAYOUT,
   MANNED_STATION_BONUSES,
   PALETTE,
   SPECIES_SPECS,
   SYSTEM_PARITY_TABLE,
+  computeViewportShipShifts,
   type CrewEntityState,
   type CrewSkillId,
+  type HudLayoutSpec,
   type PixelRect,
   type ShipRenderSnapshot,
   type SystemId,
@@ -57,12 +58,13 @@ import {
   getSubsystemColumnRects,
   getTopBarHelpButtonRect,
   getTopBarScrapClickRect,
+  getTopBarSettingsButtonRect,
   getTopBarShipButtonRect,
   getWeaponTrayRects,
   hitTestPlayerCrewOnDeck,
   pointInRect,
 } from './hitTest';
-import { drawPixelText, measurePixelText } from './pixelFont';
+import { PIXEL_FONT_LINE_HEIGHT, drawPixelText, measurePixelText } from './pixelFont';
 
 export interface TooltipLine {
   readonly text: string;
@@ -292,19 +294,23 @@ export function resolveHoverTooltip(
   opts: {
     readonly pointerInside: boolean;
     readonly helpOpen: boolean;
+    readonly settingsOpen?: boolean;
     readonly hoveredDoorId: number | null;
     readonly hoveredPlayerRoomId: number | null;
     readonly hoveredEnemyRoomId: number | null;
     readonly draggingCrew: boolean;
     readonly jumpActive: boolean;
+    readonly layout?: HudLayoutSpec;
   },
 ): HoverTooltipSpec | null {
-  if (!opts.pointerInside || state.playtest.visible || opts.helpOpen || opts.draggingCrew) {
+  if (!opts.pointerInside || state.playtest.visible || opts.helpOpen || opts.settingsOpen || opts.draggingCrew) {
     return null;
   }
+  const layout = opts.layout ?? HUD_LAYOUT;
+  const shifts = computeViewportShipShifts(layout, state.isBossEncounter);
 
   // Audio chips on Title / Hangar / In-run
-  for (const chip of getAudioControlChips(state.mode)) {
+  for (const chip of getAudioControlChips(state.mode, layout)) {
     if (pointInRect(px, py, chip.rect)) {
       return audioTip(chip.channel, audio, chip.rect);
     }
@@ -315,8 +321,8 @@ export function resolveHoverTooltip(
   }
 
   if (state.mode === 'hangar') {
-    const hangar = getHangarScreenLayout();
-    const extras = getHangarHeaderExtras();
+    const hangar = getHangarScreenLayout(layout);
+    const extras = getHangarHeaderExtras(layout);
     if (pointInRect(px, py, extras.titleButton)) {
       return {
         id: 'hangar:title',
@@ -336,6 +342,16 @@ export function resolveHoverTooltip(
         lines: [{ text: 'VIEW ALL KEYBINDINGS & AUTO-PAUSE OPTION', color: PALETTE.textPrimary }],
       };
     }
+    if (pointInRect(px, py, extras.settingsButton)) {
+      return {
+        id: 'hangar:settings',
+        title: 'VIDEO & AUDIO SETTINGS',
+        badge: '[O]',
+        accent: PALETTE.autoFireGold,
+        anchor: extras.settingsButton,
+        lines: [{ text: 'VIEWPORT ZOOM, SCALING, FPS CAP & AUDIO', color: PALETTE.textPrimary }],
+      };
+    }
     for (const tab of hangar.shipTabs) {
       if (pointInRect(px, py, tab.rect)) {
         const bp = getHullBlueprint(tab.shipId);
@@ -353,7 +369,7 @@ export function resolveHoverTooltip(
         };
       }
     }
-    const hover = getHangarHoverRects(state);
+    const hover = getHangarHoverRects(state, layout);
     for (const pill of hover.systemPills) {
       if (pointInRect(px, py, pill.rect)) {
         return buildSystemTooltip(pill.systemId, null, undefined, pill.rect, pill.level);
@@ -401,7 +417,7 @@ export function resolveHoverTooltip(
   }
 
   // Top bar (visible in combat, map, tree, store, ship_upgrade, event, victory)
-  const shipBtn = getTopBarShipButtonRect();
+  const shipBtn = getTopBarShipButtonRect(layout);
   if (pointInRect(px, py, shipBtn)) {
     return {
       id: 'top:ship_upgrade',
@@ -415,7 +431,7 @@ export function resolveHoverTooltip(
       ],
     };
   }
-  const helpBtn = getTopBarHelpButtonRect();
+  const helpBtn = getTopBarHelpButtonRect(layout);
   if (pointInRect(px, py, helpBtn)) {
     return {
       id: 'top:help',
@@ -429,7 +445,21 @@ export function resolveHoverTooltip(
       ],
     };
   }
-  const fpsRect = getFpsCapChipRect();
+  const optBtn = getTopBarSettingsButtonRect(layout);
+  if (pointInRect(px, py, optBtn)) {
+    return {
+      id: 'top:settings',
+      title: 'VIDEO & AUDIO SETTINGS',
+      badge: '[O]',
+      accent: PALETTE.autoFireGold,
+      anchor: optBtn,
+      lines: [
+        { text: 'VIEWPORT ZOOM, SCALING, FULLSCREEN & AUDIO', color: PALETTE.textPrimary },
+        { text: 'CLICK OR PRESS [O] (PAUSES COMBAT)', color: PALETTE.textBlueOption },
+      ],
+    };
+  }
+  const fpsRect = getFpsCapChipRect(layout);
   if (pointInRect(px, py, fpsRect)) {
     return {
       id: 'top:fps',
@@ -439,7 +469,7 @@ export function resolveHoverTooltip(
       lines: [{ text: 'CLICK TO CYCLE 30 / 60 / 90 / 120 / MAX', color: PALETTE.textPrimary }],
     };
   }
-  for (const chip of getSpeedChipRects()) {
+  for (const chip of getSpeedChipRects(layout)) {
     if (pointInRect(px, py, chip.rect)) {
       return {
         id: `top:speed:${chip.id}`,
@@ -460,7 +490,7 @@ export function resolveHoverTooltip(
       };
     }
   }
-  const jumpRect = getJumpButtonRect();
+  const jumpRect = getJumpButtonRect(layout);
   if (pointInRect(px, py, jumpRect)) {
     const ready = canPlayerOpenJumpMap(state);
     const pct = Math.round((state.warpChargeSec / Math.max(1, state.warpChargeRequiredSec)) * 100);
@@ -481,7 +511,7 @@ export function resolveHoverTooltip(
       ],
     };
   }
-  const scrapRect = getTopBarScrapClickRect();
+  const scrapRect = getTopBarScrapClickRect(layout);
   if (pointInRect(px, py, scrapRect)) {
     return {
       id: 'top:scrap',
@@ -495,32 +525,32 @@ export function resolveHoverTooltip(
       ],
     };
   }
-  if (pointInRect(px, py, HUD_LAYOUT.topSections.hullPanel)) {
+  if (pointInRect(px, py, layout.topSections.hullPanel)) {
     return {
       id: 'top:hull',
       title: 'HULL INTEGRITY',
       badge: `${state.player.hull}/${state.player.maxHull}`,
       accent: PALETTE.hullGood,
-      anchor: HUD_LAYOUT.topSections.hullPanel,
+      anchor: layout.topSections.hullPanel,
       lines: [{ text: 'SHIP DESTROYED AT 0. REPAIR AT STORES.', color: PALETTE.textPrimary }],
     };
   }
-  if (pointInRect(px, py, HUD_LAYOUT.topSections.shieldPanel)) {
+  if (pointInRect(px, py, layout.topSections.shieldPanel)) {
     return {
       id: 'top:shields',
       title: 'SHIELD BARRIERS',
       badge: `${state.player.shieldBubbles}/${state.player.maxShieldBubbles}`,
       accent: PALETTE.shieldCyan,
-      anchor: HUD_LAYOUT.topSections.shieldPanel,
+      anchor: layout.topSections.shieldPanel,
       lines: [{ text: 'BLOCKS LASERS & BEAMS. MISSILES PIERCE.', color: PALETTE.textPrimary }],
     };
   }
-  if (pointInRect(px, py, HUD_LAYOUT.topSections.resourcePanel)) {
+  if (pointInRect(px, py, layout.topSections.resourcePanel)) {
     return {
       id: 'top:resources',
       title: 'SHIP SUPPLIES & EVADE',
       accent: PALETTE.batteryAmber,
-      anchor: HUD_LAYOUT.topSections.resourcePanel,
+      anchor: layout.topSections.resourcePanel,
       lines: [
         { text: `FUEL: ${state.fuel}  ORDNANCE: ${state.ordnance}  DRONES: ${state.droneParts}`, color: PALETTE.textPrimary },
         { text: `EVADE: ${state.player.dodgePct}% (ROLLED AT SHIELD/BOW CROSS)`, color: PALETTE.reactorGreen },
@@ -539,7 +569,7 @@ export function resolveHoverTooltip(
   }
 
   // Reactor stack panel
-  if (pointInRect(px, py, HUD_LAYOUT.bottomSections.reactorPanel)) {
+  if (pointInRect(px, py, layout.bottomSections.reactorPanel)) {
     const inStorm = state.hazard === 'ion_storm';
     const effTotal = inStorm ? Math.floor(state.player.reactorTotal / 2) : state.player.reactorTotal;
     return {
@@ -547,7 +577,7 @@ export function resolveHoverTooltip(
       title: 'MAIN REACTOR',
       badge: `${state.player.reactorFree}/${effTotal} FREE`,
       accent: inStorm ? PALETTE.ionAzure : PALETTE.reactorGreen,
-      anchor: HUD_LAYOUT.bottomSections.reactorPanel,
+      anchor: layout.bottomSections.reactorPanel,
       lines: [
         {
           text: inStorm
@@ -561,7 +591,7 @@ export function resolveHoverTooltip(
   }
 
   // Active system columns & floating activation chips
-  for (const col of getActiveSystemColumnRects(state.player)) {
+  for (const col of getActiveSystemColumnRects(state.player, layout)) {
     if (col.actionRect && pointInRect(px, py, col.actionRect)) {
       const chipHints: Partial<Record<SystemId, { readonly title: string; readonly key: string; readonly desc: string }>> = {
         cloaking: { title: 'ENGAGE CLOAK', key: '[C]', desc: '+60% EVADE & PAUSES ENEMY WEAPON CHARGE' },
@@ -598,14 +628,14 @@ export function resolveHoverTooltip(
   }
 
   // Backup Battery floating button
-  const batRect = getBatteryButtonRect(state.player);
+  const batRect = getBatteryButtonRect(state.player, layout);
   if (batRect && pointInRect(px, py, batRect)) {
     const batSys = state.player.systems.find((s) => s.id === 'backup_battery');
     return buildSystemTooltip('backup_battery', state.player, batSys, batRect);
   }
 
   // Prism Lockdown banner
-  const lockRect = getPrismLockdownBannerRect(state);
+  const lockRect = getPrismLockdownBannerRect(state, layout);
   if (lockRect && pointInRect(px, py, lockRect)) {
     return {
       id: 'act:prism_lock',
@@ -621,7 +651,7 @@ export function resolveHoverTooltip(
   }
 
   // Bottom subsystems column icons
-  for (const sub of getSubsystemColumnRects(state.player)) {
+  for (const sub of getSubsystemColumnRects(state.player, layout)) {
     if (pointInRect(px, py, sub.rect)) {
       const sys = state.player.systems.find((s) => s.id === sub.systemId);
       return buildSystemTooltip(sub.systemId, state.player, sys, sub.rect);
@@ -629,7 +659,7 @@ export function resolveHoverTooltip(
   }
 
   // Weapon tray slots + AUTO / SYNC
-  const wTray = getWeaponTrayRects();
+  const wTray = getWeaponTrayRects(layout);
   for (let i = 0; i < wTray.slots.length; i += 1) {
     const slotRect = wTray.slots[i]!;
     if (!pointInRect(px, py, slotRect)) continue;
@@ -692,7 +722,7 @@ export function resolveHoverTooltip(
   }
 
   // Drone tray slots
-  const dRects = getDroneTrayRects();
+  const dRects = getDroneTrayRects(layout);
   for (let i = 0; i < dRects.length; i += 1) {
     const r = dRects[i]!;
     if (!pointInRect(px, py, r)) continue;
@@ -721,7 +751,7 @@ export function resolveHoverTooltip(
   }
 
   // Airlock VENT / SEAL buttons
-  const airBtns = getAirlockControlRects();
+  const airBtns = getAirlockControlRects(layout);
   if (pointInRect(px, py, airBtns.openAll)) {
     return {
       id: 'door:open_all',
@@ -750,7 +780,7 @@ export function resolveHoverTooltip(
   }
 
   // Left crew rail: Battle Station buttons & Crew portrait cards
-  const stBtns = getCrewStationButtonRects();
+  const stBtns = getCrewStationButtonRects(layout);
   if (pointInRect(px, py, stBtns.save)) {
     return {
       id: 'crew:save_stations',
@@ -772,7 +802,7 @@ export function resolveHoverTooltip(
     };
   }
   const owned = getAllOwnedPlayerCrew(state);
-  for (const card of getCrewCardRects(state)) {
+  for (const card of getCrewCardRects(state, layout)) {
     if (pointInRect(px, py, card.rect)) {
       const crew = owned.find((c) => c.id === card.crewId);
       if (crew) return buildCrewTooltip(crew, card.rect, 'crew_card');
@@ -806,13 +836,18 @@ export function resolveHoverTooltip(
   }
 
   // Hovered player crew directly standing on deck
-  const deckCrewId = hitTestPlayerCrewOnDeck(state.player, px, py);
+  const deckCrewId = hitTestPlayerCrewOnDeck(state.player, px, py, shifts.player);
   if (deckCrewId && state.selectedWeaponSlot === null) {
     const crew = state.player.crew.find((c) => c.id === deckCrewId);
     if (crew) {
       return buildCrewTooltip(
         crew,
-        { x: Math.round(crew.pos.x) - 10, y: Math.round(crew.pos.y) - 22, w: 20, h: 24 },
+        {
+          x: Math.round(crew.pos.x + shifts.player.x) - 10,
+          y: Math.round(crew.pos.y + shifts.player.y) - 22,
+          w: 20,
+          h: 24,
+        },
         'crew_deck',
       );
     }
@@ -824,7 +859,7 @@ export function resolveHoverTooltip(
     const rBp = bp.rooms.find((r) => r.id === opts.hoveredPlayerRoomId);
     const rSt = state.player.rooms.find((r) => r.id === opts.hoveredPlayerRoomId);
     if (rBp && rSt) {
-      const rect = getRoomRectPx(state.player.originX, state.player.originY, rBp);
+      const rect = getRoomRectPx(state.player.originX + shifts.player.x, state.player.originY + shifts.player.y, rBp);
       const sysSpec = rBp.systemId ? SYSTEM_PARITY_TABLE[rBp.systemId] : null;
       const sysSt = rBp.systemId ? state.player.systems.find((s) => s.id === rBp.systemId) : undefined;
       const hasFire = rSt.tiles.some((t) => t.fire > 0);
@@ -864,7 +899,7 @@ export function resolveHoverTooltip(
     const rBp = bp.rooms.find((r) => r.id === opts.hoveredEnemyRoomId);
     const rSt = state.enemy.rooms.find((r) => r.id === opts.hoveredEnemyRoomId);
     if (rBp && rSt) {
-      const rect = getRoomRectPx(state.enemy.originX, state.enemy.originY, rBp);
+      const rect = getRoomRectPx(state.enemy.originX + shifts.enemy.x, state.enemy.originY + shifts.enemy.y, rBp);
       const sysSpec = rBp.systemId ? SYSTEM_PARITY_TABLE[rBp.systemId] : null;
       const sysSt = rBp.systemId ? state.enemy.systems.find((s) => s.id === rBp.systemId) : undefined;
       const lines: TooltipLine[] = [];
@@ -896,22 +931,28 @@ export function resolveHoverTooltip(
   return null;
 }
 
-export function drawHoverTooltip(ctx: CanvasRenderingContext2D, tip: HoverTooltipSpec): void {
-  const padX = 6;
-  const padY = 5;
-  const lineH = 7;
+export function drawHoverTooltip(
+  ctx: CanvasRenderingContext2D,
+  tip: HoverTooltipSpec,
+  layout: HudLayoutSpec = HUD_LAYOUT,
+): void {
+  const W = layout.viewport.w;
+  const H = layout.viewport.h;
+  const padX = 7;
+  const padY = 6;
+  const lineH = PIXEL_FONT_LINE_HEIGHT;
   const titleW = measurePixelText(tip.title);
-  const badgeW = tip.badge ? measurePixelText(tip.badge) + 8 : 0;
+  const badgeW = tip.badge ? measurePixelText(tip.badge) + 10 : 0;
   let contentW = titleW + badgeW;
   for (const line of tip.lines) {
     contentW = Math.max(contentW, measurePixelText(line.text));
   }
-  const w = Math.min(DISPLAY_CONTRACT.logicalWidth - 6, Math.max(84, contentW + padX * 2));
-  const h = padY * 2 + 7 + tip.lines.length * lineH + 1;
+  const w = Math.min(W - 6, Math.max(92, contentW + padX * 2));
+  const h = padY * 2 + 8 + tip.lines.length * lineH + 1;
 
   const anchorCx = tip.anchor.x + Math.floor(tip.anchor.w / 2);
   let x = Math.round(anchorCx - w / 2);
-  x = Math.max(3, Math.min(DISPLAY_CONTRACT.logicalWidth - w - 3, x));
+  x = Math.max(3, Math.min(W - w - 3, x));
 
   // Prefer sitting above anchor for bottom controls, below anchor for top controls
   const preferBelow = tip.anchor.y < 96;
@@ -919,10 +960,10 @@ export function drawHoverTooltip(ctx: CanvasRenderingContext2D, tip: HoverToolti
   if (y < 3) {
     y = tip.anchor.y + tip.anchor.h + 5;
   }
-  if (y + h > DISPLAY_CONTRACT.logicalHeight - 3) {
+  if (y + h > H - 3) {
     y = tip.anchor.y - h - 5;
   }
-  y = Math.max(3, Math.min(DISPLAY_CONTRACT.logicalHeight - h - 3, y));
+  y = Math.max(3, Math.min(H - h - 3, y));
 
   // Crisp hard pixel drop shadow + 2px #000 ink border + 1px beveled iron interior
   ctx.fillStyle = PALETTE.ink;
@@ -938,15 +979,15 @@ export function drawHoverTooltip(ctx: CanvasRenderingContext2D, tip: HoverToolti
   ctx.fillRect(x + 2, y + h - 3, w - 4, 1);
   ctx.fillRect(x + w - 3, y + 3, 1, h - 5);
 
-  drawPixelText(ctx, tip.title, x + padX, y + padY, PALETTE.textPrimary, false);
+  drawPixelText(ctx, tip.title, x + padX, y + padY, PALETTE.textPrimary, true);
   if (tip.badge) {
     const bw = measurePixelText(tip.badge);
-    drawPixelText(ctx, tip.badge, x + w - padX - bw, y + padY, tip.accent, false);
+    drawPixelText(ctx, tip.badge, x + w - padX - bw, y + padY, tip.accent, true);
   }
   ctx.fillStyle = '#243042';
-  ctx.fillRect(x + padX, y + padY + 6, w - padX * 2, 1);
+  ctx.fillRect(x + padX, y + padY + 7, w - padX * 2, 1);
 
   tip.lines.forEach((line, idx) => {
-    drawPixelText(ctx, line.text, x + padX, y + padY + 9 + idx * lineH, line.color, false);
+    drawPixelText(ctx, line.text, x + padX, y + padY + 10 + idx * lineH, line.color, true);
   });
 }

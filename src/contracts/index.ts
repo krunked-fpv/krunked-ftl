@@ -23,16 +23,56 @@ export interface PixelSize {
   readonly height: number;
 }
 
+export type ViewportPresetId = 'wide' | 'classic';
+export type DisplayScaleMode = 'fit' | 'integer';
+
+export interface ViewportPresetSpec {
+  readonly id: ViewportPresetId;
+  readonly label: string;
+  readonly logicalWidth: number;
+  readonly logicalHeight: number;
+}
+
+export const VIEWPORT_PRESETS: Readonly<Record<ViewportPresetId, ViewportPresetSpec>> = {
+  wide: {
+    id: 'wide',
+    label: 'WIDE 768X432 (+20%)',
+    logicalWidth: 768,
+    logicalHeight: 432,
+  },
+  classic: {
+    id: 'classic',
+    label: 'CLASSIC 640X360',
+    logicalWidth: 640,
+    logicalHeight: 360,
+  },
+} as const;
+
+export const DEFAULT_VIEWPORT_PRESET: ViewportPresetId = 'wide';
+
 export interface IntegerScaleResult {
   readonly scale: number;
   readonly cssWidth: number;
   readonly cssHeight: number;
 }
 
+export interface DisplayScaleResult extends IntegerScaleResult {
+  readonly mode: DisplayScaleMode;
+  readonly label: string;
+}
+
 export const DISPLAY_CONTRACT = {
-  logicalWidth: 640,
-  logicalHeight: 360,
-  /** Permanent lock: NEVER bump internal FBO above 1x (640x360). */
+  logicalWidth: 768,
+  logicalHeight: 432,
+  classicWidth: 640,
+  classicHeight: 360,
+  backdropWidth: 640,
+  backdropHeight: 360,
+  allowedViewports: [
+    { id: 'wide' as ViewportPresetId, width: 768, height: 432 },
+    { id: 'classic' as ViewportPresetId, width: 640, height: 360 },
+  ] as const,
+  /** Permanent lock: NEVER bump internal FBO to hi-res (1280x720) — strict 1x native pixels only. */
   hiScale: 1,
   minIntegerScale: 1,
   maxIntegerScale: 6,
@@ -47,6 +87,10 @@ export const DISPLAY_CONTRACT = {
   hudBevelPx: 1,
   hudMaxChamferPx: 2,
 } as const;
+
+export function isAllowedViewport(width: number, height: number): boolean {
+  return DISPLAY_CONTRACT.allowedViewports.some((v) => v.width === width && v.height === height);
+}
 
 export const PALETTE = {
   voidBg: '#07090d',
@@ -108,69 +152,253 @@ export interface CombatPaneLayout {
   readonly defaultEnemyHitPlaneX: number;
 }
 
-export const HUD_LAYOUT = {
-  viewport: { x: 0, y: 0, w: 640, h: 360 } as PixelRect,
-  topBar: { x: 0, y: 0, w: 640, h: 38 } as PixelRect,
-  topSections: {
-    hullPanel: { x: 4, y: 4, w: 186, h: 30 } as PixelRect,
-    shieldPanel: { x: 194, y: 4, w: 86, h: 30 } as PixelRect,
-    resourcePanel: { x: 284, y: 4, w: 118, h: 30 } as PixelRect,
-    scrapPanel: { x: 406, y: 4, w: 66, h: 30 } as PixelRect,
-    speedPanel: { x: 476, y: 4, w: 82, h: 30 } as PixelRect,
-    jumpButton: { x: 562, y: 4, w: 74, h: 30 } as PixelRect,
-  },
-  crewRail: { x: 0, y: 38, w: 72, h: 258 } as PixelRect,
-  crewStationControls: { x: 4, y: 42, w: 64, h: 18 } as PixelRect,
-  crewSlotMetrics: {
-    x: 4,
-    startY: 63,
-    w: 64,
-    h: 28,
-    gapY: 1,
-    maxVisible: 8,
-  } as const,
-  combatField: { x: 72, y: 38, w: 568, h: 258 } as PixelRect,
-  combatModes: {
-    standard: {
-      playerPane: { x: 74, y: 42, w: 312, h: 250 },
-      transitGutter: { x: 386, y: 42, w: 14, h: 250 },
-      enemyHeader: { x: 400, y: 42, w: 236, h: 28 },
-      enemyPane: { x: 400, y: 70, w: 236, h: 222 },
-      defaultPlayerHitPlaneX: 358,
-      defaultEnemyHitPlaneX: 426,
-    } as CombatPaneLayout,
-    boss: {
-      playerPane: { x: 74, y: 42, w: 294, h: 250 },
-      transitGutter: { x: 368, y: 42, w: 10, h: 250 },
-      enemyHeader: { x: 378, y: 42, w: 258, h: 28 },
-      enemyPane: { x: 378, y: 70, w: 258, h: 222 },
-      defaultPlayerHitPlaneX: 346,
-      defaultEnemyHitPlaneX: 396,
-    } as CombatPaneLayout,
-  },
-  bottomBar: { x: 0, y: 296, w: 640, h: 64 } as PixelRect,
-  bottomSections: {
-    reactorPanel: { x: 4, y: 300, w: 34, h: 56 } as PixelRect,
-    systemsPanel: { x: 42, y: 300, w: 212, h: 56 } as PixelRect,
-    weaponTray: { x: 258, y: 300, w: 196, h: 56 } as PixelRect,
-    droneTray: { x: 458, y: 300, w: 104, h: 56 } as PixelRect,
-    subsystemsPanel: { x: 566, y: 300, w: 70, h: 56 } as PixelRect,
-  },
-  weaponSlotCount: 4,
-  droneSlotCount: 3,
-} as const;
+export interface HudLayoutSpec {
+  readonly preset: ViewportPresetId;
+  readonly viewport: PixelRect;
+  readonly topBar: PixelRect;
+  readonly topSections: {
+    readonly hullPanel: PixelRect;
+    readonly shieldPanel: PixelRect;
+    readonly resourcePanel: PixelRect;
+    readonly scrapPanel: PixelRect;
+    readonly speedPanel: PixelRect;
+    readonly jumpButton: PixelRect;
+  };
+  readonly crewRail: PixelRect;
+  readonly crewStationControls: PixelRect;
+  readonly crewSlotMetrics: {
+    readonly x: number;
+    readonly startY: number;
+    readonly w: number;
+    readonly h: number;
+    readonly gapY: number;
+    readonly maxVisible: number;
+  };
+  readonly combatField: PixelRect;
+  readonly combatModes: {
+    readonly standard: CombatPaneLayout;
+    readonly boss: CombatPaneLayout;
+  };
+  readonly bottomBar: PixelRect;
+  readonly bottomSections: {
+    readonly reactorPanel: PixelRect;
+    readonly systemsPanel: PixelRect;
+    readonly weaponTray: PixelRect;
+    readonly droneTray: PixelRect;
+    readonly subsystemsPanel: PixelRect;
+  };
+  readonly weaponSlotCount: 4;
+  readonly droneSlotCount: 3;
+}
 
-export function computeIntegerScale(viewportWidth: number, viewportHeight: number): IntegerScaleResult {
-  const fitX = Math.floor(viewportWidth / DISPLAY_CONTRACT.logicalWidth);
-  const fitY = Math.floor(viewportHeight / DISPLAY_CONTRACT.logicalHeight);
+export function computeHudLayout(
+  logicalWidth: number = DISPLAY_CONTRACT.logicalWidth,
+  logicalHeight: number = DISPLAY_CONTRACT.logicalHeight,
+): HudLayoutSpec {
+  if (logicalWidth === 640 && logicalHeight === 360) {
+    return {
+      preset: 'classic',
+      viewport: { x: 0, y: 0, w: 640, h: 360 },
+      topBar: { x: 0, y: 0, w: 640, h: 38 },
+      topSections: {
+        hullPanel: { x: 4, y: 4, w: 186, h: 30 },
+        shieldPanel: { x: 194, y: 4, w: 86, h: 30 },
+        resourcePanel: { x: 284, y: 4, w: 118, h: 30 },
+        scrapPanel: { x: 406, y: 4, w: 66, h: 30 },
+        speedPanel: { x: 476, y: 4, w: 82, h: 30 },
+        jumpButton: { x: 562, y: 4, w: 74, h: 30 },
+      },
+      crewRail: { x: 0, y: 38, w: 72, h: 258 },
+      crewStationControls: { x: 4, y: 42, w: 64, h: 18 },
+      crewSlotMetrics: {
+        x: 4,
+        startY: 63,
+        w: 64,
+        h: 28,
+        gapY: 1,
+        maxVisible: 8,
+      },
+      combatField: { x: 72, y: 38, w: 568, h: 258 },
+      combatModes: {
+        standard: {
+          playerPane: { x: 74, y: 42, w: 312, h: 250 },
+          transitGutter: { x: 386, y: 42, w: 14, h: 250 },
+          enemyHeader: { x: 400, y: 42, w: 236, h: 28 },
+          enemyPane: { x: 400, y: 70, w: 236, h: 222 },
+          defaultPlayerHitPlaneX: 358,
+          defaultEnemyHitPlaneX: 426,
+        },
+        boss: {
+          playerPane: { x: 74, y: 42, w: 294, h: 250 },
+          transitGutter: { x: 368, y: 42, w: 10, h: 250 },
+          enemyHeader: { x: 378, y: 42, w: 258, h: 28 },
+          enemyPane: { x: 378, y: 70, w: 258, h: 222 },
+          defaultPlayerHitPlaneX: 346,
+          defaultEnemyHitPlaneX: 396,
+        },
+      },
+      bottomBar: { x: 0, y: 296, w: 640, h: 64 },
+      bottomSections: {
+        reactorPanel: { x: 4, y: 300, w: 34, h: 56 },
+        systemsPanel: { x: 42, y: 300, w: 212, h: 56 },
+        weaponTray: { x: 258, y: 300, w: 196, h: 56 },
+        droneTray: { x: 458, y: 300, w: 104, h: 56 },
+        subsystemsPanel: { x: 566, y: 300, w: 70, h: 56 },
+      },
+      weaponSlotCount: 4,
+      droneSlotCount: 3,
+    };
+  }
+  if (logicalWidth === 768 && logicalHeight === 432) {
+    return {
+      preset: 'wide',
+      viewport: { x: 0, y: 0, w: 768, h: 432 },
+      topBar: { x: 0, y: 0, w: 768, h: 38 },
+      topSections: {
+        hullPanel: { x: 4, y: 4, w: 226, h: 30 },
+        shieldPanel: { x: 234, y: 4, w: 98, h: 30 },
+        resourcePanel: { x: 336, y: 4, w: 138, h: 30 },
+        scrapPanel: { x: 478, y: 4, w: 86, h: 30 },
+        speedPanel: { x: 568, y: 4, w: 102, h: 30 },
+        jumpButton: { x: 674, y: 4, w: 90, h: 30 },
+      },
+      crewRail: { x: 0, y: 38, w: 84, h: 326 },
+      crewStationControls: { x: 4, y: 42, w: 76, h: 18 },
+      crewSlotMetrics: {
+        x: 4,
+        startY: 64,
+        w: 76,
+        h: 32,
+        gapY: 2,
+        maxVisible: 8,
+      },
+      combatField: { x: 84, y: 38, w: 684, h: 326 },
+      combatModes: {
+        standard: {
+          playerPane: { x: 88, y: 42, w: 362, h: 318 },
+          transitGutter: { x: 450, y: 42, w: 24, h: 318 },
+          enemyHeader: { x: 474, y: 42, w: 290, h: 28 },
+          enemyPane: { x: 474, y: 70, w: 290, h: 290 },
+          defaultPlayerHitPlaneX: 422,
+          defaultEnemyHitPlaneX: 500,
+        },
+        boss: {
+          playerPane: { x: 88, y: 42, w: 342, h: 318 },
+          transitGutter: { x: 430, y: 42, w: 18, h: 318 },
+          enemyHeader: { x: 448, y: 42, w: 316, h: 28 },
+          enemyPane: { x: 448, y: 70, w: 316, h: 290 },
+          defaultPlayerHitPlaneX: 406,
+          defaultEnemyHitPlaneX: 468,
+        },
+      },
+      bottomBar: { x: 0, y: 364, w: 768, h: 68 },
+      bottomSections: {
+        reactorPanel: { x: 4, y: 368, w: 40, h: 60 },
+        systemsPanel: { x: 48, y: 368, w: 254, h: 60 },
+        weaponTray: { x: 306, y: 368, w: 244, h: 60 },
+        droneTray: { x: 554, y: 368, w: 124, h: 60 },
+        subsystemsPanel: { x: 682, y: 368, w: 82, h: 60 },
+      },
+      weaponSlotCount: 4,
+      droneSlotCount: 3,
+    };
+  }
+  throw new RangeError(
+    `Unsupported logical viewport ${logicalWidth}x${logicalHeight}; only locked 1x presets 768x432 (wide) and 640x360 (classic) are allowed.`,
+  );
+}
+
+export const CLASSIC_HUD_LAYOUT: HudLayoutSpec = computeHudLayout(640, 360);
+export const WIDE_HUD_LAYOUT: HudLayoutSpec = computeHudLayout(768, 432);
+export const HUD_LAYOUT: HudLayoutSpec = WIDE_HUD_LAYOUT;
+
+export function getHudLayoutForPreset(preset: ViewportPresetId): HudLayoutSpec {
+  return preset === 'classic' ? CLASSIC_HUD_LAYOUT : WIDE_HUD_LAYOUT;
+}
+
+export interface ViewportShipShifts {
+  readonly player: Point2;
+  readonly enemy: Point2;
+  readonly mapOffset: Point2;
+}
+
+/**
+ * Pure integer offset mapping canonical deterministic sim ship/map coordinates (`640x360`
+ * baseline) onto the active locked `1x` viewport (`768x432` or `640x360`) with zero sprite scaling.
+ */
+export function computeViewportShipShifts(layout: HudLayoutSpec, isBoss: boolean): ViewportShipShifts {
+  const baseMode = isBoss ? CLASSIC_HUD_LAYOUT.combatModes.boss : CLASSIC_HUD_LAYOUT.combatModes.standard;
+  const activeMode = isBoss ? layout.combatModes.boss : layout.combatModes.standard;
+  return {
+    player: {
+      x:
+        activeMode.playerPane.x +
+        Math.floor(activeMode.playerPane.w / 2) -
+        (baseMode.playerPane.x + Math.floor(baseMode.playerPane.w / 2)),
+      y:
+        activeMode.playerPane.y +
+        Math.floor(activeMode.playerPane.h / 2) -
+        (baseMode.playerPane.y + Math.floor(baseMode.playerPane.h / 2)),
+    },
+    enemy: {
+      x:
+        activeMode.enemyPane.x +
+        Math.floor(activeMode.enemyPane.w / 2) -
+        (baseMode.enemyPane.x + Math.floor(baseMode.enemyPane.w / 2)),
+      y:
+        activeMode.enemyPane.y +
+        Math.floor(activeMode.enemyPane.h / 2) -
+        (baseMode.enemyPane.y + Math.floor(baseMode.enemyPane.h / 2)),
+    },
+    mapOffset: {
+      x: Math.floor((layout.viewport.w - CLASSIC_HUD_LAYOUT.viewport.w) / 2),
+      y: Math.floor((layout.viewport.h - CLASSIC_HUD_LAYOUT.viewport.h) / 2),
+    },
+  };
+}
+
+export function computeIntegerScale(
+  viewportWidth: number,
+  viewportHeight: number,
+  logicalWidth: number = DISPLAY_CONTRACT.logicalWidth,
+  logicalHeight: number = DISPLAY_CONTRACT.logicalHeight,
+): IntegerScaleResult {
+  const fitX = Math.floor(viewportWidth / logicalWidth);
+  const fitY = Math.floor(viewportHeight / logicalHeight);
   const scale = Math.max(
     DISPLAY_CONTRACT.minIntegerScale,
     Math.min(DISPLAY_CONTRACT.maxIntegerScale, Math.min(fitX, fitY)),
   );
   return {
     scale,
-    cssWidth: DISPLAY_CONTRACT.logicalWidth * scale,
-    cssHeight: DISPLAY_CONTRACT.logicalHeight * scale,
+    cssWidth: logicalWidth * scale,
+    cssHeight: logicalHeight * scale,
+  };
+}
+
+export function computeDisplayScale(
+  viewportWidth: number,
+  viewportHeight: number,
+  logicalWidth: number = DISPLAY_CONTRACT.logicalWidth,
+  logicalHeight: number = DISPLAY_CONTRACT.logicalHeight,
+  mode: DisplayScaleMode = 'fit',
+): DisplayScaleResult {
+  if (mode === 'integer') {
+    const res = computeIntegerScale(viewportWidth, viewportHeight, logicalWidth, logicalHeight);
+    return { ...res, mode: 'integer', label: `${res.scale}X` };
+  }
+  const safeW = Math.max(1, viewportWidth);
+  const safeH = Math.max(1, viewportHeight);
+  const factor = Math.min(safeW / logicalWidth, safeH / logicalHeight);
+  const cssWidth = Math.max(1, Math.floor(logicalWidth * factor));
+  const cssHeight = Math.max(1, Math.floor(logicalHeight * factor));
+  const approxScale = Math.max(1, Math.floor(factor));
+  return {
+    scale: approxScale,
+    cssWidth,
+    cssHeight,
+    mode: 'fit',
+    label: 'FIT',
   };
 }
 

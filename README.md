@@ -50,6 +50,7 @@ npm run build      # vite build -> dist/
 | **Navigation & Modals** | `U` | Open / close Ship Upgrades, Gear/Cargo & Crew modal (`ship_upgrade`) |
 | **Events & Hails** | `1`–`6`, `Enter` / `Space` | Pick event option (`1`–`6`), continue resolved event (`Enter` / `Space`) |
 | **Surrender Hail** | `1` / `2` (`3` vs slaver) | Accept surrender / ransom captive (slaver) / refuse hail |
+| **Help & Overlay** | `O` | Open / close retro Video & Audio Settings modal (viewport `768x432`/`640x360`, scaling, fullscreen, FPS cap, corner badge, audio & auto-pause; auto-pauses combat while open) |
 | **Help & Overlay** | `?` / `F1` | Toggle 1-screen Quick Controls sheet (auto-pauses combat while open) |
 | **Help & Overlay** | `Esc` | Close active drawer / overlay or cancel targeting |
 | **Audio** | `M` / `Shift+M` | Mute / unmute all audio / mute music only (hazard SFX stay audible) |
@@ -85,11 +86,11 @@ npm run build      # vite build -> dist/
 
 ## Locked Visual Medium Spec (Permanent)
 
-- **Logical FBO:** `640x360` (`hiScale = 1` — NEVER bump to `1280x720`).
-- **Display Scaling:** Clamped integer scaling `1x..6x` via `computeIntegerScale()`, CSS `image-rendering: pixelated`, context `imageSmoothingEnabled = false`. Zero fractional sprite scaling; zero hi-bit mixels.
+- **Logical FBO:** Locked `1x` native pixel-grid presets (`768x432` Wide default +20%, `640x360` Classic; `hiScale = 1` permanently — NEVER bump to `1280x720`).
+- **Display Scaling:** `PIXEL-SHARP FIT` (default — fills browser/fullscreen 16:9 cleanly via CSS `image-rendering: pixelated`) or `STRICT INTEGER LOCK` (`1x..6x` via `computeIntegerScale()`), with context `imageSmoothingEnabled = false`. Zero fractional sprite scaling; zero hi-bit mixels.
 - **Deck & Crew Scale:** `24x24` native deck tiles; `20x24` chunky pixel alien crew frames (`2px` lateral margin inside each tile).
 - **HUD Chrome:** Iron/charcoal pixel-beveled panels with `2px #000000` ink outlines and `0–2px` hard pixel corners. Strictly NO Tailwind/SaaS rounded cards, NO browser-antialiased `ctx.fillText()` / `ctx.strokeText()`, and NO SVG world or sector maps.
-- **Space Vistas:** Native `640x360` (`integerScale: 1`) or half-res `320x180` (`integerScale: 2`) 4×4 Bayer-dithered raster backdrops only.
+- **Space Vistas:** Native `640x360` (`integerScale: 1`) or half-res `320x180` (`integerScale: 2`) 4×4 Bayer-dithered raster backdrops only; in `768x432` Wide mode, the `640x360` vista is centered at strict `1:1` (`(64, 36)`) with a `2x2` Bayer-dithered perimeter blend and `1x` outer starfield (zero blur-stretch).
 - **Playfield Grid Budgets (at native `24x24`, zero downscaling):**
   - Top bar `640x38` (`y: 0..37`) | Left crew rail `72x258` (`x: 0..71`) | Bottom console `640x64` (`y: 296..359`).
   - Standard combat: Player pane `312x250` (max `11x7` = `264x168`), gutter `14px`, Enemy header `236x28` + pane `236x222` (max `8x7` = `192x168`).

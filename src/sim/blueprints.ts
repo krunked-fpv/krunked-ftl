@@ -6,11 +6,11 @@
  */
 
 import {
+  CLASSIC_HUD_LAYOUT,
   CORE_WEAPON_ARCHETYPES,
   DISPLAY_CONTRACT,
   FLAGSHIP_ARTILLERY_BAYS,
   FLAGSHIP_SPEC,
-  HUD_LAYOUT,
   ORACLE_DRONES,
   ORACLE_WEAPONS,
   VANGUARD_A_BLUEPRINT,
@@ -1495,7 +1495,7 @@ export function computeShipLayoutOrigin(
   blueprint: ShipHullBlueprint,
   isBoss: boolean,
 ): Point2 {
-  const mode = isBoss ? HUD_LAYOUT.combatModes.boss : HUD_LAYOUT.combatModes.standard;
+  const mode = isBoss ? CLASSIC_HUD_LAYOUT.combatModes.boss : CLASSIC_HUD_LAYOUT.combatModes.standard;
   const pane = side === 'player' ? mode.playerPane : mode.enemyPane;
   const deckW = blueprint.gridCols * DISPLAY_CONTRACT.deckTilePx;
   const deckH = blueprint.gridRows * DISPLAY_CONTRACT.deckTilePx;
@@ -1522,7 +1522,7 @@ export function computeHitBoundary(
       ? 84
       : 108
     : Math.floor(deckH / 2) + 25;
-  const mode = isBoss ? HUD_LAYOUT.combatModes.boss : HUD_LAYOUT.combatModes.standard;
+  const mode = isBoss ? CLASSIC_HUD_LAYOUT.combatModes.boss : CLASSIC_HUD_LAYOUT.combatModes.standard;
   return {
     side,
     facing: blueprint.facing,

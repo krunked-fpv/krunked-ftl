@@ -1,10 +1,12 @@
 /**
- * IRON VECTOR (`krunked-ftl`) — Wave 1B Playable Dual-Ship Vertical Slice Entrypoint.
+ * IRON VECTOR (`krunked-ftl`) — Playable Dual-Ship Vertical Slice Entrypoint.
  *
- * Locks the logical framebuffer permanently at `640x360` (`hiScale = 1`) with integer CSS
- * display scaling `1x..6x`, `imageSmoothingEnabled = false`, a fixed `60 Hz` deterministic
- * simulation step (`SIM_CLOCK`), live pointer & keyboard controls, resting gamepad drift
- * suppression, immediate post-`F9`/`Esc` targeting recovery, and a debug inspection hook.
+ * Locks the logical framebuffer permanently to `hiScale = 1` across the two native `1x`
+ * pixel-grid presets (`768x432` Wide default, `640x360` Classic) with pixel-sharp fit or
+ * strict `1x..6x` integer CSS display scaling, `imageSmoothingEnabled = false`, a fixed
+ * `60 Hz` deterministic simulation step (`SIM_CLOCK`), Video & Audio Settings (`O`), live
+ * pointer & keyboard controls, resting gamepad drift suppression, immediate post-`F9`/`Esc`
+ * targeting recovery, and a debug inspection hook.
  */
 
 import {
@@ -42,6 +44,11 @@ import {
   skipTutorial,
   type TutorialControllerState,
 } from './app/tutorial';
+import {
+  loadVideoSettings,
+  saveVideoSettings,
+  type VideoSettings,
+} from './app/videoSettings';
 import { getLoadedSpriteCount, loadAtlases } from './assets/atlasLoader';
 import { GameAudio, type AudioSnapshot } from './audio/gameAudio';
 import { AUDIO_LEVEL_MAX, type AudioLevel } from './audio/settings';
@@ -50,12 +57,19 @@ import {
   PLAYTEST_DRAWER_HOTKEY,
   SIM_CLOCK,
   SPECIES_SPECS,
+  computeDisplayScale,
   computeIntegerScale,
+  computeViewportShipShifts,
+  getHudLayoutForPreset,
   interpolateCoord,
   type ActiveSimSpeed,
+  type DisplayScaleMode,
+  type DisplayScaleResult,
   type FpsCapOption,
+  type HudLayoutSpec,
   type Point2,
   type SpeciesId,
+  type ViewportPresetId,
 } from './contracts';
 import {
   renderGameFrame,
@@ -85,6 +99,7 @@ import {
   getRunVictoryLayout,
   getSectorMapModalRects,
   getSectorTreeModalLayout,
+  getSettingsModalLayout,
   getShipUpgradeModalLayout,
   getSpeedChipRects,
   getStoreModalLayout,
@@ -92,6 +107,7 @@ import {
   getTitleScreenLayout,
   getTopBarHelpButtonRect,
   getTopBarScrapClickRect,
+  getTopBarSettingsButtonRect,
   getTopBarShipButtonRect,
   getTutorialStripLayout,
   getVictoryModalRects,
@@ -137,6 +153,10 @@ interface IronVectorDebugHandle {
     readonly cssWidth: number;
     readonly cssHeight: number;
     readonly integerScale: number;
+    readonly scaleMode: DisplayScaleMode;
+    readonly viewportPreset: ViewportPresetId;
+    readonly showPerfBadge: boolean;
+    readonly video: VideoSettings;
     readonly hiScale: number;
     readonly fpsCap: FpsCapOption;
     readonly lastAlpha: number;
@@ -146,11 +166,14 @@ interface IronVectorDebugHandle {
     readonly transition: TransitionRenderState;
     readonly tutorial: TutorialControllerState;
     readonly helpOpen: boolean;
+    readonly settingsOpen: boolean;
     readonly briefingVisible: boolean;
     readonly hoverTooltip: HoverTooltipSpec | null;
   };
   dispatch(command: Wave1Command): void;
   setFpsCap(cap: FpsCapOption): void;
+  setVideoSettings(patch: Partial<VideoSettings>): void;
+  toggleSettingsModal(): void;
   setTransitionHooks(hooks: AudioTransitionHooks): void;
   advanceTransitionMs(ms: number): void;
   stepTicks(count: number): void;
@@ -276,6 +299,30 @@ function safeExitPointerLock(): void {
   }
 }
 
+function isFullscreenSupported(): boolean {
+  if (typeof document === 'undefined') return false;
+  return Boolean(document.fullscreenEnabled && typeof document.documentElement?.requestFullscreen === 'function');
+}
+
+function isFullscreenActive(): boolean {
+  return typeof document !== 'undefined' && Boolean(document.fullscreenElement);
+}
+
+function toggleBrowserFullscreen(): void {
+  if (typeof document === 'undefined') return;
+  try {
+    if (document.fullscreenElement) {
+      if (typeof document.exitFullscreen === 'function') {
+        void document.exitFullscreen().catch(() => {});
+      }
+    } else if (document.fullscreenEnabled && typeof document.documentElement?.requestFullscreen === 'function') {
+      void document.documentElement.requestFullscreen().catch(() => {});
+    }
+  } catch {
+    // Graceful fallback when fullscreen API is blocked or unsupported.
+  }
+}
+
 function bootstrap(): void {
   const canvas = document.getElementById('game-canvas');
   if (!(canvas instanceof HTMLCanvasElement)) return;
@@ -289,22 +336,57 @@ function bootstrap(): void {
   if (!ctx) return;
   ctx.imageSmoothingEnabled = DISPLAY_CONTRACT.imageSmoothingEnabled;
 
-  let currentScale = computeIntegerScale(window.innerWidth, window.innerHeight);
-  const applyScale = (): void => {
-    currentScale = computeIntegerScale(window.innerWidth, window.innerHeight);
-    canvas.style.width = `${currentScale.cssWidth}px`;
-    canvas.style.height = `${currentScale.cssHeight}px`;
-    canvas.dataset.integerScale = String(currentScale.scale);
-  };
-  applyScale();
-  window.addEventListener('resize', applyScale);
-
   let storage: Storage | null = null;
   try {
     storage = window.localStorage;
   } catch {
     // Ignore restricted storage contexts.
   }
+  let videoSettings: VideoSettings = loadVideoSettings(storage);
+  let activeLayout: HudLayoutSpec = getHudLayoutForPreset(videoSettings.viewportPreset);
+
+  let currentScale: DisplayScaleResult = computeDisplayScale(
+    window.innerWidth,
+    window.innerHeight,
+    activeLayout.viewport.w,
+    activeLayout.viewport.h,
+    videoSettings.scaleMode,
+  );
+  const applyViewportAndScale = (): void => {
+    activeLayout = getHudLayoutForPreset(videoSettings.viewportPreset);
+    const logicalW = activeLayout.viewport.w;
+    const logicalH = activeLayout.viewport.h;
+    if (canvas.width !== logicalW || canvas.height !== logicalH) {
+      canvas.width = logicalW;
+      canvas.height = logicalH;
+      ctx.imageSmoothingEnabled = DISPLAY_CONTRACT.imageSmoothingEnabled;
+    }
+    if (videoSettings.scaleMode === 'integer') {
+      const intScale = computeIntegerScale(window.innerWidth, window.innerHeight, logicalW, logicalH);
+      currentScale = {
+        mode: 'integer',
+        scale: intScale.scale,
+        cssWidth: intScale.cssWidth,
+        cssHeight: intScale.cssHeight,
+        label: `${intScale.scale}X`,
+      };
+    } else {
+      currentScale = computeDisplayScale(window.innerWidth, window.innerHeight, logicalW, logicalH, 'fit');
+    }
+    canvas.style.width = `${currentScale.cssWidth}px`;
+    canvas.style.height = `${currentScale.cssHeight}px`;
+    canvas.dataset.integerScale = String(currentScale.scale);
+    canvas.dataset.scaleMode = videoSettings.scaleMode;
+    canvas.dataset.viewportPreset = videoSettings.viewportPreset;
+    canvas.dataset.showPerfBadge = videoSettings.showPerfBadge ? 'true' : 'false';
+  };
+  applyViewportAndScale();
+  window.addEventListener('resize', applyViewportAndScale);
+  document.addEventListener('fullscreenchange', () => {
+    applyViewportAndScale();
+    uiDirty = true;
+  });
+
   let state: SimState = createInitialSimState(0x51a7f00d, 'standard', 'vanguard_a', 'title');
   let atlasLoaded = false;
   const guard = createInputGuard();
@@ -312,6 +394,8 @@ function bootstrap(): void {
   let tutorial: TutorialControllerState = createTutorialState(storage);
   let helpOpen = false;
   let helpAutoPausedCombat = false;
+  let settingsOpen = false;
+  let settingsAutoPausedCombat = false;
   let briefingVisible = false;
   let shipUpgradeTab: ShipUpgradeTabId = 'systems';
   let pendingJumpCommand: Wave1Command | null = null;
@@ -346,7 +430,7 @@ function bootstrap(): void {
   let telemetryStartMs = performance.now();
   let lastAlpha = 1;
   let uiDirty = true;
-  let lastRenderSample: InterpolatedRenderFrameSample = sampleInterpolatedRenderState(state, 1);
+  let lastRenderSample: InterpolatedRenderFrameSample = sampleInterpolatedRenderState(state, 1, activeLayout);
   const commandQueue: Wave1Command[] = [];
   const audio = createBrowserAudio();
   installAudioUnlock(audio);
@@ -361,6 +445,17 @@ function bootstrap(): void {
     uiDirty = true;
   };
 
+  const setVideoSettings = (patch: Partial<VideoSettings>): void => {
+    videoSettings = { ...videoSettings, ...patch };
+    saveVideoSettings(storage, videoSettings);
+    applyViewportAndScale();
+    guard.pointerX = Math.max(0, Math.min(activeLayout.viewport.w - 1, guard.pointerX));
+    guard.pointerY = Math.max(0, Math.min(activeLayout.viewport.h - 1, guard.pointerY));
+    refreshHoverTargets();
+    applyCursorStyle();
+    uiDirty = true;
+  };
+
   const getActiveTutorialView = () =>
     buildTutorialViewState(tutorial, {
       screenMode: state.mode,
@@ -371,6 +466,7 @@ function bootstrap(): void {
       overlayBlocking:
         state.playtest.visible ||
         helpOpen ||
+        settingsOpen ||
         Boolean(state.victoryReward) ||
         Boolean(state.surrenderOffer) ||
         transitions.isJumpActive ||
@@ -387,6 +483,7 @@ function bootstrap(): void {
   };
 
   const resolveActiveModalId = (): string | null => {
+    if (settingsOpen) return 'settings';
     if (helpOpen) return 'help';
     if (transitions.isJumpActive) return null;
     if (state.victoryReward && !transitions.isHullBreakupActive) return 'victory_reward';
@@ -414,7 +511,14 @@ function bootstrap(): void {
 
   const toggleHelpModal = (): void => {
     if (!helpOpen) {
-      if (state.mode === 'combat' && !state.paused && !state.victoryReward && !state.surrenderOffer) {
+      const inheritedAutoPause = settingsOpen && settingsAutoPausedCombat;
+      if (settingsOpen) {
+        settingsOpen = false;
+        settingsAutoPausedCombat = false;
+      }
+      if (inheritedAutoPause) {
+        helpAutoPausedCombat = true;
+      } else if (state.mode === 'combat' && !state.paused && !state.victoryReward && !state.surrenderOffer) {
         helpAutoPausedCombat = true;
         advanceSim([{ type: 'set_paused', paused: true }], false);
       } else {
@@ -427,6 +531,35 @@ function bootstrap(): void {
         advanceSim([{ type: 'set_paused', paused: false }], false);
       }
       helpAutoPausedCombat = false;
+    }
+    syncModalTransition();
+    refreshHoverTargets();
+    applyCursorStyle();
+    uiDirty = true;
+  };
+
+  const toggleSettingsModal = (): void => {
+    if (!settingsOpen) {
+      const inheritedAutoPause = helpOpen && helpAutoPausedCombat;
+      if (helpOpen) {
+        helpOpen = false;
+        helpAutoPausedCombat = false;
+      }
+      if (inheritedAutoPause) {
+        settingsAutoPausedCombat = true;
+      } else if (state.mode === 'combat' && !state.paused && !state.victoryReward && !state.surrenderOffer) {
+        settingsAutoPausedCombat = true;
+        advanceSim([{ type: 'set_paused', paused: true }], false);
+      } else {
+        settingsAutoPausedCombat = false;
+      }
+      settingsOpen = true;
+    } else {
+      settingsOpen = false;
+      if (settingsAutoPausedCombat && state.mode === 'combat' && state.paused && tutorial.step !== 4) {
+        advanceSim([{ type: 'set_paused', paused: false }], false);
+      }
+      settingsAutoPausedCombat = false;
     }
     syncModalTransition();
     refreshHoverTargets();
@@ -455,10 +588,16 @@ function bootstrap(): void {
       tutorial: getActiveTutorialView(),
       hoverTooltip: currentTooltip,
       helpOpen,
+      settingsOpen,
       briefingVisible: briefingVisible && state.mode === 'combat' && !state.enemy && state.sectorIndex === 0 && state.encounterIndex === 0,
       tutorialEnabled: tutorial.enabled,
       autoPauseOnEnemy: tutorial.autoPauseOnEnemy,
       shipUpgradeTab,
+      layout: activeLayout,
+      video: videoSettings,
+      scaleLabel: currentScale.label,
+      isFullscreen: isFullscreenActive(),
+      fullscreenSupported: isFullscreenSupported(),
     };
   };
 
@@ -555,7 +694,7 @@ function bootstrap(): void {
   };
 
   const refreshHoverTargets = (): void => {
-    if (state.playtest.visible || helpOpen || !guard.pointerInside) {
+    if (state.playtest.visible || helpOpen || settingsOpen || !guard.pointerInside) {
       hoveredEnemyRoomId = null;
       hoveredPlayerRoomId = null;
       hoveredDoorId = null;
@@ -563,11 +702,12 @@ function bootstrap(): void {
       lastHoverTargetId = null;
       return;
     }
+    const shifts = computeViewportShipShifts(activeLayout, state.isBossEncounter);
     if (state.mode === 'sector_map' && !transitions.isJumpActive) {
       hoveredEnemyRoomId = null;
       hoveredPlayerRoomId = null;
       hoveredDoorId = null;
-      const beaconId = hitTestSectorBeacon(state, guard.pointerX, guard.pointerY);
+      const beaconId = hitTestSectorBeacon(state, guard.pointerX, guard.pointerY, activeLayout);
       if (beaconId !== state.sectorMap.hoveredBeaconId) {
         state = stepSim(state, [{ type: 'hover_beacon', beaconId }], false).state;
         if (beaconId) {
@@ -581,22 +721,26 @@ function bootstrap(): void {
     } else {
       const briefingCoversRight =
         briefingVisible && !state.enemy && state.sectorIndex === 0 && state.encounterIndex === 0;
-      hoveredEnemyRoomId = state.enemy && !briefingCoversRight ? hitTestRoom(state.enemy, guard.pointerX, guard.pointerY) : null;
+      hoveredEnemyRoomId =
+        state.enemy && !briefingCoversRight ? hitTestRoom(state.enemy, guard.pointerX, guard.pointerY, shifts.enemy) : null;
       hoveredDoorId =
         state.selectedWeaponSlot === null && state.activeTargetMode === 'none'
-          ? hitTestDoor(state.player, guard.pointerX, guard.pointerY)
+          ? hitTestDoor(state.player, guard.pointerX, guard.pointerY, shifts.player)
           : null;
-      hoveredPlayerRoomId = hoveredDoorId === null ? hitTestRoom(state.player, guard.pointerX, guard.pointerY) : null;
+      hoveredPlayerRoomId =
+        hoveredDoorId === null ? hitTestRoom(state.player, guard.pointerX, guard.pointerY, shifts.player) : null;
     }
 
     currentTooltip = resolveHoverTooltip(state, guard.pointerX, guard.pointerY, audio.getHudState(), {
       pointerInside: guard.pointerInside,
       helpOpen,
+      settingsOpen,
       hoveredDoorId,
       hoveredPlayerRoomId,
       hoveredEnemyRoomId,
       draggingCrew: draggingCrewIds.length > 0,
       jumpActive: transitions.isJumpActive,
+      layout: activeLayout,
     });
     const nextHoverId = currentTooltip?.id ?? null;
     if (nextHoverId !== null && nextHoverId !== lastHoverTargetId) {
@@ -606,7 +750,7 @@ function bootstrap(): void {
   };
 
   const applyCursorStyle = (): void => {
-    if (state.playtest.visible) {
+    if (state.playtest.visible || settingsOpen || helpOpen) {
       canvas.style.cursor = 'default';
     } else if (state.mode === 'combat' && (state.selectedWeaponSlot !== null || state.activeTargetMode !== 'none')) {
       canvas.style.cursor = 'crosshair';
@@ -618,7 +762,7 @@ function bootstrap(): void {
         (state.sectorMap.hoveredBeaconId !== null ||
           (state.fuel <= 0 &&
             !hasUsableFuelStore(state) &&
-            pointInRect(guard.pointerX, guard.pointerY, getSectorMapModalRects().distressButton))))
+            pointInRect(guard.pointerX, guard.pointerY, getSectorMapModalRects(activeLayout).distressButton))))
     ) {
       canvas.style.cursor = 'pointer';
     } else {
@@ -691,6 +835,8 @@ function bootstrap(): void {
       pendingJumpCommand = null;
       helpOpen = false;
       helpAutoPausedCombat = false;
+      settingsOpen = false;
+      settingsAutoPausedCombat = false;
       pendingCrewDragId = null;
       pendingDragOrigin = null;
       draggingCrewIds = [];
@@ -765,13 +911,15 @@ function bootstrap(): void {
 
   const clientToLogical = (clientX: number, clientY: number): Point2 => {
     const rect = canvas.getBoundingClientRect();
-    const w = rect.width > 0 ? rect.width : DISPLAY_CONTRACT.logicalWidth;
-    const h = rect.height > 0 ? rect.height : DISPLAY_CONTRACT.logicalHeight;
-    const lx = ((clientX - rect.left) / w) * DISPLAY_CONTRACT.logicalWidth;
-    const ly = ((clientY - rect.top) / h) * DISPLAY_CONTRACT.logicalHeight;
+    const logicalW = activeLayout.viewport.w;
+    const logicalH = activeLayout.viewport.h;
+    const w = rect.width > 0 ? rect.width : logicalW;
+    const h = rect.height > 0 ? rect.height : logicalH;
+    const lx = ((clientX - rect.left) / w) * logicalW;
+    const ly = ((clientY - rect.top) / h) * logicalH;
     return {
-      x: Math.max(0, Math.min(DISPLAY_CONTRACT.logicalWidth - 1, Math.floor(lx))),
-      y: Math.max(0, Math.min(DISPLAY_CONTRACT.logicalHeight - 1, Math.floor(ly))),
+      x: Math.max(0, Math.min(logicalW - 1, Math.floor(lx))),
+      y: Math.max(0, Math.min(logicalH - 1, Math.floor(ly))),
     };
   };
 
@@ -963,7 +1111,7 @@ function bootstrap(): void {
 
   const handlePointerMove = (clientX: number, clientY: number): void => {
     const pt = clientToLogical(clientX, clientY);
-    recordMousePointerMove(guard, pt.x, pt.y, state.playtest.visible);
+    recordMousePointerMove(guard, pt.x, pt.y, state.playtest.visible, activeLayout.viewport.w, activeLayout.viewport.h);
     if (pendingCrewDragId && pendingDragOrigin && draggingCrewIds.length === 0) {
       if (Math.hypot(pt.x - pendingDragOrigin.x, pt.y - pendingDragOrigin.y) >= 4) {
         draggingCrewIds = state.selectedCrewIds.includes(pendingCrewDragId)
@@ -994,12 +1142,12 @@ function bootstrap(): void {
 
   canvas.addEventListener('pointerdown', (ev) => {
     const pt = clientToLogical(ev.clientX, ev.clientY);
-    recordMousePointerMove(guard, pt.x, pt.y, state.playtest.visible);
+    recordMousePointerMove(guard, pt.x, pt.y, state.playtest.visible, activeLayout.viewport.w, activeLayout.viewport.h);
     const isRight = ev.button === 2;
 
     // 1. Playtest drawer intercepts clicks inside its panel
     if (state.playtest.visible) {
-      const drawer = getPlaytestDrawerLayout();
+      const drawer = getPlaytestDrawerLayout(activeLayout);
       if (pointInRect(pt.x, pt.y, drawer.closeButton)) {
         handlePlaytestButton('close');
         return;
@@ -1013,13 +1161,123 @@ function bootstrap(): void {
       if (pointInRect(pt.x, pt.y, drawer.panel)) return;
     }
 
+    // 1A-OPT. Retro Video & Audio Settings modal (`SETTINGS [O]`)
+    if (settingsOpen) {
+      if (isRight) {
+        toggleSettingsModal();
+        return;
+      }
+      const sLayout = getSettingsModalLayout(activeLayout);
+      if (pointInRect(pt.x, pt.y, sLayout.closeButton) || !pointInRect(pt.x, pt.y, sLayout.panel)) {
+        toggleSettingsModal();
+        return;
+      }
+      if (pointInRect(pt.x, pt.y, sLayout.viewportWideButton)) {
+        setVideoSettings({ viewportPreset: 'wide' });
+        return;
+      }
+      if (pointInRect(pt.x, pt.y, sLayout.viewportClassicButton)) {
+        setVideoSettings({ viewportPreset: 'classic' });
+        return;
+      }
+      if (pointInRect(pt.x, pt.y, sLayout.scaleFitButton)) {
+        setVideoSettings({ scaleMode: 'fit' });
+        return;
+      }
+      if (pointInRect(pt.x, pt.y, sLayout.scaleIntegerButton)) {
+        setVideoSettings({ scaleMode: 'integer' });
+        return;
+      }
+      if (pointInRect(pt.x, pt.y, sLayout.fullscreenButton)) {
+        toggleBrowserFullscreen();
+        uiDirty = true;
+        return;
+      }
+      for (const btn of sLayout.fpsCapButtons) {
+        if (pointInRect(pt.x, pt.y, btn.rect)) {
+          setFpsCap(btn.cap);
+          return;
+        }
+      }
+      if (pointInRect(pt.x, pt.y, sLayout.perfBadgeOffButton)) {
+        setVideoSettings({ showPerfBadge: false });
+        return;
+      }
+      if (pointInRect(pt.x, pt.y, sLayout.perfBadgeOnButton)) {
+        setVideoSettings({ showPerfBadge: true });
+        return;
+      }
+      if (pointInRect(pt.x, pt.y, sLayout.masterMuteButton)) {
+        audio.toggleMasterMute();
+        uiDirty = true;
+        return;
+      }
+      if (pointInRect(pt.x, pt.y, sLayout.musicMuteButton)) {
+        audio.toggleMute('music');
+        uiDirty = true;
+        return;
+      }
+      if (pointInRect(pt.x, pt.y, sLayout.musicDownButton)) {
+        const cur = audio.getHudState().musicLevel;
+        audio.setLevel('music', Math.max(0, cur - 1) as AudioLevel);
+        uiDirty = true;
+        return;
+      }
+      if (pointInRect(pt.x, pt.y, sLayout.musicUpButton)) {
+        const cur = audio.getHudState().musicLevel;
+        audio.setLevel('music', Math.min(AUDIO_LEVEL_MAX, cur + 1) as AudioLevel);
+        uiDirty = true;
+        return;
+      }
+      for (const pip of sLayout.musicPipButtons) {
+        if (pointInRect(pt.x, pt.y, pip.rect)) {
+          audio.setLevel('music', pip.level);
+          uiDirty = true;
+          return;
+        }
+      }
+      if (pointInRect(pt.x, pt.y, sLayout.sfxMuteButton)) {
+        audio.toggleMute('sfx');
+        uiDirty = true;
+        return;
+      }
+      if (pointInRect(pt.x, pt.y, sLayout.sfxDownButton)) {
+        const cur = audio.getHudState().sfxLevel;
+        audio.setLevel('sfx', Math.max(0, cur - 1) as AudioLevel);
+        audio.play('power_up');
+        uiDirty = true;
+        return;
+      }
+      if (pointInRect(pt.x, pt.y, sLayout.sfxUpButton)) {
+        const cur = audio.getHudState().sfxLevel;
+        audio.setLevel('sfx', Math.min(AUDIO_LEVEL_MAX, cur + 1) as AudioLevel);
+        audio.play('power_up');
+        uiDirty = true;
+        return;
+      }
+      for (const pip of sLayout.sfxPipButtons) {
+        if (pointInRect(pt.x, pt.y, pip.rect)) {
+          audio.setLevel('sfx', pip.level);
+          audio.play('power_up');
+          uiDirty = true;
+          return;
+        }
+      }
+      if (pointInRect(pt.x, pt.y, sLayout.autoPauseButton)) {
+        tutorial = setAutoPauseOnEnemy(tutorial, !tutorial.autoPauseOnEnemy, storage);
+        uiDirty = true;
+        return;
+      }
+      return;
+    }
+
     // 1A. Quick Controls / `[?] HELP` overlay intercepts clicks while open
     if (helpOpen) {
       if (isRight) {
         toggleHelpModal();
         return;
       }
-      const hLayout = getHelpModalLayout();
+      const hLayout = getHelpModalLayout(activeLayout);
       if (pointInRect(pt.x, pt.y, hLayout.closeButton) || !pointInRect(pt.x, pt.y, hLayout.panel)) {
         toggleHelpModal();
         return;
@@ -1044,7 +1302,7 @@ function bootstrap(): void {
     }
 
     // 1B. Music / SFX chips (title, hangar header, or top bar)
-    const audioHit = isRight ? null : hitTestAudioControl(state.mode, pt.x, pt.y);
+    const audioHit = isRight ? null : hitTestAudioControl(state.mode, pt.x, pt.y, activeLayout);
     if (audioHit) {
       if (audioHit.level === null) audio.toggleMute(audioHit.channel);
       else audio.setLevel(audioHit.channel, audioHit.level);
@@ -1057,7 +1315,7 @@ function bootstrap(): void {
     // 1C. Serene deep-space Title Screen
     if (state.mode === 'title') {
       if (isRight) return;
-      const tLayout = getTitleScreenLayout();
+      const tLayout = getTitleScreenLayout(activeLayout);
       if (pointInRect(pt.x, pt.y, tLayout.newVoyageButton)) {
         dispatchImmediate({ type: 'open_hangar' });
         return;
@@ -1065,6 +1323,10 @@ function bootstrap(): void {
       if (pointInRect(pt.x, pt.y, tLayout.tutorialToggleButton)) {
         tutorial = setTutorialEnabled(tutorial, !tutorial.enabled, storage);
         uiDirty = true;
+        return;
+      }
+      if (pointInRect(pt.x, pt.y, tLayout.settingsButton)) {
+        toggleSettingsModal();
         return;
       }
       if (pointInRect(pt.x, pt.y, tLayout.controlsButton)) {
@@ -1077,7 +1339,7 @@ function bootstrap(): void {
     // 1D. Pre-run 7-ship Hangar select screen
     if (state.mode === 'hangar') {
       if (isRight) return;
-      const hExtras = getHangarHeaderExtras();
+      const hExtras = getHangarHeaderExtras(activeLayout);
       if (pointInRect(pt.x, pt.y, hExtras.titleButton)) {
         dispatchImmediate({ type: 'open_title' });
         return;
@@ -1086,7 +1348,11 @@ function bootstrap(): void {
         toggleHelpModal();
         return;
       }
-      const hangar = getHangarScreenLayout();
+      if (pointInRect(pt.x, pt.y, hExtras.settingsButton)) {
+        toggleSettingsModal();
+        return;
+      }
+      const hangar = getHangarScreenLayout(activeLayout);
       for (const tab of hangar.shipTabs) {
         if (pointInRect(pt.x, pt.y, tab.rect)) {
           dispatchImmediate({ type: 'select_hangar_ship', shipId: tab.shipId });
@@ -1124,7 +1390,7 @@ function bootstrap(): void {
       return;
     }
 
-    // 2. Top bar Ship Upgrades, Help, Scrap quick-link, speed, FPS cap cycle & jump buttons
+    // 2. Top bar Ship Upgrades, Help, Settings, Scrap quick-link, speed, FPS cap cycle & jump buttons
     if (!isRight) {
       const terminalMode = state.mode === 'defeat' || state.mode === 'victory';
       const modalBlockingNav =
@@ -1136,28 +1402,33 @@ function bootstrap(): void {
         !modalBlockingNav &&
         !state.victoryReward &&
         state.mode !== 'sector_tree' &&
-        (pointInRect(pt.x, pt.y, getTopBarShipButtonRect()) || pointInRect(pt.x, pt.y, getTopBarScrapClickRect()))
+        (pointInRect(pt.x, pt.y, getTopBarShipButtonRect(activeLayout)) ||
+          pointInRect(pt.x, pt.y, getTopBarScrapClickRect(activeLayout)))
       ) {
         dispatchImmediate({ type: 'open_ship_upgrade' });
         return;
       }
-      if (pointInRect(pt.x, pt.y, getTopBarHelpButtonRect())) {
+      if (pointInRect(pt.x, pt.y, getTopBarHelpButtonRect(activeLayout))) {
         toggleHelpModal();
         return;
       }
-      if (pointInRect(pt.x, pt.y, getFpsCapChipRect())) {
+      if (pointInRect(pt.x, pt.y, getTopBarSettingsButtonRect(activeLayout))) {
+        toggleSettingsModal();
+        return;
+      }
+      if (pointInRect(pt.x, pt.y, getFpsCapChipRect(activeLayout))) {
         setFpsCap(cycleFpsCap(fpsCap));
         return;
       }
       if (!terminalMode) {
-        for (const chip of getSpeedChipRects()) {
+        for (const chip of getSpeedChipRects(activeLayout)) {
           if (pointInRect(pt.x, pt.y, chip.rect)) {
             dispatchImmediate(chip.id === 'pause' ? { type: 'toggle_pause' } : { type: 'set_speed', speed: chip.id });
             return;
           }
         }
       }
-      if (!modalBlockingNav && pointInRect(pt.x, pt.y, getJumpButtonRect())) {
+      if (!modalBlockingNav && pointInRect(pt.x, pt.y, getJumpButtonRect(activeLayout))) {
         dispatchImmediate({ type: 'open_sector_map' });
         return;
       }
@@ -1166,7 +1437,7 @@ function bootstrap(): void {
     // 2B. Guided First-Jump Tutorial strip buttons (`NEXT`/`DONE` and `SKIP TUTORIAL`)
     const tutView = getActiveTutorialView();
     if (tutView && !isRight) {
-      const tutLayout = getTutorialStripLayout(tutView.placement);
+      const tutLayout = getTutorialStripLayout(tutView.placement, activeLayout);
       if (pointInRect(pt.x, pt.y, tutLayout.skipButton)) {
         tutorial = skipTutorial(tutorial, storage);
         uiDirty = true;
@@ -1187,7 +1458,7 @@ function bootstrap(): void {
         dispatchImmediate({ type: 'close_overlay_screen' });
         return;
       }
-      const uLayout = getShipUpgradeModalLayout(state);
+      const uLayout = getShipUpgradeModalLayout(state, activeLayout);
       if (pointInRect(pt.x, pt.y, uLayout.closeButton)) {
         dispatchImmediate({ type: 'close_overlay_screen' });
         return;
@@ -1230,7 +1501,7 @@ function bootstrap(): void {
     // 3. Overlay screens (Sector Map, Sector Tree, Event, Surrender, Store, Victory Reward, Victory, Defeat)
     if (state.mode === 'sector_map') {
       if (isRight) return;
-      const modal = getSectorMapModalRects();
+      const modal = getSectorMapModalRects(activeLayout);
       if (pointInRect(pt.x, pt.y, modal.closeButton)) {
         dispatchImmediate({ type: 'close_overlay_screen' });
         return;
@@ -1244,7 +1515,7 @@ function bootstrap(): void {
         dispatchImmediate({ type: 'wait_distress_fuel' });
         return;
       }
-      const beaconId = hitTestSectorBeacon(state, pt.x, pt.y);
+      const beaconId = hitTestSectorBeacon(state, pt.x, pt.y, activeLayout);
       if (beaconId) {
         dispatchImmediate({ type: 'jump_to_beacon', beaconId });
       }
@@ -1253,12 +1524,12 @@ function bootstrap(): void {
 
     if (state.mode === 'sector_tree') {
       if (isRight) return;
-      const layout = getSectorTreeModalLayout();
+      const layout = getSectorTreeModalLayout(activeLayout);
       if (pointInRect(pt.x, pt.y, layout.backButton)) {
         dispatchImmediate({ type: 'close_overlay_screen' });
         return;
       }
-      const nodeId = hitTestSectorTreeNode(state, pt.x, pt.y);
+      const nodeId = hitTestSectorTreeNode(state, pt.x, pt.y, activeLayout);
       if (nodeId) {
         dispatchImmediate({ type: 'select_next_sector', nodeId });
       }
@@ -1267,7 +1538,7 @@ function bootstrap(): void {
 
     if (state.mode === 'event' && state.activeEvent) {
       if (isRight) return;
-      const layout = getEventModalLayout(state.activeEvent.choices.length);
+      const layout = getEventModalLayout(state.activeEvent.choices.length, activeLayout);
       if (state.activeEvent.resolvedText !== null) {
         if (pointInRect(pt.x, pt.y, layout.continueButton)) {
           dispatchImmediate({ type: 'continue_event' });
@@ -1285,7 +1556,7 @@ function bootstrap(): void {
 
     if (state.surrenderOffer) {
       if (isRight) return;
-      const layout = getSurrenderModalLayout(state.surrenderOffer.isSlaver);
+      const layout = getSurrenderModalLayout(state.surrenderOffer.isSlaver, activeLayout);
       if (pointInRect(pt.x, pt.y, layout.acceptButton)) {
         dispatchImmediate({ type: 'respond_surrender', choice: 'accept' });
         return;
@@ -1302,7 +1573,7 @@ function bootstrap(): void {
     }
 
     if (state.victoryReward) {
-      if (!isRight && pointInRect(pt.x, pt.y, getVictoryModalRects().claimButton)) {
+      if (!isRight && pointInRect(pt.x, pt.y, getVictoryModalRects(activeLayout).claimButton)) {
         dispatchImmediate({ type: 'claim_victory_reward' });
       }
       return;
@@ -1310,7 +1581,7 @@ function bootstrap(): void {
 
     if (state.mode === 'victory') {
       if (isRight) return;
-      const vic = getRunVictoryLayout();
+      const vic = getRunVictoryLayout(activeLayout);
       if (pointInRect(pt.x, pt.y, vic.playAgainButton)) {
         dispatchImmediate({ type: 'restart_run', startMode: 'combat', peaceful: true });
       } else if (pointInRect(pt.x, pt.y, vic.hangarButton)) {
@@ -1321,7 +1592,7 @@ function bootstrap(): void {
 
     if (state.mode === 'defeat') {
       if (isRight) return;
-      const def = getDefeatModalRects();
+      const def = getDefeatModalRects(activeLayout);
       if (pointInRect(pt.x, pt.y, def.restartButton)) {
         dispatchImmediate({ type: 'restart_run', startMode: 'combat', peaceful: true });
       } else if (pointInRect(pt.x, pt.y, def.hangarButton)) {
@@ -1332,7 +1603,7 @@ function bootstrap(): void {
 
     if (state.mode === 'store') {
       if (isRight) return;
-      const storeLayout = getStoreModalLayout(state);
+      const storeLayout = getStoreModalLayout(state, activeLayout);
       if (pointInRect(pt.x, pt.y, storeLayout.leaveButton)) {
         dispatchImmediate({ type: 'open_sector_map' });
         return;
@@ -1365,7 +1636,7 @@ function bootstrap(): void {
       state.sectorIndex === 0 &&
       state.encounterIndex === 0
     ) {
-      const bLayout = getBeaconBriefingLayout();
+      const bLayout = getBeaconBriefingLayout(activeLayout);
       if (pointInRect(pt.x, pt.y, bLayout.jumpButton)) {
         dispatchImmediate({ type: 'open_sector_map' });
         return;
@@ -1392,14 +1663,14 @@ function bootstrap(): void {
     }
 
     // 4B. Prism quick Room Lockdown banner button inside player pane
-    const lockRect = getPrismLockdownBannerRect(state);
+    const lockRect = getPrismLockdownBannerRect(state, activeLayout);
     if (!isRight && lockRect && pointInRect(pt.x, pt.y, lockRect)) {
       triggerSelectedPrismLockdown();
       return;
     }
 
     // 5. Left crew rail (Save/Recall + Crew Cards across both ships + Prism inline LCK trigger)
-    const stBtns = getCrewStationButtonRects();
+    const stBtns = getCrewStationButtonRects(activeLayout);
     if (!isRight && pointInRect(pt.x, pt.y, stBtns.save)) {
       dispatchImmediate({ type: 'save_battle_stations' });
       return;
@@ -1408,7 +1679,7 @@ function bootstrap(): void {
       dispatchImmediate({ type: 'recall_battle_stations' });
       return;
     }
-    for (const card of getCrewCardRects(state)) {
+    for (const card of getCrewCardRects(state, activeLayout)) {
       if (card.abilityRect && !isRight && pointInRect(pt.x, pt.y, card.abilityRect)) {
         dispatchImmediate({ type: 'activate_crew_ability', crewId: card.crewId });
         return;
@@ -1423,7 +1694,7 @@ function bootstrap(): void {
     }
 
     // 6. Bottom active system power columns & tactical activation chips
-    for (const col of getActiveSystemColumnRects(state.player)) {
+    for (const col of getActiveSystemColumnRects(state.player, activeLayout)) {
       if (col.secondaryActionRect && !isRight && pointInRect(pt.x, pt.y, col.secondaryActionRect) && col.systemId === 'teleporter') {
         dispatchImmediate({ type: 'set_target_mode', mode: 'teleporter_recall' });
         return;
@@ -1447,7 +1718,7 @@ function bootstrap(): void {
     }
 
     // 7. Bottom weapon tray (`Ctrl+Click` autofire, `Shift+Click` Volley-Sync, RMB depower, LMB arm)
-    const wTray = getWeaponTrayRects();
+    const wTray = getWeaponTrayRects(activeLayout);
     for (let i = 0; i < wTray.slots.length; i += 1) {
       const slotRect = wTray.slots[i]!;
       if (!pointInRect(pt.x, pt.y, slotRect)) continue;
@@ -1479,7 +1750,7 @@ function bootstrap(): void {
 
     // 7B. Bottom Drone Control slots (LMB toggle power/deploy, RMB depower)
     if (state.player.systems.some((s) => s.id === 'drones') || state.player.drones.length > 0) {
-      const dRects = getDroneTrayRects();
+      const dRects = getDroneTrayRects(activeLayout);
       for (let i = 0; i < dRects.length; i += 1) {
         if (!pointInRect(pt.x, pt.y, dRects[i]!)) continue;
         const slot = state.player.drones[i];
@@ -1490,12 +1761,12 @@ function bootstrap(): void {
     }
 
     // 8. Subsystems airlock open/close buttons & Backup Battery trigger
-    const batRect = getBatteryButtonRect(state.player);
+    const batRect = getBatteryButtonRect(state.player, activeLayout);
     if (!isRight && batRect && pointInRect(pt.x, pt.y, batRect)) {
       dispatchImmediate({ type: 'activate_battery' });
       return;
     }
-    const airBtns = getAirlockControlRects();
+    const airBtns = getAirlockControlRects(activeLayout);
     if (!isRight && pointInRect(pt.x, pt.y, airBtns.openAll)) {
       dispatchImmediate({ type: 'set_all_doors', open: true, includeAirlocks: true });
       return;
@@ -1505,17 +1776,19 @@ function bootstrap(): void {
       return;
     }
 
+    const shifts = computeViewportShipShifts(activeLayout, state.isBossEncounter);
+
     // 8B. Active tactical target mode resolution (Teleporter Send/Recall, Hacking Pod, Mind Control)
     if (!isRight && state.activeTargetMode !== 'none') {
       if (state.activeTargetMode === 'mind_control') {
-        const targetCrewId = hitTestMindControlTarget(state, pt.x, pt.y);
+        const targetCrewId = hitTestMindControlTarget(state, pt.x, pt.y, activeLayout);
         if (targetCrewId) {
           dispatchImmediate({ type: 'activate_mind_control', targetCrewId });
         }
         return;
       }
       if (state.enemy) {
-        const enemyRoomId = hitTestRoom(state.enemy, pt.x, pt.y);
+        const enemyRoomId = hitTestRoom(state.enemy, pt.x, pt.y, shifts.enemy);
         if (enemyRoomId !== null) {
           if (state.activeTargetMode === 'teleporter_send') {
             dispatchImmediate({ type: 'activate_teleporter', mode: 'send', sourceRoomId: -1, targetRoomId: enemyRoomId });
@@ -1531,7 +1804,7 @@ function bootstrap(): void {
 
     // 9. Enemy room targeting & player boarder selection/movement on hostile deck
     if (state.enemy) {
-      const enemyRoomId = hitTestRoom(state.enemy, pt.x, pt.y);
+      const enemyRoomId = hitTestRoom(state.enemy, pt.x, pt.y, shifts.enemy);
       if (isRight && enemyRoomId !== null && state.selectedCrewIds.length > 0) {
         const selectedBoarders = state.selectedCrewIds.filter((id) =>
           state.enemy!.crew.some((c) => c.id === id && c.owner === 'player' && c.hp > 0),
@@ -1542,7 +1815,7 @@ function bootstrap(): void {
         }
       }
       if (!isRight && state.selectedWeaponSlot === null) {
-        const boarderId = hitTestPlayerCrewOnDeck(state.enemy, pt.x, pt.y);
+        const boarderId = hitTestPlayerCrewOnDeck(state.enemy, pt.x, pt.y, shifts.enemy);
         if (boarderId) {
           const nextIds = ev.shiftKey
             ? Array.from(new Set([...state.selectedCrewIds, boarderId]))
@@ -1573,7 +1846,7 @@ function bootstrap(): void {
 
     // 10. Player door toggles (LMB click when not aiming a weapon)
     if (!isRight && state.selectedWeaponSlot === null) {
-      const doorId = hitTestDoor(state.player, pt.x, pt.y);
+      const doorId = hitTestDoor(state.player, pt.x, pt.y, shifts.player);
       if (doorId !== null) {
         dispatchImmediate({ type: 'toggle_door', doorId });
         return;
@@ -1581,9 +1854,9 @@ function bootstrap(): void {
     }
 
     // 11. Player crew click/drag & move orders
-    const playerRoomId = hitTestRoom(state.player, pt.x, pt.y);
+    const playerRoomId = hitTestRoom(state.player, pt.x, pt.y, shifts.player);
     if (!isRight) {
-      const crewId = hitTestPlayerCrewOnDeck(state.player, pt.x, pt.y);
+      const crewId = hitTestPlayerCrewOnDeck(state.player, pt.x, pt.y, shifts.player);
       if (crewId) {
         const nextIds = ev.shiftKey
           ? Array.from(new Set([...state.selectedCrewIds, crewId]))
@@ -1603,22 +1876,23 @@ function bootstrap(): void {
 
   const handlePointerUp = (clientX: number, clientY: number): void => {
     const pt = clientToLogical(clientX, clientY);
+    const shifts = computeViewportShipShifts(activeLayout, state.isBossEncounter);
     if (draggingCrewIds.length > 0) {
-      const dropRoom = hitTestRoom(state.player, pt.x, pt.y);
+      const dropRoom = hitTestRoom(state.player, pt.x, pt.y, shifts.player);
       if (dropRoom !== null) {
         dispatchImmediate({ type: 'order_crew_move', crewIds: draggingCrewIds, targetRoomId: dropRoom });
       }
     }
     if (beamDragStart && state.enemy && state.selectedWeaponSlot !== null) {
-      const startRoom = hitTestRoom(state.enemy, beamDragStart.x, beamDragStart.y);
+      const startRoom = hitTestRoom(state.enemy, beamDragStart.x, beamDragStart.y, shifts.enemy);
       if (startRoom !== null) {
         const draggedFar = Math.hypot(pt.x - beamDragStart.x, pt.y - beamDragStart.y) >= 8;
         dispatchImmediate({
           type: 'target_weapon',
           slotIndex: state.selectedWeaponSlot,
           roomId: startRoom,
-          point: draggedFar ? beamDragStart : undefined,
-          beamEnd: draggedFar ? pt : undefined,
+          point: draggedFar ? { x: beamDragStart.x - shifts.enemy.x, y: beamDragStart.y - shifts.enemy.y } : undefined,
+          beamEnd: draggedFar ? { x: pt.x - shifts.enemy.x, y: pt.y - shifts.enemy.y } : undefined,
         });
       }
     }
@@ -1647,10 +1921,24 @@ function bootstrap(): void {
       }
       return;
     }
+    if (ev.key.toLowerCase() === 'o' && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+      if (!ev.repeat && !state.playtest.visible) {
+        ev.preventDefault();
+        toggleSettingsModal();
+      }
+      return;
+    }
     if (ev.key === '?' || ev.key === 'F1') {
       ev.preventDefault();
       if (!state.playtest.visible) {
         toggleHelpModal();
+      }
+      return;
+    }
+    if (settingsOpen) {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        toggleSettingsModal();
       }
       return;
     }
@@ -1847,9 +2135,9 @@ function bootstrap(): void {
   });
 
   const render = (alpha: number): void => {
-    // Preserve full continuous sub-tick alpha inside [0, 1] while sprites quantize strictly to 640x360
+    // Preserve full continuous sub-tick alpha inside [0, 1] while sprites quantize strictly to 1x logical grid
     lastAlpha = interpolateCoord(0, 1, alpha);
-    lastRenderSample = sampleInterpolatedRenderState(state, lastAlpha);
+    lastRenderSample = sampleInterpolatedRenderState(state, lastAlpha, activeLayout);
     renderGameFrame(ctx, state, getUiState(), lastAlpha);
     renderFrameCount += 1;
     uiDirty = false;
@@ -1870,6 +2158,10 @@ function bootstrap(): void {
       cssWidth: currentScale.cssWidth,
       cssHeight: currentScale.cssHeight,
       integerScale: currentScale.scale,
+      scaleMode: videoSettings.scaleMode,
+      viewportPreset: videoSettings.viewportPreset,
+      showPerfBadge: videoSettings.showPerfBadge,
+      video: videoSettings,
       hiScale: DISPLAY_CONTRACT.hiScale,
       fpsCap,
       lastAlpha,
@@ -1879,6 +2171,7 @@ function bootstrap(): void {
       transition: transitions.getRenderState(),
       tutorial,
       helpOpen,
+      settingsOpen,
       briefingVisible,
       hoverTooltip: currentTooltip,
     }),
@@ -1888,6 +2181,14 @@ function bootstrap(): void {
     },
     setFpsCap: (cap: FpsCapOption) => {
       setFpsCap(cap);
+      render(state.paused ? 1 : accumulator / SIM_CLOCK.fixedDtSec);
+    },
+    setVideoSettings: (patch: Partial<VideoSettings>) => {
+      setVideoSettings(patch);
+      render(state.paused ? 1 : accumulator / SIM_CLOCK.fixedDtSec);
+    },
+    toggleSettingsModal: () => {
+      toggleSettingsModal();
       render(state.paused ? 1 : accumulator / SIM_CLOCK.fixedDtSec);
     },
     setTransitionHooks: (hooks: AudioTransitionHooks) => {
@@ -1987,8 +2288,8 @@ function bootstrap(): void {
     // Suppress idle gamepad resting axis drift; only nudge cursor on intentional movement
     const padMove = filterGamepadMove(guard, readConnectedGamepads());
     if (padMove.active && (padMove.dx !== 0 || padMove.dy !== 0) && !state.playtest.visible) {
-      guard.pointerX = Math.max(0, Math.min(DISPLAY_CONTRACT.logicalWidth - 1, Math.round(guard.pointerX + padMove.dx * 220 * rawDelta)));
-      guard.pointerY = Math.max(0, Math.min(DISPLAY_CONTRACT.logicalHeight - 1, Math.round(guard.pointerY + padMove.dy * 220 * rawDelta)));
+      guard.pointerX = Math.max(0, Math.min(activeLayout.viewport.w - 1, Math.round(guard.pointerX + padMove.dx * 220 * rawDelta)));
+      guard.pointerY = Math.max(0, Math.min(activeLayout.viewport.h - 1, Math.round(guard.pointerY + padMove.dy * 220 * rawDelta)));
       guard.pointerInside = true;
       refreshHoverTargets();
       uiDirty = true;

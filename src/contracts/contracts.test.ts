@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
   BOARDING_INVARIANTS,
+  CLASSIC_HUD_LAYOUT,
   CONSUMABLE_PRICES,
   CORE_WEAPON_ARCHETYPES,
   CREW_SKILL_XP_THRESHOLDS,
+  DEFAULT_VIEWPORT_PRESET,
   DISPLAY_CONTRACT,
   ENGINE_DODGE_PCT_BY_POWER,
   FLAGSHIP_SPEC,
@@ -19,8 +21,15 @@ import {
   SYSTEM_IDS,
   SYSTEM_PARITY_TABLE,
   VANGUARD_A_BLUEPRINT,
+  VIEWPORT_PRESETS,
+  WIDE_HUD_LAYOUT,
+  computeDisplayScale,
+  computeHudLayout,
   computeIntegerScale,
+  computeViewportShipShifts,
+  getHudLayoutForPreset,
   interpolateCoord,
+  isAllowedViewport,
   matchBlueOption,
   type BlueOptionQuerySubject,
   type PixelRect,
@@ -41,9 +50,14 @@ function rectInside(inner: PixelRect, outer: PixelRect): boolean {
 }
 
 describe('Display & Native 1x Pixel Invariants', () => {
-  it('locks logical FBO permanently at 640x360 hiScale=1 with integer 24x24 tiles', () => {
-    expect(DISPLAY_CONTRACT.logicalWidth).toBe(640);
-    expect(DISPLAY_CONTRACT.logicalHeight).toBe(360);
+  it('locks logical FBO to legal 1x presets (768x432 default, 640x360 classic), hiScale=1, and rejects 1280x720', () => {
+    expect(DEFAULT_VIEWPORT_PRESET).toBe('wide');
+    expect(DISPLAY_CONTRACT.logicalWidth).toBe(768);
+    expect(DISPLAY_CONTRACT.logicalHeight).toBe(432);
+    expect(DISPLAY_CONTRACT.classicWidth).toBe(640);
+    expect(DISPLAY_CONTRACT.classicHeight).toBe(360);
+    expect(DISPLAY_CONTRACT.backdropWidth).toBe(640);
+    expect(DISPLAY_CONTRACT.backdropHeight).toBe(360);
     expect(DISPLAY_CONTRACT.hiScale).toBe(1);
     expect(DISPLAY_CONTRACT.imageSmoothingEnabled).toBe(false);
     expect(DISPLAY_CONTRACT.allowFractionalSpriteScale).toBe(false);
@@ -51,71 +65,127 @@ describe('Display & Native 1x Pixel Invariants', () => {
     expect(DISPLAY_CONTRACT.deckTilePx).toBe(24);
     expect(DISPLAY_CONTRACT.crewSlotPx).toEqual({ width: 20, height: 24 });
     expect(DISPLAY_CONTRACT.hudOutlinePx).toBe(2);
+
+    // Strictly allows 768x432 and 640x360; strictly rejects 1280x720 or arbitrary sizes
+    expect(isAllowedViewport(768, 432)).toBe(true);
+    expect(isAllowedViewport(640, 360)).toBe(true);
+    expect(isAllowedViewport(1280, 720)).toBe(false);
+    expect(isAllowedViewport(1920, 1080)).toBe(false);
+    expect(isAllowedViewport(800, 450)).toBe(false);
+    expect(VIEWPORT_PRESETS.wide).toMatchObject({ logicalWidth: 768, logicalHeight: 432 });
+    expect(VIEWPORT_PRESETS.classic).toMatchObject({ logicalWidth: 640, logicalHeight: 360 });
   });
 
-  it('computes clamped integer display scale in 1x..6x', () => {
-    expect(computeIntegerScale(320, 180)).toEqual({ scale: 1, cssWidth: 640, cssHeight: 360 });
-    expect(computeIntegerScale(1279, 719)).toEqual({ scale: 1, cssWidth: 640, cssHeight: 360 });
-    expect(computeIntegerScale(1280, 720)).toEqual({ scale: 2, cssWidth: 1280, cssHeight: 720 });
-    expect(computeIntegerScale(1920, 1080)).toEqual({ scale: 3, cssWidth: 1920, cssHeight: 1080 });
-    expect(computeIntegerScale(2560, 1440)).toEqual({ scale: 4, cssWidth: 2560, cssHeight: 1440 });
-    expect(computeIntegerScale(5120, 2880)).toEqual({ scale: 6, cssWidth: 3840, cssHeight: 2160 });
+  it('computes clamped integer display scale in 1x..6x and pixel-sharp 16:9 fit scale for both presets', () => {
+    // Classic 640x360 integer ladder
+    expect(computeIntegerScale(320, 180, 640, 360)).toEqual({ scale: 1, cssWidth: 640, cssHeight: 360 });
+    expect(computeIntegerScale(1279, 719, 640, 360)).toEqual({ scale: 1, cssWidth: 640, cssHeight: 360 });
+    expect(computeIntegerScale(1280, 720, 640, 360)).toEqual({ scale: 2, cssWidth: 1280, cssHeight: 720 });
+    expect(computeIntegerScale(1920, 1080, 640, 360)).toEqual({ scale: 3, cssWidth: 1920, cssHeight: 1080 });
+    expect(computeIntegerScale(2560, 1440, 640, 360)).toEqual({ scale: 4, cssWidth: 2560, cssHeight: 1440 });
+    expect(computeIntegerScale(5120, 2880, 640, 360)).toEqual({ scale: 6, cssWidth: 3840, cssHeight: 2160 });
+
+    // Wide 768x432 default integer ladder
+    expect(computeIntegerScale(768, 432)).toEqual({ scale: 1, cssWidth: 768, cssHeight: 432 });
+    expect(computeIntegerScale(1280, 720)).toEqual({ scale: 1, cssWidth: 768, cssHeight: 432 });
+    expect(computeIntegerScale(1536, 864)).toEqual({ scale: 2, cssWidth: 1536, cssHeight: 864 });
+    expect(computeIntegerScale(2304, 1296)).toEqual({ scale: 3, cssWidth: 2304, cssHeight: 1296 });
+
+    // Pixel-sharp fit mode fills 16:9 cleanly without trapping the player in a 1x box
+    const fit1280 = computeDisplayScale(1280, 720, 768, 432, 'fit');
+    expect(fit1280.mode).toBe('fit');
+    expect(fit1280.cssWidth).toBe(1280);
+    expect(fit1280.cssHeight).toBe(720);
+
+    const int1280 = computeDisplayScale(1280, 720, 768, 432, 'integer');
+    expect(int1280).toEqual({ mode: 'integer', scale: 1, cssWidth: 768, cssHeight: 432, label: '1X' });
   });
 
-  it('partitions 640x360 HUD layout cleanly with integer coords and zero overlaps', () => {
-    const groups: readonly (readonly [PixelRect, readonly PixelRect[]])[] = [
-      [HUD_LAYOUT.viewport, [HUD_LAYOUT.topBar, HUD_LAYOUT.crewRail, HUD_LAYOUT.combatField, HUD_LAYOUT.bottomBar]],
-      [HUD_LAYOUT.topBar, Object.values(HUD_LAYOUT.topSections)],
-      [HUD_LAYOUT.bottomBar, Object.values(HUD_LAYOUT.bottomSections)],
-      [
-        HUD_LAYOUT.combatField,
-        [
-          HUD_LAYOUT.combatModes.standard.playerPane,
-          HUD_LAYOUT.combatModes.standard.transitGutter,
-          HUD_LAYOUT.combatModes.standard.enemyHeader,
-          HUD_LAYOUT.combatModes.standard.enemyPane,
-        ],
-      ],
-      [
-        HUD_LAYOUT.combatField,
-        [
-          HUD_LAYOUT.combatModes.boss.playerPane,
-          HUD_LAYOUT.combatModes.boss.transitGutter,
-          HUD_LAYOUT.combatModes.boss.enemyHeader,
-          HUD_LAYOUT.combatModes.boss.enemyPane,
-        ],
-      ],
+  it('partitions both 768x432 Wide and 640x360 Classic HUD layouts cleanly with integer coords and zero overlaps', () => {
+    const layouts = [
+      computeHudLayout(768, 432),
+      computeHudLayout(640, 360),
+      getHudLayoutForPreset('wide'),
+      getHudLayoutForPreset('classic'),
+      WIDE_HUD_LAYOUT,
+      CLASSIC_HUD_LAYOUT,
     ];
+    for (const layout of layouts) {
+      const groups: readonly (readonly [PixelRect, readonly PixelRect[]])[] = [
+        [layout.viewport, [layout.topBar, layout.crewRail, layout.combatField, layout.bottomBar]],
+        [layout.topBar, Object.values(layout.topSections)],
+        [layout.bottomBar, Object.values(layout.bottomSections)],
+        [
+          layout.combatField,
+          [
+            layout.combatModes.standard.playerPane,
+            layout.combatModes.standard.transitGutter,
+            layout.combatModes.standard.enemyHeader,
+            layout.combatModes.standard.enemyPane,
+          ],
+        ],
+        [
+          layout.combatField,
+          [
+            layout.combatModes.boss.playerPane,
+            layout.combatModes.boss.transitGutter,
+            layout.combatModes.boss.enemyHeader,
+            layout.combatModes.boss.enemyPane,
+          ],
+        ],
+      ];
 
-    for (const [parent, children] of groups) {
-      for (let i = 0; i < children.length; i += 1) {
-        const a = children[i]!;
-        expect(Number.isInteger(a.x) && Number.isInteger(a.y) && Number.isInteger(a.w) && Number.isInteger(a.h)).toBe(true);
-        expect(rectInside(a, parent)).toBe(true);
-        for (let j = i + 1; j < children.length; j += 1) {
-          expect(rectsOverlap(a, children[j]!)).toBe(false);
+      for (const [parent, children] of groups) {
+        for (let i = 0; i < children.length; i += 1) {
+          const a = children[i]!;
+          expect(Number.isInteger(a.x) && Number.isInteger(a.y) && Number.isInteger(a.w) && Number.isInteger(a.h)).toBe(true);
+          expect(rectInside(a, parent)).toBe(true);
+          for (let j = i + 1; j < children.length; j += 1) {
+            expect(rectsOverlap(a, children[j]!)).toBe(false);
+          }
         }
       }
+
+      const m = layout.crewSlotMetrics;
+      const lastBottom = m.startY + (m.maxVisible - 1) * (m.h + m.gapY) + m.h;
+      expect(lastBottom).toBeLessThanOrEqual(layout.crewRail.y + layout.crewRail.h);
+
+      const stdShift = computeViewportShipShifts(layout, false);
+      const bossShift = computeViewportShipShifts(layout, true);
+      expect(Number.isInteger(stdShift.player.x) && Number.isInteger(stdShift.player.y)).toBe(true);
+      expect(Number.isInteger(stdShift.enemy.x) && Number.isInteger(stdShift.enemy.y)).toBe(true);
+      expect(Number.isInteger(bossShift.player.x) && Number.isInteger(bossShift.player.y)).toBe(true);
+      expect(Number.isInteger(bossShift.enemy.x) && Number.isInteger(bossShift.enemy.y)).toBe(true);
     }
 
-    const m = HUD_LAYOUT.crewSlotMetrics;
-    const lastBottom = m.startY + (m.maxVisible - 1) * (m.h + m.gapY) + m.h;
-    expect(lastBottom).toBeLessThanOrEqual(HUD_LAYOUT.crewRail.y + HUD_LAYOUT.crewRail.h);
+    // Classic shifts are strictly zero (canonical sim coordinates)
+    expect(computeViewportShipShifts(CLASSIC_HUD_LAYOUT, false)).toEqual({
+      player: { x: 0, y: 0 },
+      enemy: { x: 0, y: 0 },
+      mapOffset: { x: 0, y: 0 },
+    });
+    expect(computeViewportShipShifts(CLASSIC_HUD_LAYOUT, true)).toEqual({
+      player: { x: 0, y: 0 },
+      enemy: { x: 0, y: 0 },
+      mapOffset: { x: 0, y: 0 },
+    });
   });
 
-  it('fits max player, enemy, and flagship room grids at native 24x24 without downscaling', () => {
+  it('fits max player, enemy, and flagship room grids at native 24x24 without downscaling in both presets', () => {
     const t = DISPLAY_CONTRACT.deckTilePx;
-    const std = HUD_LAYOUT.combatModes.standard;
-    const boss = HUD_LAYOUT.combatModes.boss;
+    for (const layout of [WIDE_HUD_LAYOUT, CLASSIC_HUD_LAYOUT]) {
+      const std = layout.combatModes.standard;
+      const boss = layout.combatModes.boss;
 
-    expect(MAX_GRID_SPANS.player.cols * t).toBeLessThanOrEqual(std.playerPane.w);
-    expect(MAX_GRID_SPANS.player.rows * t).toBeLessThanOrEqual(std.playerPane.h);
-    expect(MAX_GRID_SPANS.player.cols * t).toBeLessThanOrEqual(boss.playerPane.w);
-    expect(MAX_GRID_SPANS.player.rows * t).toBeLessThanOrEqual(boss.playerPane.h);
-    expect(MAX_GRID_SPANS.enemy.cols * t).toBeLessThanOrEqual(std.enemyPane.w);
-    expect(MAX_GRID_SPANS.enemy.rows * t).toBeLessThanOrEqual(std.enemyPane.h);
-    expect(MAX_GRID_SPANS.boss.cols * t).toBeLessThanOrEqual(boss.enemyPane.w);
-    expect(MAX_GRID_SPANS.boss.rows * t).toBeLessThanOrEqual(boss.enemyPane.h);
+      expect(MAX_GRID_SPANS.player.cols * t).toBeLessThanOrEqual(std.playerPane.w);
+      expect(MAX_GRID_SPANS.player.rows * t).toBeLessThanOrEqual(std.playerPane.h);
+      expect(MAX_GRID_SPANS.player.cols * t).toBeLessThanOrEqual(boss.playerPane.w);
+      expect(MAX_GRID_SPANS.player.rows * t).toBeLessThanOrEqual(boss.playerPane.h);
+      expect(MAX_GRID_SPANS.enemy.cols * t).toBeLessThanOrEqual(std.enemyPane.w);
+      expect(MAX_GRID_SPANS.enemy.rows * t).toBeLessThanOrEqual(std.enemyPane.h);
+      expect(MAX_GRID_SPANS.boss.cols * t).toBeLessThanOrEqual(boss.enemyPane.w);
+      expect(MAX_GRID_SPANS.boss.rows * t).toBeLessThanOrEqual(boss.enemyPane.h);
+    }
   });
 });
 
@@ -275,8 +345,8 @@ describe('Starter Hull Blueprint & Frozen 1x Sprite Slot Contracts', () => {
       expect(slot.anchorY).toBeLessThanOrEqual(slot.frameHeight);
 
       if (slot.category === 'backdrop') {
-        expect(slot.frameWidth * slot.integerScale).toBe(DISPLAY_CONTRACT.logicalWidth);
-        expect(slot.frameHeight * slot.integerScale).toBe(DISPLAY_CONTRACT.logicalHeight);
+        expect(slot.frameWidth * slot.integerScale).toBe(DISPLAY_CONTRACT.backdropWidth);
+        expect(slot.frameHeight * slot.integerScale).toBe(DISPLAY_CONTRACT.backdropHeight);
       } else {
         expect(slot.integerScale).toBe(1);
       }

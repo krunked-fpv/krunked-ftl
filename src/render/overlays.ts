@@ -8,7 +8,10 @@
 
 import type { HullBreakupSnapshot, TransitionRenderState } from '../app/transitions';
 import type { TutorialViewState } from '../app/tutorial';
+import type { VideoSettings } from '../app/videoSettings';
 import { drawSprite1x, hasSprite } from '../assets/atlasLoader';
+import type { AudioHudState } from '../audio/gameAudio';
+import { channelPercent, isChannelMuted } from '../audio/settings';
 import {
   DISPLAY_CONTRACT,
   HUD_LAYOUT,
@@ -16,8 +19,12 @@ import {
   REACTOR_SPEC,
   SPECIES_SPECS,
   SYSTEM_PARITY_TABLE,
+  computeViewportShipShifts,
   type CrewSkillId,
+  type FpsCapOption,
+  type HudLayoutSpec,
   type PixelRect,
+  type Point2,
   type SystemId,
 } from '../contracts';
 import {
@@ -36,6 +43,7 @@ import {
   getCrewCardRects,
   getHelpModalLayout,
   getJumpButtonRect,
+  getSettingsModalLayout,
   getShipUpgradeModalLayout,
   getSpeedChipRects,
   getTitleScreenLayout,
@@ -46,7 +54,16 @@ import {
   type ShipUpgradeTabId,
 } from './hitTest';
 import { drawThrusterFlicker } from './honeyVfx';
-import { drawPixelText, drawPixelTextOutlined, measurePixelText } from './pixelFont';
+import {
+  PIXEL_FONT_HEIGHT,
+  PIXEL_FONT_TRACKING,
+  drawPixelText,
+  drawPixelTextOutlined,
+  getPixelGlyph,
+  measurePixelText,
+  truncatePixelText,
+  wrapPixelText,
+} from './pixelFont';
 
 const CREW_SKILL_SHORT: readonly (readonly [CrewSkillId, string])[] = [
   ['piloting', 'PLT'],
@@ -74,18 +91,6 @@ const SYSTEM_ICON_INDEX: Readonly<Record<SystemId, number>> = {
   doors: 13,
   sensors: 14,
   backup_battery: 15,
-};
-
-const TITLE_GLYPHS: Readonly<Record<string, readonly [number, number, number, number, number]>> = {
-  I: [0b111, 0b010, 0b010, 0b010, 0b111],
-  R: [0b110, 0b101, 0b110, 0b101, 0b101],
-  O: [0b010, 0b101, 0b101, 0b101, 0b010],
-  N: [0b110, 0b101, 0b101, 0b101, 0b101],
-  V: [0b101, 0b101, 0b101, 0b101, 0b010],
-  E: [0b111, 0b100, 0b110, 0b100, 0b111],
-  C: [0b011, 0b100, 0b100, 0b100, 0b011],
-  T: [0b111, 0b010, 0b010, 0b010, 0b010],
-  ' ': [0b000, 0b000, 0b000, 0b000, 0b000],
 };
 
 function hashU32(n: number): number {
@@ -155,68 +160,57 @@ function drawCentered(ctx: CanvasRenderingContext2D, text: string, rect: PixelRe
   drawPixelText(ctx, text, tx, ty, color, shadow);
 }
 
-function wrapText(text: string, maxChars: number): readonly string[] {
-  const words = text.toUpperCase().split(/\s+/).filter(Boolean);
-  const out: string[] = [];
-  let cur = '';
-  for (const w of words) {
-    const candidate = cur.length === 0 ? w : `${cur} ${w}`;
-    if (candidate.length <= maxChars) {
-      cur = candidate;
-    } else {
-      if (cur.length > 0) out.push(cur);
-      cur = w;
-    }
-  }
-  if (cur.length > 0) out.push(cur);
-  return out;
-}
-
 function drawScaledWordmark(ctx: CanvasRenderingContext2D, text: string, centerX: number, topY: number, scale: number): void {
-  const totalW = (text.length * 4 - 1) * scale;
-  const startX = Math.floor(centerX - totalW / 2);
   const upper = text.toUpperCase();
+  const baseW = measurePixelText(upper);
+  const totalW = baseW * scale;
+  const startX = Math.floor(centerX - totalW / 2);
 
   // Thick integer pixel ink outline + hard offset drop shadow
   ctx.fillStyle = PALETTE.ink;
+  let cursor = startX;
   for (let i = 0; i < upper.length; i += 1) {
-    const rows = TITLE_GLYPHS[upper.charAt(i)];
-    if (!rows) continue;
-    const gx = startX + i * 4 * scale;
-    for (let r = 0; r < 5; r += 1) {
-      const mask = rows[r] ?? 0;
-      for (let c = 0; c < 3; c += 1) {
-        if ((mask & (0b100 >> c)) === 0) continue;
-        const px = gx + c * scale;
+    const glyph = getPixelGlyph(upper.charAt(i));
+    if (!glyph) continue;
+    const topBit = 1 << (glyph.width - 1);
+    for (let r = 0; r < PIXEL_FONT_HEIGHT; r += 1) {
+      const mask = glyph.rows[r] ?? 0;
+      for (let c = 0; c < glyph.width; c += 1) {
+        if ((mask & (topBit >> c)) === 0) continue;
+        const px = cursor + c * scale;
         const py = topY + r * scale;
         ctx.fillRect(px - 2, py - 2, scale + 4, scale + 4);
-        ctx.fillRect(px, py + 4, scale, scale);
+        ctx.fillRect(px + 2, py + 4, scale, scale);
       }
     }
+    cursor += (glyph.width + PIXEL_FONT_TRACKING) * scale;
   }
 
   // Two-tone stepped metallic/ice pixel shading per glyph row
   const rowColors = ['#eef6ff', '#cfe4f7', '#9cc4e4', '#6f9ec4', '#507aa1'] as const;
+  cursor = startX;
   for (let i = 0; i < upper.length; i += 1) {
-    const rows = TITLE_GLYPHS[upper.charAt(i)];
-    if (!rows) continue;
-    const gx = startX + i * 4 * scale;
+    const glyph = getPixelGlyph(upper.charAt(i));
+    if (!glyph) continue;
+    const topBit = 1 << (glyph.width - 1);
     const isAccentWord = i >= 5;
-    for (let r = 0; r < 5; r += 1) {
-      const mask = rows[r] ?? 0;
-      ctx.fillStyle = isAccentWord && r <= 1 ? '#8be6ff' : isAccentWord && r === 2 ? PALETTE.shieldCyan : rowColors[r]!;
-      for (let c = 0; c < 3; c += 1) {
-        if ((mask & (0b100 >> c)) === 0) continue;
-        const px = gx + c * scale;
+    for (let r = 0; r < PIXEL_FONT_HEIGHT; r += 1) {
+      const mask = glyph.rows[r] ?? 0;
+      const baseCol = isAccentWord && r <= 1 ? '#8be6ff' : isAccentWord && r === 2 ? PALETTE.shieldCyan : rowColors[r]!;
+      ctx.fillStyle = baseCol;
+      for (let c = 0; c < glyph.width; c += 1) {
+        if ((mask & (topBit >> c)) === 0) continue;
+        const px = cursor + c * scale;
         const py = topY + r * scale;
         ctx.fillRect(px, py, scale, scale);
         if (r === 0) {
           ctx.fillStyle = '#ffffff';
           ctx.fillRect(px, py, scale, 1);
-          ctx.fillStyle = isAccentWord ? '#8be6ff' : rowColors[r]!;
+          ctx.fillStyle = baseCol;
         }
       }
     }
+    cursor += (glyph.width + PIXEL_FONT_TRACKING) * scale;
   }
 }
 
@@ -229,11 +223,14 @@ export function drawTitleScreen(
     readonly pointerY: number;
     readonly pointerInside: boolean;
     readonly tutorialEnabled: boolean;
+    readonly layout?: HudLayoutSpec;
   },
 ): void {
   const t = opts.visualTimeSec;
-  const W = DISPLAY_CONTRACT.logicalWidth;
-  const H = DISPLAY_CONTRACT.logicalHeight;
+  const hudLayout = opts.layout ?? HUD_LAYOUT;
+  const W = hudLayout.viewport.w;
+  const H = hudLayout.viewport.h;
+  const isWide = W >= 768;
 
   // Calm deep twilight tint band so wordmark & silhouette breathe cleanly
   ctx.fillStyle = 'rgba(6, 10, 18, 0.34)';
@@ -241,9 +238,9 @@ export function drawTitleScreen(
 
   // Three slow integer-stepped parallax star layers drifting serenely leftward
   const layers = [
-    { count: 44, speed: 3.5, colorA: '#4a5c78', colorB: '#7389ab', size: 1, seed: 101 },
-    { count: 24, speed: 7.5, colorA: '#8da6c8', colorB: '#c8dcf4', size: 1, seed: 202 },
-    { count: 8, speed: 12.0, colorA: '#a5e4ff', colorB: '#fff0cc', size: 2, seed: 303 },
+    { count: isWide ? 56 : 44, speed: 3.5, colorA: '#4a5c78', colorB: '#7389ab', size: 1, seed: 101 },
+    { count: isWide ? 32 : 24, speed: 7.5, colorA: '#8da6c8', colorB: '#c8dcf4', size: 1, seed: 202 },
+    { count: isWide ? 10 : 8, speed: 12.0, colorA: '#a5e4ff', colorB: '#fff0cc', size: 2, seed: 303 },
   ] as const;
   for (const layer of layers) {
     for (let i = 0; i < layer.count; i += 1) {
@@ -259,13 +256,14 @@ export function drawTitleScreen(
   }
 
   // Subtle horizontal horizon rule accent flanking the cruising ship lane
+  const shipBaseY = isWide ? 174 : 144;
   ctx.fillStyle = 'rgba(73, 198, 242, 0.16)';
-  ctx.fillRect(36, 152, 118, 1);
-  ctx.fillRect(486, 152, 118, 1);
+  ctx.fillRect(36, shipBaseY, Math.floor(W / 2) - 202, 1);
+  ctx.fillRect(Math.floor(W / 2) + 166, shipBaseY, Math.floor(W / 2) - 202, 1);
 
   // Gently drifting Vanguard Mk.I silhouette (1x native sprite) with 3 nozzle-locked thruster plumes
   const shipX = Math.round(W / 2 + Math.sin(t * 0.28) * 10);
-  const shipY = Math.round(152 + Math.sin(t * 0.65) * 2);
+  const shipY = Math.round(shipBaseY + Math.sin(t * 0.65) * 2);
   const fakeTick = Math.floor(t * 36);
   const nozzlePairs: readonly (readonly [number, number])[] = [
     [shipX - 141, shipY - 56],
@@ -282,7 +280,6 @@ export function drawTitleScreen(
   if (hasSprite('hull_player_vanguard_a')) {
     drawSprite1x(ctx, 'hull_player_vanguard_a', shipX, shipY, { frame: 0 });
   } else {
-    // Graceful silhouette fallback if atlas is still decoding on first frame
     ctx.fillStyle = PALETTE.ironMid;
     ctx.fillRect(shipX - 88, shipY - 22, 176, 44);
     ctx.fillStyle = PALETTE.shieldCyan;
@@ -299,21 +296,25 @@ export function drawTitleScreen(
 
   // Crisp integer bitmap wordmark & mission tagline anchored clearly above the hull span
   const eyebrow = 'CONCORD DEEP-SPACE COMMAND';
-  drawPixelTextOutlined(ctx, eyebrow, Math.floor((W - measurePixelText(eyebrow)) / 2), 11, PALETTE.textBlueOption);
-  drawScaledWordmark(ctx, 'IRON VECTOR', W / 2, 21, 4);
+  drawPixelTextOutlined(ctx, eyebrow, Math.floor((W - measurePixelText(eyebrow)) / 2), isWide ? 14 : 10, PALETTE.textBlueOption);
+  drawScaledWordmark(ctx, 'IRON VECTOR', W / 2, isWide ? 26 : 20, isWide ? 5 : 4);
   const sub = 'DELIVER INTEL ACROSS 8 SECTORS TO THE CITADEL';
-  drawPixelTextOutlined(ctx, sub, Math.floor((W - measurePixelText(sub)) / 2), 51, PALETTE.textPrimary);
+  drawPixelTextOutlined(ctx, sub, Math.floor((W - measurePixelText(sub)) / 2), isWide ? 60 : 48, PALETTE.textPrimary);
 
   // Subtle decorative divider strip beneath title (clean deep-space gap above upper nacelle)
+  const divW = isWide ? 264 : 216;
+  const divX = Math.floor((W - divW) / 2);
+  const divY = isWide ? 70 : 57;
   ctx.fillStyle = PALETTE.ink;
-  ctx.fillRect(212, 60, 216, 3);
+  ctx.fillRect(divX, divY, divW, 3);
   ctx.fillStyle = PALETTE.shieldCyan;
-  ctx.fillRect(213, 61, 214, 1);
+  ctx.fillRect(divX + 1, divY + 1, divW - 2, 1);
 
   // Primary crisp 1x retro menu controls
-  const layout = getTitleScreenLayout();
+  const layout = getTitleScreenLayout(hudLayout);
   const hoverNew = opts.pointerInside && pointInRect(opts.pointerX, opts.pointerY, layout.newVoyageButton);
   const hoverTut = opts.pointerInside && pointInRect(opts.pointerX, opts.pointerY, layout.tutorialToggleButton);
+  const hoverOpt = opts.pointerInside && pointInRect(opts.pointerX, opts.pointerY, layout.settingsButton);
   const hoverCtrl = opts.pointerInside && pointInRect(opts.pointerX, opts.pointerY, layout.controlsButton);
   const pulseNew = Math.floor(t * 2.4) % 2 === 0;
 
@@ -340,8 +341,18 @@ export function drawTitleScreen(
     `TUTORIAL: ${opts.tutorialEnabled ? 'ON  (GUIDED)' : 'OFF (VETERAN)'}`,
     layout.tutorialToggleButton,
     opts.tutorialEnabled ? PALETTE.textBlueOption : PALETTE.textMuted,
-    false,
+    true,
   );
+
+  drawBtn(ctx, layout.settingsButton, {
+    fill: '#2a2f3d',
+    topEdge: PALETTE.autoFireGold,
+    bottomEdge: '#12161f',
+    hovered: hoverOpt,
+    shadowPx: 2,
+    outlinePx: 2,
+  });
+  drawCentered(ctx, 'SETTINGS  [O]', layout.settingsButton, PALETTE.autoFireGold, true);
 
   drawBtn(ctx, layout.controlsButton, {
     fill: PALETTE.ironMid,
@@ -351,11 +362,11 @@ export function drawTitleScreen(
     shadowPx: 2,
     outlinePx: 2,
   });
-  drawCentered(ctx, 'QUICK CONTROLS  [?]', layout.controlsButton, PALETTE.textPrimary, false);
+  drawCentered(ctx, 'QUICK CONTROLS  [?]', layout.controlsButton, PALETTE.textPrimary, true);
 
-  // Serene grounded footer note
-  const foot = 'SPACE PAUSES ANYTIME   //   HOVER ANY ICON FOR TIPS   //   1X 640X360';
-  drawPixelTextOutlined(ctx, foot, Math.floor((W - measurePixelText(foot)) / 2), 344, '#9ab0cf');
+  // Clean grounded footer hint (resolution/FPS corner stamp hidden by default; toggled in Settings)
+  const foot = 'SPACE PAUSES ANYTIME   //   HOVER ANY ICON FOR TIPS';
+  drawPixelTextOutlined(ctx, foot, Math.floor((W - measurePixelText(foot)) / 2), H - (isWide ? 22 : 16), '#a8bddb');
 }
 
 /** 2. Calm Sector 1 Beacon 0 Mission Briefing card nestled cleanly in the right monitor pane. */
@@ -367,9 +378,11 @@ export function drawBeaconBriefingCard(
     readonly pointerX: number;
     readonly pointerY: number;
     readonly pointerInside: boolean;
+    readonly layout?: HudLayoutSpec;
   },
 ): void {
-  const layout = getBeaconBriefingLayout();
+  const hudLayout = opts.layout ?? HUD_LAYOUT;
+  const layout = getBeaconBriefingLayout(hudLayout);
   const p = layout.panel;
   drawPanel(ctx, p, 'rgba(18, 25, 37, 0.94)', PALETTE.shieldCyan, PALETTE.ink);
 
@@ -382,21 +395,22 @@ export function drawBeaconBriefingCard(
   const tag = 'BEACON 0 // SAFE';
   drawPixelText(ctx, tag, p.x + p.w - measurePixelText(tag) - 10, p.y + 9, PALETTE.reactorGreen, false);
 
-  // Core directive
+  // Core directive (pixel-width wrapped for crisp readability in both 640 and 768)
+  const textMaxW = p.w - 24;
   let y = p.y + 31;
-  const mainLines = wrapText(
+  const mainLines = wrapPixelText(
     'DELIVER INTEL ACROSS 8 SECTORS TO THE CITADEL BEFORE THE PURSUIT FLEET CLOSES IN.',
-    50,
+    textMaxW,
   );
   for (const line of mainLines) {
-    drawPixelText(ctx, line, p.x + 12, y, PALETTE.textPrimary, false);
+    drawPixelText(ctx, line, p.x + 12, y, PALETTE.textPrimary, true);
     y += 9;
   }
 
   y += 6;
-  const calmLines = wrapText(
+  const calmLines = wrapPixelText(
     'NO HOSTILES ON SCANNERS. TAKE A BREATH TO CHECK POWER, POSITION CREW, AND HOVER ANY CONTROL FOR TIPS.',
-    50,
+    textMaxW,
   );
   for (const line of calmLines) {
     drawPixelText(ctx, line, p.x + 12, y, PALETTE.textMuted, false);
@@ -404,13 +418,24 @@ export function drawBeaconBriefingCard(
   }
 
   // Ship readiness ledger
-  const ledger: PixelRect = { x: p.x + 12, y: y + 8, w: p.w - 24, h: 48 };
+  const ledgerY = Math.min(layout.jumpButton.y - 58, y + 8);
+  const ledger: PixelRect = { x: p.x + 12, y: ledgerY, w: p.w - 24, h: 48 };
   drawPanel(ctx, ledger, '#111824', '#314257', PALETTE.ink);
   const hasShields = state.player.systems.some((s) => s.id === 'shields');
-  drawPixelText(ctx, `VESSEL:  ${state.player.displayName.toUpperCase()}`, ledger.x + 8, ledger.y + 8, PALETTE.textPrimary, false);
   drawPixelText(
     ctx,
-    `HULL: ${state.player.hull}/${state.player.maxHull}   SHD: ${hasShields ? `${state.player.shieldBubbles} BUBBLE` : 'CLOAK HULL'}`,
+    truncatePixelText(`VESSEL: ${state.player.displayName.toUpperCase()}`, ledger.w - 14),
+    ledger.x + 8,
+    ledger.y + 8,
+    PALETTE.textPrimary,
+    false,
+  );
+  drawPixelText(
+    ctx,
+    truncatePixelText(
+      `HULL: ${state.player.hull}/${state.player.maxHull}  SHD: ${hasShields ? `${state.player.shieldBubbles} BUBBLE` : 'CLOAK HULL'}`,
+      ledger.w - 14,
+    ),
     ledger.x + 8,
     ledger.y + 19,
     hasShields ? PALETTE.shieldCyan : '#4fd1a5',
@@ -418,7 +443,10 @@ export function drawBeaconBriefingCard(
   );
   drawPixelText(
     ctx,
-    `REACTOR: ${state.player.reactorFree} FREE / ${state.player.reactorTotal} TOTAL   SCRAP: ${state.scrap}`,
+    truncatePixelText(
+      `REACTOR: ${state.player.reactorFree}/${state.player.reactorTotal} FREE  SCR: ${state.scrap}`,
+      ledger.w - 14,
+    ),
     ledger.x + 8,
     ledger.y + 29,
     PALETTE.autoFireGold,
@@ -448,7 +476,7 @@ export function drawBeaconBriefingCard(
     shadowPx: 2,
     outlinePx: 1,
   });
-  drawCentered(ctx, 'SHIP UPGRADES [U]', layout.upgradeButton, PALETTE.autoFireGold, false);
+  drawCentered(ctx, 'SHIP REFIT [U]', layout.upgradeButton, PALETTE.autoFireGold, true);
 
   const hoverDismiss = opts.pointerInside && pointInRect(opts.pointerX, opts.pointerY, layout.dismissButton);
   drawBtn(ctx, layout.dismissButton, {
@@ -459,16 +487,21 @@ export function drawBeaconBriefingCard(
     shadowPx: 2,
     outlinePx: 1,
   });
-  drawCentered(ctx, 'DISMISS', layout.dismissButton, PALETTE.textMuted, false);
+  drawCentered(ctx, 'DISMISS', layout.dismissButton, PALETTE.textMuted, true);
 }
 
-function resolveTutorialHighlightRect(state: SimState, tutorial: TutorialViewState): PixelRect | null {
+function resolveTutorialHighlightRect(
+  state: SimState,
+  tutorial: TutorialViewState,
+  layout: HudLayoutSpec,
+): PixelRect | null {
+  const shifts = computeViewportShipShifts(layout, state.isBossEncounter);
   switch (tutorial.highlight) {
     case 'systems_panel':
-      return HUD_LAYOUT.bottomSections.systemsPanel;
+      return layout.bottomSections.systemsPanel;
     case 'crew_card': {
-      const first = getCrewCardRects(state)[0];
-      return first ? first.rect : HUD_LAYOUT.crewRail;
+      const first = getCrewCardRects(state, layout)[0];
+      return first ? first.rect : layout.crewRail;
     }
     case 'crew_dest_room': {
       const bp = getHullBlueprint(state.player.blueprintId);
@@ -477,18 +510,20 @@ function resolveTutorialHighlightRect(state: SimState, tutorial: TutorialViewSta
         bp.rooms.find((r) => r.systemId === 'sensors') ??
         bp.rooms.find((r) => r.systemId === 'doors') ??
         bp.rooms[0];
-      return room ? getRoomRectPx(state.player.originX, state.player.originY, room) : null;
+      return room ? getRoomRectPx(state.player.originX + shifts.player.x, state.player.originY + shifts.player.y, room) : null;
     }
     case 'jump_button':
-      return getJumpButtonRect();
+      return getJumpButtonRect(layout);
     case 'sector_beacon': {
       const cur = state.sectorMap.nodes.find((n) => n.id === state.sectorMap.currentBeaconId);
       const firstNeighborId = cur?.neighborIds[0];
       const node = firstNeighborId ? state.sectorMap.nodes.find((n) => n.id === firstNeighborId) : undefined;
-      return node ? { x: Math.round(node.x) - 12, y: Math.round(node.y) - 12, w: 24, h: 24 } : null;
+      return node
+        ? { x: Math.round(node.x + shifts.mapOffset.x) - 12, y: Math.round(node.y + shifts.mapOffset.y) - 12, w: 24, h: 24 }
+        : null;
     }
     case 'weapon_slot_0':
-      return getWeaponTrayRects().slots[0] ?? HUD_LAYOUT.bottomSections.weaponTray;
+      return getWeaponTrayRects(layout).slots[0] ?? layout.bottomSections.weaponTray;
     case 'enemy_target_room': {
       if (!state.enemy) return null;
       const bp = getHullBlueprint(state.enemy.blueprintId);
@@ -496,13 +531,13 @@ function resolveTutorialHighlightRect(state: SimState, tutorial: TutorialViewSta
         bp.rooms.find((r) => r.systemId === 'shields') ??
         bp.rooms.find((r) => r.systemId === 'weapons') ??
         bp.rooms[0];
-      return room ? getRoomRectPx(state.enemy.originX, state.enemy.originY, room) : null;
+      return room ? getRoomRectPx(state.enemy.originX + shifts.enemy.x, state.enemy.originY + shifts.enemy.y, room) : null;
     }
     case 'pause_button':
-      return getSpeedChipRects()[0]?.rect ?? HUD_LAYOUT.topSections.speedPanel;
+      return getSpeedChipRects(layout)[0]?.rect ?? layout.topSections.speedPanel;
     case 'airlocks_and_ship': {
-      const air = getAirlockControlRects().openAll;
-      const close = getAirlockControlRects().closeAll;
+      const air = getAirlockControlRects(layout).openAll;
+      const close = getAirlockControlRects(layout).closeAll;
       return { x: air.x - 1, y: air.y - 1, w: close.x + close.w - air.x + 2, h: air.h + 2 };
     }
     case 'none':
@@ -510,13 +545,19 @@ function resolveTutorialHighlightRect(state: SimState, tutorial: TutorialViewSta
   }
 }
 
-function drawGlowingHighlightBox(ctx: CanvasRenderingContext2D, r: PixelRect, visualTimeSec: number, color: string): void {
+function drawGlowingHighlightBox(
+  ctx: CanvasRenderingContext2D,
+  r: PixelRect,
+  visualTimeSec: number,
+  color: string,
+  layout: HudLayoutSpec,
+): void {
   const step = Math.floor(visualTimeSec * 4) % 4;
   const pad = step === 0 || step === 3 ? 2 : 3;
   const x = Math.max(1, r.x - pad);
   const y = Math.max(1, r.y - pad);
-  const w = Math.min(DISPLAY_CONTRACT.logicalWidth - x - 1, r.w + pad * 2);
-  const h = Math.min(DISPLAY_CONTRACT.logicalHeight - y - 1, r.h + pad * 2);
+  const w = Math.min(layout.viewport.w - x - 1, r.w + pad * 2);
+  const h = Math.min(layout.viewport.h - y - 1, r.h + pad * 2);
   const corner = Math.min(8, Math.floor(Math.min(w, h) / 2));
   const bright = step < 2;
 
@@ -554,33 +595,36 @@ export function drawTutorialOverlay(
     readonly pointerX: number;
     readonly pointerY: number;
     readonly pointerInside: boolean;
+    readonly layout?: HudLayoutSpec;
   },
 ): void {
+  const hudLayout = opts.layout ?? HUD_LAYOUT;
   const accent = tutorial.step === 4 ? PALETTE.autoFireGold : PALETTE.textBlueOption;
-  const targetRect = resolveTutorialHighlightRect(state, tutorial);
+  const targetRect = resolveTutorialHighlightRect(state, tutorial, hudLayout);
   if (targetRect) {
-    drawGlowingHighlightBox(ctx, targetRect, opts.visualTimeSec, accent);
+    drawGlowingHighlightBox(ctx, targetRect, opts.visualTimeSec, accent, hudLayout);
   }
   if (tutorial.highlight === 'airlocks_and_ship') {
-    drawGlowingHighlightBox(ctx, getTopBarShipButtonRect(), opts.visualTimeSec, PALETTE.autoFireGold);
+    drawGlowingHighlightBox(ctx, getTopBarShipButtonRect(hudLayout), opts.visualTimeSec, PALETTE.autoFireGold, hudLayout);
   }
 
-  const layout = getTutorialStripLayout(tutorial.placement);
+  const layout = getTutorialStripLayout(tutorial.placement, hudLayout);
   const p = layout.panel;
   drawPanel(ctx, p, 'rgba(14, 23, 36, 0.95)', accent, PALETTE.ink);
   ctx.fillStyle = accent;
   ctx.fillRect(p.x + 2, p.y + 2, 3, p.h - 4);
 
   if (tutorial.placement === 'below_map') {
-    const label = `GUIDE ${tutorial.step}/5: ${tutorial.body}`;
-    drawPixelText(ctx, label, p.x + 10, p.y + 8, PALETTE.textPrimary, false);
+    const maxW = layout.nextButton.x - (p.x + 14);
+    const label = truncatePixelText(`GUIDE ${tutorial.step}/5: ${tutorial.body}`, maxW);
+    drawPixelText(ctx, label, p.x + 10, p.y + 8, PALETTE.textPrimary, true);
   } else {
-    drawPixelText(ctx, `GUIDE ${tutorial.step}/5 // ${tutorial.title}`, p.x + 9, p.y + 5, accent, false);
+    drawPixelText(ctx, `GUIDE ${tutorial.step}/5 // ${tutorial.title}`, p.x + 9, p.y + 5, accent, true);
     ctx.fillStyle = '#24384e';
     ctx.fillRect(p.x + 8, p.y + 14, p.w - 14, 1);
-    const lines = wrapText(tutorial.body, 74).slice(0, 3);
+    const lines = wrapPixelText(tutorial.body, p.w - 18).slice(0, 2);
     lines.forEach((line, i) => {
-      drawPixelText(ctx, line, p.x + 9, p.y + 17 + i * 7, PALETTE.textPrimary, false);
+      drawPixelText(ctx, line, p.x + 9, p.y + 17 + i * 8, PALETTE.textPrimary, false);
     });
   }
 
@@ -616,15 +660,17 @@ export function drawShipUpgradeModal(
     readonly pointerInside: boolean;
     readonly modalOffsetY: number;
     readonly modalRevealT: number;
+    readonly layout?: HudLayoutSpec;
   },
 ): void {
-  const layout = getShipUpgradeModalLayout(state);
+  const hudLayout = opts.layout ?? HUD_LAYOUT;
+  const layout = getShipUpgradeModalLayout(state, hudLayout);
   const p = layout.panel;
   const inCombat = Boolean(state.enemy && state.enemy.hull > 0);
   const hasMicro = hasSprite('icons_hud_micro');
 
   ctx.fillStyle = `rgba(4, 7, 13, ${(0.62 * opts.modalRevealT).toFixed(2)})`;
-  ctx.fillRect(0, 0, DISPLAY_CONTRACT.logicalWidth, DISPLAY_CONTRACT.logicalHeight);
+  ctx.fillRect(0, 0, hudLayout.viewport.w, hudLayout.viewport.h);
 
   ctx.save();
   ctx.globalAlpha = Math.max(0.2, opts.modalRevealT);
@@ -883,13 +929,16 @@ export function drawQuickControlsModal(
     readonly pausedNotice: boolean;
     readonly modalOffsetY: number;
     readonly modalRevealT: number;
+    readonly layout?: HudLayoutSpec;
   },
 ): void {
-  const layout = getHelpModalLayout();
+  const hudLayout = opts.layout ?? HUD_LAYOUT;
+  const layout = getHelpModalLayout(hudLayout);
   const p = layout.panel;
+  const colW = Math.floor((p.w - 38) / 2);
 
   ctx.fillStyle = `rgba(3, 6, 12, ${(0.76 * opts.modalRevealT).toFixed(2)})`;
-  ctx.fillRect(0, 0, DISPLAY_CONTRACT.logicalWidth, DISPLAY_CONTRACT.logicalHeight);
+  ctx.fillRect(0, 0, hudLayout.viewport.w, hudLayout.viewport.h);
 
   ctx.save();
   ctx.globalAlpha = Math.max(0.2, opts.modalRevealT);
@@ -900,12 +949,16 @@ export function drawQuickControlsModal(
   ctx.fillRect(p.x + 3, p.y + 3, p.w - 6, 20);
   drawPixelText(ctx, 'IRON VECTOR // QUICK CONTROLS & COMMAND SHEET', p.x + 12, p.y + 10, PALETTE.textBlueOption);
   if (opts.pausedNotice) {
-    drawPixelText(ctx, 'COMBAT PAUSED', p.x + p.w - 134, p.y + 10, PALETTE.hullWarn, false);
+    const pTxt = 'COMBAT PAUSED';
+    drawPixelText(ctx, pTxt, layout.closeButton.x - measurePixelText(pTxt) - 10, p.y + 10, PALETTE.hullWarn, false);
   }
   const hoverClose = opts.pointerInside && pointInRect(opts.pointerX, opts.pointerY, layout.closeButton);
   drawBtn(ctx, layout.closeButton, { fill: PALETTE.ironMid, topEdge: PALETTE.ironHighlight, hovered: hoverClose, shadowPx: 1, outlinePx: 1 });
-  drawCentered(ctx, 'CLOSE [ESC]', layout.closeButton, PALETTE.textPrimary, false);
+  drawCentered(ctx, 'CLOSE [ESC]', layout.closeButton, PALETTE.textPrimary, true);
 
+  const rightColX = p.x + 14 + colW + 10;
+  const rowBoxH = Math.floor((p.h - 76) / 2);
+  const secondRowY = p.y + 32 + rowBoxH + 8;
   const sections: readonly {
     readonly title: string;
     readonly color: string;
@@ -924,7 +977,7 @@ export function drawQuickControlsModal(
         ['[C]', 'ACTIVATE CLOAKING (+60% EVADE)'],
         ['[T] / [G]', 'TELEPORT SEND / RECALL BOARDERS'],
         ['[K]', 'LAUNCH HACKING POD / PULSE ROOM'],
-        ['[N]', 'MIND CONTROL FOE (OR CLEANSE ALLY)'],
+        ['[N]', 'MIND CONTROL FOE (CLEANSE ALLY)'],
         ['[B]', 'TRIGGER BACKUP BATTERY SURGE'],
         ['[L]', 'PRISM CREW STASIS ROOM LOCKDOWN'],
       ],
@@ -932,7 +985,7 @@ export function drawQuickControlsModal(
     {
       title: 'WEAPONS & DRONES',
       color: PALETTE.batteryAmber,
-      x: p.x + 292,
+      x: rightColX,
       y: p.y + 32,
       rows: [
         ['[1-4] / LMB', 'ARM WEAPON SLOT (POWERS IF OFF)'],
@@ -949,9 +1002,9 @@ export function drawQuickControlsModal(
       title: 'CREW & ATMOSPHERE',
       color: '#4fd1a5',
       x: p.x + 14,
-      y: p.y + 146,
+      y: secondRowY,
       rows: [
-        ['CLICK CREW', 'SELECT CREW (SHIFT: MULTI-SELECT)'],
+        ['CLICK CREW', 'SELECT CREW (SHIFT: MULTI-SEL)'],
         ['CLICK / RMB', 'SEND SELECTED CREW TO ROOM'],
         ['DRAG CREW', 'DRAG DIRECTLY INTO TARGET ROOM'],
         ['[ENTER]', 'SAVE CURRENT BATTLE STATIONS'],
@@ -962,32 +1015,35 @@ export function drawQuickControlsModal(
       ],
     },
     {
-      title: 'NAVIGATION, AUDIO & DEBUG',
+      title: 'NAVIGATION, SETTINGS & AUDIO',
       color: PALETTE.textBlueOption,
-      x: p.x + 292,
-      y: p.y + 146,
+      x: rightColX,
+      y: secondRowY,
       rows: [
         ['[SPACE]', 'PAUSE / RESUME (ISSUE ORDERS!)'],
         ['[ ] OR -/+', 'SIM SPEED: 0.5X / 1X / 2X'],
         ['[J]', 'OPEN / CLOSE SECTOR JUMP MAP'],
-        ['[U]', 'OPEN SHIP UPGRADES, GEAR & CREW'],
-        ['[M]', 'MUTE / UNMUTE ALL AUDIO'],
-        ['[SHIFT+M]', 'MUTE / UNMUTE MUSIC ONLY'],
-        ['[?] / [F1]', 'TOGGLE THIS QUICK CONTROLS SHEET'],
+        ['[U]', 'OPEN SHIP UPGRADES & CREW'],
+        ['[O]', 'VIDEO & AUDIO SETTINGS PANEL'],
+        ['[M] / SHF+M', 'MUTE ALL / MUTE MUSIC ONLY'],
+        ['[?] / [F1]', 'TOGGLE QUICK CONTROLS SHEET'],
         ['[ESC] / [F9]', 'CLOSE MODAL / PLAYTEST DRAWER'],
       ],
     },
   ];
 
+  const descOffX = colW >= 285 ? 74 : 66;
+  const descMaxW = colW - descOffX - 8;
   for (const sec of sections) {
-    drawPanel(ctx, { x: sec.x, y: sec.y, w: 262, h: 106 }, '#101722', sec.color, PALETTE.ink);
-    drawPixelText(ctx, sec.title, sec.x + 8, sec.y + 7, sec.color, false);
+    drawPanel(ctx, { x: sec.x, y: sec.y, w: colW, h: rowBoxH }, '#101722', sec.color, PALETTE.ink);
+    drawPixelText(ctx, sec.title, sec.x + 8, sec.y + 7, sec.color, true);
     ctx.fillStyle = '#223144';
-    ctx.fillRect(sec.x + 7, sec.y + 14, 248, 1);
+    ctx.fillRect(sec.x + 7, sec.y + 15, colW - 14, 1);
+    const rowStep = rowBoxH >= 114 ? 11 : 10;
     sec.rows.forEach(([key, desc], i) => {
-      const ry = sec.y + 19 + i * 10;
+      const ry = sec.y + 19 + i * rowStep;
       drawPixelText(ctx, key, sec.x + 8, ry, PALETTE.autoFireGold, false);
-      drawPixelText(ctx, desc, sec.x + 64, ry, PALETTE.textPrimary, false);
+      drawPixelText(ctx, truncatePixelText(desc, descMaxW), sec.x + descOffX, ry, PALETTE.textPrimary, false);
     });
   }
 
@@ -1005,7 +1061,7 @@ export function drawQuickControlsModal(
     `AUTO-PAUSE ON ENEMY: ${opts.autoPauseOnEnemy ? 'ON' : 'OFF'}`,
     layout.autoPauseToggleButton,
     opts.autoPauseOnEnemy ? PALETTE.reactorGreen : PALETTE.textMuted,
-    false,
+    true,
   );
 
   const hoverTut = opts.pointerInside && pointInRect(opts.pointerX, opts.pointerY, layout.tutorialToggleButton);
@@ -1021,20 +1077,230 @@ export function drawQuickControlsModal(
     `GUIDED TUTORIAL: ${opts.tutorialEnabled ? 'ON' : 'OFF'}`,
     layout.tutorialToggleButton,
     opts.tutorialEnabled ? PALETTE.textBlueOption : PALETTE.textMuted,
-    false,
+    true,
   );
 
-  const tip = 'HOVER ANY HUD ICON FOR LIVE DETAILS';
+  const tip = 'HOVER ANY ICON FOR TIPS';
   drawPixelText(ctx, tip, p.x + p.w - measurePixelText(tip) - 14, p.y + p.h - 21, PALETTE.textMuted, false);
 
   ctx.restore();
 }
 
+/** 5B. Retro Pixel-Beveled Video & Audio Settings Modal (`SETTINGS [O]`, auto-pauses combat). */
+export function drawSettingsModal(
+  ctx: CanvasRenderingContext2D,
+  opts: {
+    readonly pointerX: number;
+    readonly pointerY: number;
+    readonly pointerInside: boolean;
+    readonly video: VideoSettings;
+    readonly fpsCap: FpsCapOption;
+    readonly audio: AudioHudState;
+    readonly autoPauseOnEnemy: boolean;
+    readonly isFullscreen: boolean;
+    readonly fullscreenSupported: boolean;
+    readonly pausedNotice: boolean;
+    readonly modalOffsetY: number;
+    readonly modalRevealT: number;
+    readonly layout?: HudLayoutSpec;
+  },
+): void {
+  const hudLayout = opts.layout ?? HUD_LAYOUT;
+  const sLayout = getSettingsModalLayout(hudLayout);
+  const p = sLayout.panel;
+
+  ctx.fillStyle = `rgba(3, 6, 12, ${(0.78 * opts.modalRevealT).toFixed(2)})`;
+  ctx.fillRect(0, 0, hudLayout.viewport.w, hudLayout.viewport.h);
+
+  ctx.save();
+  ctx.globalAlpha = Math.max(0.2, opts.modalRevealT);
+  ctx.translate(0, opts.modalOffsetY);
+
+  drawPanel(ctx, p, '#141c28', PALETTE.autoFireGold, PALETTE.ink);
+  ctx.fillStyle = '#1f2938';
+  ctx.fillRect(p.x + 3, p.y + 3, p.w - 6, 20);
+  ctx.fillStyle = PALETTE.ink;
+  ctx.fillRect(p.x + 2, p.y + 23, p.w - 4, 1);
+  drawPixelText(ctx, 'VIDEO & AUDIO SETTINGS  [O]', p.x + 12, p.y + 10, PALETTE.autoFireGold, true);
+  if (opts.pausedNotice) {
+    const pTxt = 'COMBAT PAUSED';
+    drawPixelText(ctx, pTxt, sLayout.closeButton.x - measurePixelText(pTxt) - 10, p.y + 10, PALETTE.hullWarn, false);
+  }
+  const hoverClose = opts.pointerInside && pointInRect(opts.pointerX, opts.pointerY, sLayout.closeButton);
+  drawBtn(ctx, sLayout.closeButton, {
+    fill: PALETTE.ironMid,
+    topEdge: PALETTE.ironHighlight,
+    hovered: hoverClose,
+    shadowPx: 1,
+    outlinePx: 1,
+  });
+  drawCentered(ctx, 'CLOSE [ESC]', sLayout.closeButton, PALETTE.textPrimary, true);
+
+  const labelX = p.x + 14;
+  const drawToggleBtn = (rect: PixelRect, text: string, active: boolean, activeAccent: string = PALETTE.reactorGreen, disabled = false): void => {
+    const hovered = !disabled && opts.pointerInside && pointInRect(opts.pointerX, opts.pointerY, rect);
+    drawBtn(ctx, rect, {
+      fill: active ? '#1e4a3b' : '#202735',
+      topEdge: active ? activeAccent : PALETTE.ironLight,
+      bottomEdge: '#0e131b',
+      hovered,
+      disabled,
+      shadowPx: 2,
+      outlinePx: active ? 2 : 1,
+    });
+    drawCentered(ctx, text, rect, disabled ? PALETTE.textMuted : active ? PALETTE.textPrimary : '#a8b5c9', true);
+  };
+
+  // --- VIDEO SECTION ---
+  drawPixelText(ctx, 'VIDEO & DISPLAY (LOCKED 1X PIXEL GRID)', labelX, sLayout.rowYs.videoHeading, PALETTE.textBlueOption, true);
+  ctx.fillStyle = '#243548';
+  ctx.fillRect(labelX, sLayout.rowYs.videoHeading + 7, p.w - 28, 1);
+
+  drawPixelText(ctx, 'VIEWPORT ZOOM', labelX, sLayout.rowYs.viewport + 6, PALETTE.textPrimary, true);
+  drawToggleBtn(sLayout.viewportWideButton, 'WIDE 768X432 (+20%)', opts.video.viewportPreset === 'wide', PALETTE.reactorGreen);
+  drawToggleBtn(sLayout.viewportClassicButton, 'CLASSIC 640X360', opts.video.viewportPreset === 'classic', PALETTE.shieldCyan);
+
+  drawPixelText(ctx, 'DISPLAY SCALING', labelX, sLayout.rowYs.scaling + 6, PALETTE.textPrimary, true);
+  drawToggleBtn(sLayout.scaleFitButton, 'PIXEL-SHARP FIT', opts.video.scaleMode === 'fit', PALETTE.reactorGreen);
+  drawToggleBtn(sLayout.scaleIntegerButton, 'STRICT INTEGER LOCK', opts.video.scaleMode === 'integer', PALETTE.shieldCyan);
+
+  drawPixelText(ctx, 'FULLSCREEN', labelX, sLayout.rowYs.fullscreen + 6, PALETTE.textPrimary, true);
+  drawToggleBtn(
+    sLayout.fullscreenButton,
+    !opts.fullscreenSupported
+      ? 'FULLSCREEN: UNAVAILABLE'
+      : opts.isFullscreen
+        ? 'EXIT FULLSCREEN'
+        : 'ENTER FULLSCREEN',
+    opts.isFullscreen,
+    PALETTE.autoFireGold,
+    !opts.fullscreenSupported,
+  );
+
+  drawPixelText(ctx, 'FPS CAP', labelX, sLayout.rowYs.fpsCap + 6, PALETTE.textPrimary, true);
+  for (const b of sLayout.fpsCapButtons) {
+    drawToggleBtn(b.rect, b.label, opts.fpsCap === b.cap, PALETTE.shieldCyan);
+  }
+
+  drawPixelText(ctx, 'RES / FPS BADGE', labelX, sLayout.rowYs.perfBadge + 6, PALETTE.textPrimary, true);
+  drawToggleBtn(sLayout.perfBadgeOffButton, 'OFF (CLEAN)', !opts.video.showPerfBadge, PALETTE.reactorGreen);
+  drawToggleBtn(sLayout.perfBadgeOnButton, 'ON (CORNER STAMP)', opts.video.showPerfBadge, PALETTE.autoFireGold);
+
+  // --- AUDIO & GAMEPLAY SECTION ---
+  drawPixelText(ctx, 'AUDIO & TACTICAL PREFERENCES', labelX, sLayout.rowYs.audioHeading, PALETTE.autoFireGold, true);
+  ctx.fillStyle = '#383024';
+  ctx.fillRect(labelX, sLayout.rowYs.audioHeading + 7, p.w - 28, 1);
+
+  drawPixelText(ctx, 'MASTER AUDIO', labelX, sLayout.rowYs.master + 6, PALETTE.textPrimary, true);
+  drawToggleBtn(
+    sLayout.masterMuteButton,
+    opts.audio.masterMuted ? 'MUTED  [M]' : 'ACTIVE  [M]',
+    !opts.audio.masterMuted,
+    PALETTE.reactorGreen,
+  );
+
+  const drawAudioRow = (
+    label: string,
+    rowY: number,
+    channel: 'music' | 'sfx',
+    muteRect: PixelRect,
+    downRect: PixelRect,
+    pipButtons: readonly { readonly level: number; readonly rect: PixelRect }[],
+    upRect: PixelRect,
+    accent: string,
+  ): void => {
+    const level = channel === 'music' ? opts.audio.musicLevel : opts.audio.sfxLevel;
+    const muted = isChannelMuted(opts.audio, channel);
+    const pct = channelPercent(opts.audio, channel);
+    drawPixelText(ctx, label, labelX, rowY + 6, PALETTE.textPrimary, true);
+    drawToggleBtn(muteRect, muted ? 'MUTED' : 'ON', !muted, accent);
+    drawToggleBtn(downRect, '-', false, accent);
+    for (const pip of pipButtons) {
+      const lit = !muted && pip.level <= level;
+      const hov = opts.pointerInside && pointInRect(opts.pointerX, opts.pointerY, pip.rect);
+      drawBtn(ctx, pip.rect, {
+        fill: lit ? (channel === 'music' ? '#1c4f63' : '#574518') : '#1a202c',
+        topEdge: lit ? accent : PALETTE.ironMid,
+        hovered: hov,
+        shadowPx: 1,
+        outlinePx: 1,
+      });
+      ctx.fillStyle = lit ? accent : '#2b3445';
+      ctx.fillRect(pip.rect.x + 5, pip.rect.y + 6, pip.rect.w - 10, 6);
+    }
+    drawToggleBtn(upRect, '+', false, accent);
+    const pctLabel = muted ? 'MUTE' : `${pct}%`;
+    drawPixelText(ctx, pctLabel, upRect.x + upRect.w + 10, rowY + 6, muted ? PALETTE.readyHot : accent, true);
+  };
+
+  drawAudioRow(
+    'MUSIC VOLUME',
+    sLayout.rowYs.music,
+    'music',
+    sLayout.musicMuteButton,
+    sLayout.musicDownButton,
+    sLayout.musicPipButtons,
+    sLayout.musicUpButton,
+    PALETTE.textBlueOption,
+  );
+  drawAudioRow(
+    'SFX VOLUME',
+    sLayout.rowYs.sfx,
+    'sfx',
+    sLayout.sfxMuteButton,
+    sLayout.sfxDownButton,
+    sLayout.sfxPipButtons,
+    sLayout.sfxUpButton,
+    PALETTE.autoFireGold,
+  );
+
+  drawPixelText(ctx, 'AUTO-PAUSE ENEMY', labelX, sLayout.rowYs.autoPause + 6, PALETTE.textPrimary, true);
+  drawToggleBtn(
+    sLayout.autoPauseButton,
+    opts.autoPauseOnEnemy ? 'ON (AUTO-PAUSE)' : 'OFF (LIVE ARRIVAL)',
+    opts.autoPauseOnEnemy,
+    PALETTE.reactorGreen,
+  );
+
+  const foot = 'CHANGES APPLY LIVE & SAVE AUTOMATICALLY  //  HI-SCALE: 1X LOCKED';
+  drawPixelText(ctx, foot, Math.floor(p.x + (p.w - measurePixelText(foot)) / 2), p.y + p.h - 13, PALETTE.textMuted, false);
+
+  ctx.restore();
+}
+
+/** 5C. Optional bottom-right Resolution & FPS corner badge (hidden by default; toggle in Settings). */
+export function drawPerfCornerBadge(
+  ctx: CanvasRenderingContext2D,
+  opts: {
+    readonly scaleLabel: string;
+    readonly renderFps: number;
+    readonly layout: HudLayoutSpec;
+    readonly aboveBottomBar: boolean;
+  },
+): void {
+  const W = opts.layout.viewport.w;
+  const H = opts.layout.viewport.h;
+  const label = `${opts.scaleLabel} ${W}X${H} ${opts.renderFps}FPS`;
+  const bw = measurePixelText(label) + 8;
+  const bh = 11;
+  const x = W - bw - 4;
+  const y = opts.aboveBottomBar ? opts.layout.bottomBar.y - bh - 3 : H - bh - 4;
+  ctx.fillStyle = PALETTE.ink;
+  ctx.fillRect(x, y, bw, bh);
+  ctx.fillStyle = 'rgba(16, 22, 34, 0.88)';
+  ctx.fillRect(x + 1, y + 1, bw - 2, bh - 2);
+  drawPixelText(ctx, label, x + 4, y + 3, PALETTE.shieldCyan, false);
+}
+
 /** 6A. Crisp `1x` horizontal pixel star-streak lines during Hyperdrive spool / warp / arrive. */
-export function drawWarpStreaksOverlay(ctx: CanvasRenderingContext2D, tr: TransitionRenderState): void {
+export function drawWarpStreaksOverlay(
+  ctx: CanvasRenderingContext2D,
+  tr: TransitionRenderState,
+  layout: HudLayoutSpec = HUD_LAYOUT,
+): void {
   if (tr.warpStreakIntensity <= 0.01) return;
-  const W = DISPLAY_CONTRACT.logicalWidth;
-  const H = DISPLAY_CONTRACT.logicalHeight;
+  const W = layout.viewport.w;
+  const H = layout.viewport.h;
   const intensity = tr.warpStreakIntensity;
   const count = Math.round(28 + intensity * 64);
   const t = tr.visualTimeSec;
@@ -1070,13 +1336,14 @@ export function drawHyperdriveEngineFlare(
   state: SimState,
   tr: TransitionRenderState,
   nozzleOffsets?: readonly (readonly [number, number])[],
+  playerShift: Point2 = { x: 0, y: 0 },
 ): void {
   if (tr.playerThrusterBoost <= 0.02) return;
   const bp = getHullBlueprint(state.player.blueprintId);
   const deckW = bp.gridCols * DISPLAY_CONTRACT.deckTilePx;
   const deckH = bp.gridRows * DISPLAY_CONTRACT.deckTilePx;
-  const hullCx = state.player.originX + tr.playerOffsetX + Math.floor(deckW / 2);
-  const hullCy = state.player.originY + Math.floor(deckH / 2);
+  const hullCx = state.player.originX + playerShift.x + tr.playerOffsetX + Math.floor(deckW / 2);
+  const hullCy = state.player.originY + playerShift.y + Math.floor(deckH / 2);
   const boost = tr.playerThrusterBoost;
   const stepPulse = Math.floor(tr.visualTimeSec * 18) % 3;
   const baseLen = Math.round((20 + boost * 94 + stepPulse * 8) * (tr.jumpPhase === 'arrive' ? 0.48 : 1));
@@ -1113,12 +1380,13 @@ export function drawHyperdriveEngineFlare(
 export function drawHullBreakupOverlay(
   ctx: CanvasRenderingContext2D,
   breakup: { readonly snapshot: HullBreakupSnapshot; readonly progress: number },
+  enemyShift: Point2 = { x: 0, y: 0 },
 ): void {
   const { snapshot, progress } = breakup;
   const deckW = snapshot.gridCols * DISPLAY_CONTRACT.deckTilePx;
   const deckH = snapshot.gridRows * DISPLAY_CONTRACT.deckTilePx;
-  const cx = snapshot.originX + Math.floor(deckW / 2);
-  const cy = snapshot.originY + Math.floor(deckH / 2);
+  const cx = snapshot.originX + enemyShift.x + Math.floor(deckW / 2);
+  const cy = snapshot.originY + enemyShift.y + Math.floor(deckH / 2);
   const ease = 1 - Math.pow(1 - progress, 2);
   const alpha = progress > 0.72 ? Math.max(0, Math.round(((1 - progress) / 0.28) * 5) / 5) : 1;
 
@@ -1191,8 +1459,12 @@ export function drawHullBreakupOverlay(
 }
 
 /** 6D. Stepped dark deep-space crossfade veil used between screens and mid-jump breath. */
-export function drawBlackoutVeil(ctx: CanvasRenderingContext2D, alpha: number): void {
+export function drawBlackoutVeil(
+  ctx: CanvasRenderingContext2D,
+  alpha: number,
+  layout: HudLayoutSpec = HUD_LAYOUT,
+): void {
   if (alpha <= 0.01) return;
   ctx.fillStyle = `rgba(5, 8, 15, ${Math.min(1, alpha).toFixed(2)})`;
-  ctx.fillRect(0, 0, DISPLAY_CONTRACT.logicalWidth, DISPLAY_CONTRACT.logicalHeight);
+  ctx.fillRect(0, 0, layout.viewport.w, layout.viewport.h);
 }

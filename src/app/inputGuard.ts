@@ -8,6 +8,8 @@
  *    and restores active mouse targeting on frame 1.
  */
 
+import { DISPLAY_CONTRACT } from '../contracts';
+
 export const GAMEPAD_AXIS_DEADZONE = 0.28;
 export const GAMEPAD_AXIS_DELTA_THRESHOLD = 0.16;
 export const GAMEPAD_BUTTON_THRESHOLD = 0.5;
@@ -60,9 +62,11 @@ export function recordMousePointerMove(
   logicalX: number,
   logicalY: number,
   drawerVisible: boolean,
+  logicalWidth: number = DISPLAY_CONTRACT.logicalWidth,
+  logicalHeight: number = DISPLAY_CONTRACT.logicalHeight,
 ): void {
-  guard.pointerX = Math.max(0, Math.min(639, Math.round(logicalX)));
-  guard.pointerY = Math.max(0, Math.min(359, Math.round(logicalY)));
+  guard.pointerX = Math.max(0, Math.min(logicalWidth - 1, Math.round(logicalX)));
+  guard.pointerY = Math.max(0, Math.min(logicalHeight - 1, Math.round(logicalY)));
   guard.pointerInside = true;
   guard.pointerMoveCount += 1;
   guard.inputMode = 'mouse';
